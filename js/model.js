@@ -98,6 +98,21 @@ Game.Model = (function () {
     return "当前关系状态：" + parts.join("，") + "（数字只用于把握你此刻对玩家的态度和亲近程度，不要直接说出数字）";
   }
 
+  /* 玩家姓名来自统一玩家资料；模型只读取这个明确的上下文接口，
+   * 不直接读取剧情内部变量（未来需要时由 StoryEngine.modelContext 显式白名单提供）。 */
+  function playerContextBlock(s) {
+    var name = "";
+    try {
+      if (Game.StoryEngine && Game.StoryEngine.modelContext) {
+        var mc = Game.StoryEngine.modelContext(s);
+        if (mc && mc.player && mc.player.name) name = String(mc.player.name).trim();
+      }
+    } catch (e) { name = ""; }
+    if (!name && s && s.playerStats && typeof s.playerStats.name === "string") name = s.playerStats.name.trim();
+    if (!name) return "";
+    return block("玩家资料", "玩家姓名：" + name + "。需要称呼玩家时，可以自然使用这个名字；不要生硬重复，也不要编造玩家没有提供的其他资料。");
+  }
+
   function commonSystemLines(s, char) {
     var name = charNameOf(char);
     var lines = [
@@ -253,6 +268,9 @@ Game.Model = (function () {
       ? Game.State.presentChars().map(function (c) { return charNameOf(c) + (c.id === char.id ? "（你）" : ""); }).join("、")
       : "只有玩家"));
 
+    var playerBlock = playerContextBlock(s);
+    if (playerBlock) blocks.push(playerBlock);
+
     var scenario = charField(char, "scenario", "");
     if (scenario) blocks.push(block("角色场景补充", scenario));
 
@@ -335,6 +353,9 @@ Game.Model = (function () {
     var blocks = [];
     blocks.push(block("场景：微信私聊",
       "你（" + charNameOf(char) + "）和玩家的手机微信，一对一。随时可以发，不消耗游戏里的时段。"));
+
+    var phonePlayerBlock = playerContextBlock(s);
+    if (phonePlayerBlock) blocks.push(phonePlayerBlock);
 
     var pScenario = charField(char, "scenario", "");
     if (pScenario) blocks.push(block("角色场景补充", pScenario));

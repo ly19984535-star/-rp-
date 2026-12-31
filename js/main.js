@@ -25,6 +25,26 @@
   } catch (e) {
     console.warn("读取内容库失败：", e);
   }
+
+  // 独立媒体资源库与剧情包库（与存档分开；不随重开删除）
+  try {
+    if (Game.MediaStore && Game.MediaStore.load) {
+      await Game.MediaStore.load();
+    }
+  } catch (e) {
+    console.warn("读取媒体资源库失败：", e);
+    setTimeout(function () { Game.UI.toast("媒体库提醒：" + ((e && e.message) || e)); }, 900);
+  }
+  try {
+    if (Game.StoryEngine && Game.StoryEngine.load) {
+      var stLoad = await Game.StoryEngine.load();
+      if (stLoad && stLoad.error) {
+        setTimeout(function () { Game.UI.toast("剧情库提醒：" + stLoad.error); }, 800);
+      }
+    }
+  } catch (e) {
+    console.warn("读取剧情库失败：", e);
+  }
   var problems = Game.Scheduler.validate();
   if (problems.total > 0) {
     console.warn("数据检查发现问题（调试面板里也能看到）：", problems);
@@ -32,6 +52,11 @@
 
   Game.Scheduler.boot(s);
   Game.UI.init();
+  if (Game.StoryUI && Game.StoryUI.init) {
+    Game.StoryUI.init();
+    // 刷新/重开页面后恢复未完成的剧情卡片进度（已结束的剧情不自动弹出）
+    if (Game.StoryUI.resume) Game.StoryUI.resume();
+  }
 
   // 保存失败 → 界面上方出现红色横幅（含重试 / 导出）；恢复后自动收起
   Game.State.onSaveError(function (msg) { Game.UI.showSaveError(msg); });
@@ -62,9 +87,10 @@
     }
   } catch (e) { /* 忽略 */ }
 
-  // 关页面/切标签前再催一次保存
+  // 关页面/切标签前再催一次保存，并释放媒体对象 URL
   window.addEventListener("pagehide", function () {
     try { Game.State.save(); } catch (e) {}
+    try { if (Game.MediaStore && Game.MediaStore.releaseAllUrls) Game.MediaStore.releaseAllUrls(); } catch (e) {}
   });
 
   // 让双击打开时也能看见有没有数据问题

@@ -821,6 +821,7 @@ Game.Debug = (function () {
         reader.onload = function () {
           try {
             Game.State.importObject(JSON.parse(reader.result));
+            if (Game.StoryUI && Game.StoryUI.onStateChanged) Game.StoryUI.onStateChanged();
             Game.UI.refreshAll();
             Game.UI.toast("存档已导入");
           } catch (e) {
@@ -834,9 +835,10 @@ Game.Debug = (function () {
 
     var resetBtn = el.querySelector("#dbg-reset");
     if (resetBtn) resetBtn.onclick = function () {
-      if (!window.confirm("确定重开吗？这一局的进度、人物状态、角色记忆和聊天记录会回到开局；模型配置、角色卡（含世界书）和头像保留（可以先导出存档）。")) return;
+      if (!window.confirm("确定重开吗？这一局的进度、人物状态、角色记忆、聊天记录和剧情卡片进度会回到开局；模型配置、角色卡（含世界书）、头像和剧情包/媒体资源库保留（可以先导出存档）。")) return;
       Game.State.reset();
       Game.Scheduler.boot(Game.State.get());
+      if (Game.StoryUI && Game.StoryUI.onStateChanged) Game.StoryUI.onStateChanged();
       Game.UI.refreshAll();
       Game.UI.closeSheet();
       Game.UI.toast("已重开");

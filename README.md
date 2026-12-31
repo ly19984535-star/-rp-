@@ -2,11 +2,29 @@
 
 纯前端，双击就能玩；接真实模型时多一个可选的小转发脚本（只在你自己电脑上跑）。
 
-> **当前版本变更（2026-12-31，最新）**：新增 **内容包管理与角色行为画像**。事件包（`interaction-events`）和动作包（`actions`）可在设置页「事件与动作内容库」预览、导入、导出、启用/停用、卸载；内容包独立持久化（IndexedDB `contentPacks` 对象仓库 / localStorage 独立键），不随存档或重开清除；同 `packId` 冲突必须明确选择取消 / 保留 / 替换，条目 ID 全局冲突校验，写入失败不破坏现有内容；进行中的互动会保存事件快照，停用或卸载事件包后仍能跑完当前互动。角色卡可在 `data.extensions.shiguang.behaviorProfile` 声明七维行为画像（主动性、身体亲密偏好、情绪表达、社交偏好、新鲜事物接受度、情感开放度、关系推进速度），事件/动作的性格分与动作的关系推进速度会读取画像做软评分，硬性准入与玩家拒绝优先，画像不绕过同意/门槛，NPC 间严格隔离；默认角色不预填画像，未声明时全为中性 0.5，旧行为不变。同时重开了的互动/动作快照与历史保留规则、行为画像调试展示。当前测试：自动 45 项、浏览器冒烟 103 项全部通过（T35–T39、B15 为本次新增）。详见 `docs/内容包规范.md`。
+> **当前版本变更（2027-01-01，最新）**：按《拾光剧情卡片系统与界面表现层基础架构委托书 v1.0》新增 **通用剧情卡片系统 + 独立剧情引擎 + 媒体资源库 + 表现层解耦**。支持文本、输入、单选、图片、GIF、视频、结束七类卡片；剧情通过独立 JSON 剧情包导入，节点跳转/条件分支/变量/进度由 `StoryEngine` 控制，不依赖模型决定；玩家输入可把姓名写入统一玩家资料 `playerStats.name` 并进入大世界/微信模型上下文；图片/GIF/视频存独立媒体库（IndexedDB `media`，按文件头识别、大小限制、去重、引用保护、对象 URL 释放），剧情 JSON 只写 `assetId`；`Presentation` 表现信封把消息/卡片数据与视觉样式分离并预留主题/背景接口（本次不实现透明气泡、自定义背景或自动切换）。管理入口在设置页「剧情与媒体资源」；新增 `examples/story-demo.json` 最小示例。当前测试：自动 **53 项**、浏览器冒烟 **139 项**全部通过（新增 T40–T47、B16）。详见 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
+
+> 上一版（2026-12-31）：新增 **内容包管理与角色行为画像**。事件包（`interaction-events`）和动作包（`actions`）可在设置页「事件与动作内容库」预览、导入、导出、启用/停用、卸载；内容包独立持久化（IndexedDB `contentPacks` 对象仓库 / localStorage 独立键），不随存档或重开清除；同 `packId` 冲突必须明确选择取消 / 保留 / 替换，条目 ID 全局冲突校验，写入失败不破坏现有内容；进行中的互动会保存事件快照，停用或卸载事件包后仍能跑完当前互动。角色卡可在 `data.extensions.shiguang.behaviorProfile` 声明七维行为画像（主动性、身体亲密偏好、情绪表达、社交偏好、新鲜事物接受度、情感开放度、关系推进速度），事件/动作的性格分与动作的关系推进速度会读取画像做软评分，硬性准入与玩家拒绝优先，画像不绕过同意/门槛，NPC 间严格隔离；默认角色不预填画像，未声明时全为中性 0.5，旧行为不变。同时重开了的互动/动作快照与历史保留规则、行为画像调试展示。当时测试：自动 45 项、浏览器冒烟 103 项全部通过（T35–T39、B15）。详见 `docs/内容包规范.md`。
 
 > 上一版（2026-12-31）：动作系统升级为 **「互动事件池 + 动作池」双机制**。事件与动作各自走「硬性准入 + 动态评分 + 重复惩罚 + 高分候选窗口（默认 5）+ 加权随机」，模型不选动作 id，只在回复末尾上报 `playerSignals`；不增加任何模型调用，元数据不进入正文和记忆；动作不直接改好感/信任/时间/事件，微信私聊不注入事件或动作。**「本场摘要」已停用**，「重开 / 重新开始」只回滚游戏内容并保留模型配置（接口/模型/密钥/采样参数/模式）、角色卡（含世界书）和自定义头像。
 
-## 内容包管理与角色行为画像（2026-12-31 最新）
+## 通用剧情卡片系统与表现层基础架构（2027-01-01 最新）
+
+| 项目 | 现在怎么做 |
+|---|---|
+| 管理入口 | 设置 →「剧情与媒体资源」→「打开剧情与媒体库…」（`#set-story-library`）；面板分「当前剧情进度 / 剧情包 / 媒体资源库」三块：导入前 JSON 预览、查看节点、启停、开始试玩、导出 JSON、卸载；媒体导入（可填自定义 ID）、缩略图/预览、删除（被引用时二次确认） |
+| 剧情包格式 | 独立 `schemaVersion:1` 剧情 JSON（`packType:"story"` 可选），`packId` 3–80 位且不能以 `builtin.` 开头，1–200 节点，≤512KB；节点类型 `text / input / choice / media / end`，支持 `variables`、`setVariables`、`branches` 声明式条件（`eq/ne/exists/all/any/not`），**不执行任意 JS / 无 eval**；完整规范见 `docs/剧情脚本Schema.md` |
+| 剧情引擎 | `js/story-engine.js`（`Game.StoryEngine`）：预写节点顺序执行、条件分支、输入写入、单选、进度持久化、防重复（`guard:{runId,nodeId,visitSeq}` → `STALE`）、进度快照；模型不决定剧情跳转；旧运行使用 `packSnapshot`，停用/卸载剧情包不影响当前运行；结束后 `status:"ended"`，刷新只自动恢复 `running` 剧情 |
+| 卡片渲染 | `js/story-cards.js`：文本 / 输入 / 选择 / 图片 / GIF / 视频 / 结束七类卡片；支持必填校验、选项条件过滤、图片 contain/cover、GIF/动态 WebP、MP4/WebM 控件且不默认自动播放；加载失败有占位错误；卡片只做渲染与交互转发，不决定剧情走向；见 `docs/卡片类型说明.md` |
+| 玩家姓名与模型上下文 | `data/rules.js` 新增文本型玩家资料 `name`；输入卡 `writeTo:"player.name"` 写入 `state.playerStats.name`（通过 `State.setPlayerStat`），也会刷新界面；`StoryEngine.modelContext(s)` 向 `js/model.js` 提供玩家姓名，大世界和微信请求都附加 `【玩家资料】玩家姓名：…`；剧情变量默认不暴露给模型，仅预留白名单接口 |
+| 媒体资源库 | `js/media-store.js`（`Game.MediaStore`）：IndexedDB `media` 仓库（DB v3）/ localStorage `textgame.media.v1` / 内存回退；按文件头识别 PNG/JPEG/静态与动态 WebP/GIF/MP4/WebM；图片 ≤8MB、动图 ≤12MB、视频 ≤40MB、总库 ≤200MB（localStorage 回退单文件 ≤512KB、总计约 1.5MB）；内容指纹去重、ID 冲突检查、配额错误映射；被剧情引用的资源默认禁止删除，二次确认后 `force:true` 可强删；对象 URL 切换/关闭/页面隐藏时释放；预留 `getBytes / exportManifest` 供未来 ZIP 分享，本次不实现 ZIP |
+| 表现层解耦 | `js/presentation.js`（`Game.Presentation`）：统一消息/卡片表现信封（message type、speakerId、variant、themeId、backgroundId、mediaDisplay 等），普通聊天消息根节点写入 `data-message-id / data-message-type / data-speaker-id / data-presentation-variant / data-theme-id / data-background-id`，剧情卡片写入对应 `data-*`（含 run/visit guard、theme、backgroundSource）；主题表当前仅 `default`；已记录未来场景/角色/旁白/剧情媒体背景切换规则但**不实现视觉设置**；见 `docs/表现层架构说明.md` |
+| 存储与兼容 | IndexedDB `DB_VERSION = 3`：保留 `saves` / `contentPacks`，新增 `storyPacks`、`media`；存档仍 `SAVE_VERSION = 6`，新增增量 `state.story`（version 1，含 active/history）；旧档自动补默认；重开清空剧情进度与历史但保留剧情包和媒体资源库；导出/导入存档不含剧情包与媒体库；旧存档无 story 自动补齐、坏 active 安全清理 |
+| UI 与连接 | `index.html` 新增独立 `#story-layer`（全屏剧情卡片层、最小化「稍后继续」与顶栏「继续剧情」）并按顺序加载 `presentation.js → media-store.js → story-engine.js → story-cards.js → story-ui.js`；`js/main.js` 启动时加载媒体库/剧情库、初始化 `StoryUI` 并仅在 `running` 时自动恢复；`js/ui.js` 消息属性经 `messageAttrs` 输出、设置页新增入口与重开文案 |
+| 测试 | 自动 **53 项**（新增 T40–T47：表现层、剧情包导入、完整流程/防重复、玩家姓名上下文、媒体资源库、七类卡片与安全、旧档/重开兼容、条件分支）；浏览器冒烟 **139 项**（新增 B16 全链路：管理面板导入/冲突/启停/导出/卸载、媒体真实导入预览引用保护、七类卡片试玩、输入校验/防连点/刷新恢复/最小化继续、重开保留剧情包与媒体库；测试脚本清理无头进程树）；全部通过。真实大模型 API 的剧情交互未做端到端实测 |
+| 文档 | 新增 `docs/剧情脚本Schema.md`、`docs/卡片类型说明.md`、`docs/剧情节点执行规则.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`、`docs/如何新增卡片类型.md`、`docs/如何编写剧情JSON.md`、`docs/如何导入和测试剧情包.md`、`docs/数据结构说明.md`；同步 `AGENTS.md`、`docs/开发说明书.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-022） |
+
+## 内容包管理与角色行为画像（2026-12-31）
 
 | 项目 | 现在怎么做 |
 |---|---|
@@ -14,7 +32,7 @@
 | 内容包格式 | `schemaVersion: 1`；`packType` 为 `interaction-events` 或 `actions`；`packId` 3–64 字符且不能以 `builtin.` 开头；`packName`、`packVersion` 必填；1–200 条、单包 ≤512KB；条目 ID 2–120 字符且全局唯一；未知字段只警告并原样保留。完整 schema、合法类别/地点/时段/信号/权重字段见 `docs/内容包规范.md` |
 | 导入预览与冲突 | 导入前先读出 JSON 并预览：总条数、新增/已有条数、`packId` 冲突（有/无）、内容 ID 冲突（列出冲突条目与所属包）、错误与警告。同 `packId` 且未确认时显示三选一：**取消导入 / 保留现有包 / 替换现有包**；替换是整包替换，不合并；任何校验失败、保留 ID、内容 ID 冲突、存储写入失败都不会修改现有内容和内存 |
 | 内置包 | `builtin.interaction-events`（6 个内置事件）与 `builtin.actions`（20 个内置动作）由 `data/interaction-events.js` / `data/actions.js` 动态构造，不落盘正文；可导出完整 JSON、可启用/停用，不可卸载；内置包导出保留 `builtin.` 前缀，直接再导入会被保留 ID 规则拒绝，需要改 `packId` 后作为用户包导入 |
-| 独立持久化与存档隔离 | IndexedDB 库 `textgame` 升到 **DB v2**：保留 `saves`，新增独立对象仓库 `contentPacks`；localStorage 回退使用独立键 `textgame.contentpacks.v1`。内容库损坏不会静默清空并覆盖，会提示错误且内置包仍可用。内容包不属于存档：重开/重置只回滚游戏内容、不删内容包；导出/导入存档不带内容包；内容包内容不进入角色卡、记忆或提示词 |
+| 独立持久化与存档隔离 | 当时 IndexedDB 库 `textgame` 升到 **DB v2**（2027-01-01 已升到 DB v3，新增 `storyPacks`/`media`）：保留 `saves`，新增独立对象仓库 `contentPacks`；localStorage 回退使用独立键 `textgame.contentpacks.v1`。内容库损坏不会静默清空并覆盖，会提示错误且内置包仍可用。内容包不属于存档：重开/重置只回滚游戏内容、不删内容包；导出/导入存档不带内容包；内容包内容不进入角色卡、记忆或提示词 |
 | 运行中快照 | 进入互动事件时把定义快照存入 `activeInteraction.snapshot`（标题、类别、背景、主题、方向、`narrativeIntent/narrativeGuidance`、`actionCategories`、结束条件、`packId/source/builtin`）；事件包停用或卸载后当前互动仍按快照继续、结束摘要取快照标题，不重新抽取；旧 v6 无快照时从当前库补齐。动作抽取时保存动作定义快照，卸载动作包后仍按快照入账；带 `packId` 的历史动作与事件历史在规范化时保留（用于历史/冷却），但不参与后续抽取 |
 | 角色行为画像 | 角色卡字段 `data.extensions.shiguang.behaviorProfile`（兼容顶层 `data.behaviorProfile`）；七维 `initiative`（主动性）、`physicalIntimacy`（身体亲密偏好）、`emotionalExpression`（情绪表达）、`socialPreference`（社交偏好）、`adventurousness`（新鲜事物接受度）、`emotionalOpenness`（情感开放度）、`relationshipPace`（关系推进速度），每个 0–1；缺失全 0.5，越界夹取，NaN/非数字/非法类型回退 0.5 并记录 issue；不修改角色卡、不替默认 NPC 填画像 |
 | 画像评分规则 | 事件 `personalityFit` / 动作 `personality` 读取条目里可选的 `characterAffinity`（每个条目声明维度 `{target:0~1, weight?:0~1}`）计算 `1-|画像值-target|` 的权重归一亲和度，再与旧 `personalityPref` 混合（事件 0.65/0.35，动作 0.60/0.40）；动作的 `relationshipScore` 对 `relationship` / `intimacy` 按 `relationshipPace` 衰减（敏感度 0.25 / 0.35），好感再高也不能抵消低 pace。只影响软评分：地点/时段/在场/关系门槛/玩家拒绝/允许类别/固定剧情/冷却全部先执行，`physicalIntimacy` 高不绕过同意、玩家拒绝或门槛；NPC 间画像、信号、历史与最近选择严格隔离。默认角色未声明时保持旧中性行为，内置事件与 20 个动作已补充建议 `characterAffinity` |
@@ -148,8 +166,8 @@ calls: [ … 一条记录新增 channel: "phone"|"scene", chatType, chatLabel ]
 ### 自动测试（阶段二验收也写成了脚本）
 
 ```
-node tests/run-tests.js        # 当前 45 项全部通过（T1–T39）
-node tests/browser-smoke.js    # 当前 103 项通过（含全部界面、内容库、行为画像与流程断言）
+node tests/run-tests.js        # 当前 53 项全部通过（T1–T47）
+node tests/browser-smoke.js    # 当前 139 项通过（含全部界面、内容库、剧情卡片/媒体库与流程断言）
 ```
 
 阶段二新增的 5 项：
@@ -224,7 +242,7 @@ chats: []   // 手机里的会话（阶段二才用，先留空壳）
 node tests/run-tests.js
 ```
 
-阶段一的 7 项 + 阶段二的 5 项，**12 项全部通过** ✔（这是阶段一的历史记录；当前全套自动测试为 **45 项**）。最关键的那一项 **T1 就是验收本身**：晚上咖啡店，两人都在场 → 私下跟同事说「蓝鲸不要回头」→ 群里说一句 → 结束本场（不再生成摘要）→ 转头去跟店主说话，又给店主塞了 15 条旧事触发长期记忆压缩 → 断言：
+阶段一的 7 项 + 阶段二的 5 项，**12 项全部通过** ✔（这是阶段一的历史记录；当前全套自动测试为 **53 项**）。最关键的那一项 **T1 就是验收本身**：晚上咖啡店，两人都在场 → 私下跟同事说「蓝鲸不要回头」→ 群里说一句 → 结束本场（不再生成摘要）→ 转头去跟店主说话，又给店主塞了 15 条旧事触发长期记忆压缩 → 断言：
 
 - 给店主的**对话 / 记忆压缩**调用的完整请求里都搜不到「蓝鲸 / 暗号」；
 - 假接口**真正收到**的店主侧请求体里也搜不到（不只信记录）；
@@ -234,7 +252,7 @@ node tests/run-tests.js
 其余的：T2「你刚听到的」只放本场且带时间地点；T3 压缩只压最旧的 3 条、剩 12 条原文、`log` 一条没删；T3b 模拟模式本地压缩不产生调用；T4 旧档 v1 → v6、旧原文与旧摘要记录不变、残留草稿清理、新档写到新位置；T5 保存失败报错 + 重试恢复；T6 调用记录完整、不含密钥、只留最近 30 条。
 
 > 还有一份可选的真浏览器冒烟测试（用本机 Edge 无头模式打开真正的 `index.html`，走一遍界面）：
-> `node tests/browser-smoke.js` —— 当前 **103 项**通过（IndexedDB 在 `file://` 下可用、旧档迁移、结束本场不弹摘要且原话按 witnesses 留档、调试筛选、重开只回滚游戏内容并保留配置/角色卡/世界书/头像、互动事件动作轮的提示/动作入账/流式隐藏元数据/调试区块、微信无事件动作注入、保存失败横幅、手机聊天界面走一遍）。
+> `node tests/browser-smoke.js` —— 当前 **139 项**通过（IndexedDB 在 `file://` 下可用、旧档迁移、结束本场不弹摘要且原话按 witnesses 留档、调试筛选、重开只回滚游戏内容并保留配置/角色卡/世界书/头像、互动事件动作轮的提示/动作入账/流式隐藏元数据/调试区块、微信无事件动作注入、内容库管理、剧情卡片与媒体资源库全链路、保存失败横幅、手机聊天界面走一遍）。
 
 ### 手动验证（关掉旧标签页、重新打开 `index.html`）
 
@@ -469,8 +487,8 @@ node tests/run-tests.js
 │  ├─ ui.js            界面（顶栏、地图热点、场景插画与信息、频道列表、大世界对话区、微信私聊、日志/任务/调试/设置弹窗）
 │  └─ main.js          异步装配（先等 State.load 再启动界面）
 └─ tests/
-   ├─ run-tests.js     自动测试（纯 Node，45 项）
-   └─ browser-smoke.js 可选：Edge 无头浏览器冒烟（103 项）
+   ├─ run-tests.js     自动测试（纯 Node，53 项）
+   └─ browser-smoke.js 可选：Edge 无头浏览器冒烟（139 项）
 ```
 
 ## 存档

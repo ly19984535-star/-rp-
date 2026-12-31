@@ -46,7 +46,11 @@ const LOAD_FILES = [
   "data/tasks.js",
   "js/store.js",
   "js/ccard.js",
+  "js/presentation.js",
   "js/state.js",
+  "js/media-store.js",
+  "js/story-engine.js",
+  "js/story-cards.js",
   "js/memory.js",
   "js/pool-engine.js",
   "js/content-rules.js",
@@ -143,6 +147,50 @@ function realSettings(G, s) {
 // vm 沙盒里的对象/数组属于另一个 realm，直接 deepStrictEqual 会因为原型不同而失败；
 // 统一转成纯 JSON 再比（数值和顺序都保留）
 function J(x) { return JSON.parse(JSON.stringify(x)); }
+
+/* ---------- 剧情卡片 / 媒体资源库测试辅助 ---------- */
+
+function demoStoryRaw() {
+  return JSON.parse(fs.readFileSync(path.join(ROOT, "examples", "story-demo.json"), "utf8"));
+}
+
+// 给 MediaStore 用的 duck-typed File（Node 沙盒没有真实 File）
+function fakeMediaFile(bytes, name, type) {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  return {
+    name: name || "test.bin",
+    size: bytes.length,
+    type: type || "",
+    arrayBuffer: async () => buf
+  };
+}
+function pngBytes(extra, seed) {
+  const total = Math.max(16, extra || 0);
+  const b = new Uint8Array(total);
+  [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A].forEach((v, i) => { b[i] = v; });
+  for (let i = 8; i < total; i++) b[i] = (i * 31 + (seed || 0)) & 0xFF;
+  return b;
+}
+function gifBytes() {
+  const s = "GIF89a" + "test-gif-frame";
+  return Uint8Array.from(Array.from(s).map((c) => c.charCodeAt(0)));
+}
+function mp4Bytes() {
+  const head = [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D];
+  return Uint8Array.from(head.concat([1, 2, 3, 4, 5, 6, 7, 8]));
+}
+function webmBytes() {
+  return Uint8Array.from([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6D]);
+}
+
+async function newStoryEnv() {
+  const env = createEnv();
+  const { G } = env;
+  await G.State.load();
+  await G.MediaStore.load();
+  await G.StoryEngine.load();
+  return env;
+}
 
 /* ---------- 简单测试跑器 ---------- */
 
@@ -4229,6 +4277,771 @@ async function main() {
     assert.strictEqual(actLow["user.sim.blocked_act"] || 0, 0, "硬性禁用动作在所有低画像模拟中始终 0 次");
     assert.strictEqual(actHigh["user.sim.blocked_act"] || 0, 0, "硬性禁用动作在所有高画像模拟中始终 0 次");
     console.log("      · 分布模拟（各 " + SIM_COUNT + " 次）：事件 低画像=" + JSON.stringify(evLow) + " 高画像=" + JSON.stringify(evHigh) + "；动作 低画像=" + JSON.stringify(actLow) + " 高画像=" + JSON.stringify(actHigh));
+  });
+
+  /* ---------- T40 表现层：内容/表现分离、主题回退、背景解析 ---------- */
+  await test("T40 表现层：消息信封保留发言人，主题缺失回退默认，背景按发言人/场景/媒体规则解析且不改 DOM", async () => {
+    const env = createEnv();
+    const { G } = env;
+    const P = G.Presentation;
+    assert.strictEqual(P.PRESENTATION_VERSION, 1);
+
+    const dlg = P.messageEnvelope({ id: "m1", type: "dialogue", speakerId: "colleague", content: "晚点见。" });
+    assert.strictEqual(dlg.type, "dialogue");
+    assert.strictEqual(dlg.speakerId, "colleague", "发言人 ID 必须保留");
+    assert.strictEqual(dlg.content, "晚点见。");
+    assert.strictEqual(dlg.presentation.variant, "character-dialogue");
+    assert.strictEqual(dlg.presentation.themeId, "default");
+    assert.strictEqual(dlg.presentation.version, 1);
+
+    const nar = P.messageEnvelope({ type: "narration", content: "雨落下来。" });
+    assert.strictEqual(nar.speakerId, "narrator");
+    assert.strictEqual(nar.presentation.variant, "narrator");
+
+    const normalized = P.normalizePresentation({ variant: "bad variant", themeId: "bad id!", mediaDisplay: "weird", bubbleOpacity: 5 });
+    assert.strictEqual(normalized.variant, "default", "非法 variant 回退默认");
+    assert.strictEqual(normalized.themeId, "default", "非法 themeId 回退默认");
+    assert.strictEqual(normalized.mediaDisplay, "contain");
+    assert.strictEqual(normalized.bubbleOpacity, 1, "透明度只做数据规范化，不写视觉设置");
+
+    assert.strictEqual(P.resolveTheme("nope").fallback, true);
+    assert.strictEqual(P.resolveTheme("nope").resolvedId, "default");
+    const reg = P.registerTheme({ id: "user.night", label: "夜色", tokens: { bg: "#000" } });
+    assert.strictEqual(reg.ok, true);
+    assert.strictEqual(P.resolveTheme("user.night").fallback, false);
+    assert.strictEqual(P.resolveTheme("user.night").resolvedId, "user.night");
+
+    const bgSpeaker = P.resolveBackground({}, { speakerId: "colleague", place: "cafe" });
+    assert.strictEqual(bgSpeaker.backgroundId, "speaker:colleague");
+    assert.strictEqual(bgSpeaker.source, "speaker");
+    const bgNarr = P.resolveBackground({}, { kind: "narration", speakerId: "narrator", place: "cafe" });
+    assert.strictEqual(bgNarr.backgroundId, "scene:cafe", "旁白默认场景背景");
+    const bgFixed = P.resolveBackground({ backgroundId: "custom-bg" }, { place: "cafe" });
+    assert.strictEqual(bgFixed.source, "fixed");
+    const bgMedia = P.resolveBackground({}, { kind: "story-media", assetId: "img.test", place: "cafe" });
+    assert.strictEqual(bgMedia.backgroundId, "story-media:img.test");
+    assert.strictEqual(bgMedia.source, "story-media");
+
+    const data = P.messageData(dlg, { place: "cafe" });
+    assert.strictEqual(data.speakerId, "colleague");
+    assert.strictEqual(data.variant, "character-dialogue");
+    assert.strictEqual(data.backgroundId, "speaker:colleague");
+
+    const pack = { packId: "p.demo", packName: "P", packVersion: "1.0.0", presentation: { themeId: "user.night" } };
+    const node = { id: "n1", type: "text", body: "x", speakerId: "colleague" };
+    const pres = P.storyCardPresentation(node, pack, { place: "cafe" });
+    assert.strictEqual(pres.variant, "story-text");
+    assert.strictEqual(pres.themeId, "user.night");
+    assert.strictEqual(pres.resolvedThemeId, "user.night", "主题注册后由表现层解析，不改剧情节点");
+    const badPack = { packId: "p.demo", packName: "P", packVersion: "1.0.0", presentation: { themeId: "missing-theme" } };
+    assert.strictEqual(P.storyCardPresentation(node, badPack, { place: "cafe" }).resolvedThemeId, "default", "未注册主题回退默认");
+    const mediaPres = P.storyCardPresentation({ id: "m", type: "media", mediaType: "video", assetId: "vid.1", display: "cover", maxWidth: 320 }, pack, {});
+    assert.strictEqual(mediaPres.variant, "story-video");
+    assert.strictEqual(mediaPres.mediaDisplay, "cover");
+    assert.strictEqual(mediaPres.maxWidth, 320);
+    assert.strictEqual(mediaPres.backgroundId, "story-media:vid.1");
+  });
+
+  /* ---------- T41 剧情 JSON 校验、预览、导入冲突、启停、导出与持久化 ---------- */
+  await test("T41 剧情包：示例 JSON 校验通过；错误/警告清晰；同 ID 替换需明确；导出不含启用状态且重载仍在", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine;
+    const raw = demoStoryRaw();
+
+    const preview = await SE.previewImport(raw);
+    assert.strictEqual(preview.ok, true, "示例剧情应通过校验：" + JSON.stringify(preview.errors));
+    assert.strictEqual(preview.summary.packId, "demo.first-step");
+    assert.strictEqual(preview.summary.nodeCount, 8);
+    assert.ok(preview.summary.cardTypes.includes("text") && preview.summary.cardTypes.includes("input") && preview.summary.cardTypes.includes("choice") && preview.summary.cardTypes.includes("end"));
+    assert.deepStrictEqual(J(preview.summary.unreachable), []);
+    assert.strictEqual(preview.existing, null);
+
+    // 校验错误与警告
+    const bad = J(raw);
+    bad.schemaVersion = 2;
+    bad.packId = "bad pack!";
+    bad.nodes[0].nextNodeId = "no_such_node";
+    const bp = await SE.previewImport(bad);
+    assert.strictEqual(bp.ok, false);
+    assert.ok(bp.errors.some((e) => e.includes("schemaVersion")));
+    assert.ok(bp.errors.some((e) => e.includes("packId 不合法")));
+    assert.ok(bp.errors.some((e) => e.includes("指向不存在的节点")));
+
+    // 条件里禁止表达式/未知结构
+    const badCond = J(raw);
+    badCond.nodes[0].branches = [{ when: { eval: "1+1" }, nextNodeId: "greet" }];
+    const bc = await SE.previewImport(badCond);
+    assert.strictEqual(bc.ok, false);
+    assert.ok(bc.errors.some((e) => e.includes("禁止 eval") || e.includes("条件无法识别")), "条件系统拒绝 eval/未知结构：" + bc.errors.join("；"));
+
+    // 警告：不可达节点 + 台词未给 speakerId + 带声音 autoplay
+    const warnPack = {
+      schemaVersion: 1, packType: "story", packId: "test.warnings", packName: "警告测试", packVersion: "1.0.0",
+      entryNodeId: "a",
+      nodes: [
+        { id: "a", type: "text", textType: "dialogue", body: "没有发言人的台词", nextNodeId: "end" },
+        { id: "end", type: "end" },
+        { id: "orphan", type: "text", body: "走不到", nextNodeId: "end" }
+      ]
+    };
+    const wp = await SE.previewImport(warnPack);
+    assert.strictEqual(wp.ok, true);
+    assert.ok(wp.warnings.some((w) => w.includes("speakerId")));
+    assert.ok(wp.warnings.some((w) => w.includes("不可达节点")));
+
+    // 媒体资源不存在时拒绝引用，不把二进制塞进 JSON
+    const mediaMissing = {
+      schemaVersion: 1, packId: "test.media.missing", packName: "媒体缺失", packVersion: "1.0.0", entryNodeId: "m",
+      nodes: [{ id: "m", type: "media", mediaType: "image", assetId: "not_there", nextNodeId: "end" }, { id: "end", type: "end" }]
+    };
+    const mp = await SE.previewImport(mediaMissing);
+    assert.strictEqual(mp.ok, false);
+    assert.ok(mp.errors.some((e) => e.includes("媒体资源不存在：not_there")));
+
+    // 导入 → 同 ID 冲突 → 明确替换 → 导出 → 停用/启用 → 重载 → 卸载
+    let r = await SE.importPack(raw);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.pack.enabled, true);
+    let r2 = await SE.importPack(raw);
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.code, "PACK_EXISTS");
+    assert.strictEqual(r2.existing.packId, "demo.first-step");
+
+    const changed = J(raw);
+    changed.packVersion = "1.0.1";
+    const r3 = await SE.importPack(changed, { replaceExisting: true });
+    assert.strictEqual(r3.ok, true);
+    assert.strictEqual(r3.replaced, true);
+    assert.strictEqual(r3.pack.packVersion, "1.0.1");
+
+    assert.strictEqual((await SE.setEnabled("demo.first-step", false)).ok, true);
+    assert.strictEqual(SE.listPacks().find((p) => p.packId === "demo.first-step").enabled, false);
+
+    const exported = JSON.parse(SE.exportPack("demo.first-step"));
+    assert.strictEqual(exported.schemaVersion, 1);
+    assert.strictEqual(exported.packType, "story");
+    assert.strictEqual(exported.packVersion, "1.0.1");
+    assert.ok(Array.isArray(exported.nodes) && exported.nodes.length === 8);
+    assert.ok(!("enabled" in exported), "导出的是剧情包本体，不带运行库启用状态");
+
+    // 模拟重新打开游戏：模块内存清空后从独立存储读回
+    await SE.reload();
+    assert.strictEqual(SE.listPacks().length, 1);
+    assert.strictEqual(SE.getPack("demo.first-step").packVersion, "1.0.1");
+    assert.strictEqual(SE.listPacks()[0].enabled, false);
+    assert.strictEqual((await SE.setEnabled("demo.first-step", true)).ok, true);
+
+    // 卸载不影响独立媒体库（此处未导入媒体，仅确认接口正常）
+    const rm = await SE.removePack("demo.first-step");
+    assert.strictEqual(rm.ok, true);
+    assert.strictEqual(SE.listPacks().length, 0);
+    await SE.reload();
+    assert.strictEqual(SE.listPacks().length, 0, "卸载应持久化");
+  });
+
+  /* ---------- T42 剧情流程：文本 → 输入（写玩家资料）→ 分支选择 → 结束；防重复与过期卡片 ---------- */
+  await test("T42 剧情流程：示例剧情顺序执行；必填校验；姓名写入统一玩家资料；分支跳转；重复提交/旧卡片被拒绝；结束后不再运行", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, ST = G.State;
+    const s = ST.get();
+    await SE.importPack(demoStoryRaw());
+
+    let r = SE.start(s, "demo.first-step");
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.nodeId, "open");
+    assert.strictEqual(r.status, "running");
+    assert.strictEqual(ST.get().story.version, 1);
+    assert.strictEqual(SE.isActive(s), true);
+
+    let card = r.card;
+    assert.strictEqual(card.cardType, "text");
+    assert.strictEqual(card.presentation.variant, "story-text");
+    assert.strictEqual(card.content.textType, "narration");
+    assert.strictEqual(card.content.title, "新的开始");
+    const openGuard = card.guard;
+
+    // 旧卡片重复点击：过期守卫拒绝，不会重复进入下一节点
+    const staleAfterOpen = SE.continueNode(s, openGuard);
+    assert.strictEqual(staleAfterOpen.ok, true);
+    assert.strictEqual(staleAfterOpen.nodeId, "ask_name");
+    const staleReplay = SE.continueNode(s, openGuard);
+    assert.strictEqual(staleReplay.ok, false);
+    assert.strictEqual(staleReplay.code, "STALE", "同一张旧卡片不能重复提交");
+
+    // 输入卡：必填校验
+    let inputRes = SE.getCard(s);
+    assert.strictEqual(inputRes.ok, true);
+    card = inputRes.card;
+    assert.strictEqual(card.cardType, "input");
+    assert.strictEqual(card.nodeId, "ask_name");
+    assert.ok(!("writeTo" in card.content.fields[0]), "卡片描述不暴露内部 writeTo 配置");
+    const askGuard = card.guard;
+
+    let badInput = SE.submitInput(s, { player_name: "   " }, askGuard);
+    assert.strictEqual(badInput.ok, false);
+    assert.strictEqual(badInput.code, "VALIDATION_FAILED");
+    assert.ok(badInput.errors[0].includes("不能为空"));
+    assert.strictEqual(SE.getActive(s).nodeId, "ask_name", "校验失败仍停在当前输入节点");
+    assert.strictEqual(s.playerStats.name, "", "校验失败不能写入玩家资料");
+
+    let tooLong = SE.submitInput(s, { player_name: "一".repeat(21) }, askGuard);
+    assert.strictEqual(tooLong.ok, false);
+    assert.strictEqual(tooLong.code, "VALIDATION_FAILED");
+    assert.ok(tooLong.errors[0].includes("不能超过 20 个字"));
+
+    // 正常提交：trim 后写入 player.name，继续到 greet，并执行 greet.setVariables
+    let okInput = SE.submitInput(s, { player_name: "  阿青  " }, askGuard);
+    assert.strictEqual(okInput.ok, true, JSON.stringify(okInput));
+    assert.strictEqual(okInput.nodeId, "greet");
+    assert.strictEqual(s.playerStats.name, "阿青", "输入结果必须写入统一玩家资料");
+    assert.ok(okInput.written.includes("player.name"));
+    assert.strictEqual(SE.getActive(s).variables.met, true, "进入节点时执行 setVariables");
+    assert.deepStrictEqual(J(SE.getActive(s).inputs.ask_name), { player_name: "阿青" });
+
+    // 旧的输入卡再次提交：过期拒绝，不覆盖姓名
+    const replayInput = SE.submitInput(s, { player_name: "篡改" }, askGuard);
+    assert.strictEqual(replayInput.ok, false);
+    assert.strictEqual(replayInput.code, "STALE");
+    assert.strictEqual(s.playerStats.name, "阿青");
+
+    // 文本继续 → 选择卡
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.nodeId, "greet");
+    const greetRes = SE.continueNode(s, card.guard);
+    assert.strictEqual(greetRes.ok, true);
+    assert.strictEqual(greetRes.nodeId, "choose_route");
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.cardType, "choice");
+    assert.deepStrictEqual(J(card.content.options.map((o) => o.id)), ["home", "walk"]);
+    const choiceGuard = card.guard;
+
+    // 选项不存在 / 类型不对
+    assert.strictEqual(SE.selectOption(s, "no_such_option", choiceGuard).code, "OPTION_NOT_FOUND");
+
+    const chooseRes = SE.selectOption(s, "home", choiceGuard);
+    assert.strictEqual(chooseRes.ok, true, JSON.stringify(chooseRes));
+    assert.strictEqual(chooseRes.nodeId, "home_branch");
+    assert.strictEqual(SE.getActive(s).variables.route, "home", "选项的 setVariables 生效");
+    assert.strictEqual(SE.getActive(s).choices.choose_route, "home");
+    const replayChoice = SE.selectOption(s, "walk", choiceGuard);
+    assert.strictEqual(replayChoice.ok, false);
+    assert.strictEqual(replayChoice.code, "STALE", "选择后不能再次提交同一选择");
+    assert.strictEqual(SE.getActive(s).variables.route, "home");
+
+    // 文本 → 结束节点
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.nodeId, "home_branch");
+    const homeRes = SE.continueNode(s, card.guard);
+    assert.strictEqual(homeRes.ok, true);
+    assert.strictEqual(homeRes.nodeId, "finish_home");
+    assert.strictEqual(homeRes.status, "ended");
+    assert.strictEqual(homeRes.ended, true);
+    assert.strictEqual(SE.isActive(s), false, "结束后不再是进行中剧情");
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.cardType, "end");
+    assert.ok((SE.getActive(s).completedNodes || []).includes("finish_home"));
+    assert.strictEqual(SE.continueNode(s, card.guard).code, "ALREADY_ENDED");
+    assert.strictEqual(SE.submitInput(s, {}, card.guard).code, "ALREADY_ENDED");
+
+    // 新剧情覆盖旧剧情：旧进度归档进 history，不丢历史
+    const again = SE.start(s, "demo.first-step", { force: true });
+    assert.strictEqual(again.ok, true);
+    assert.ok(Array.isArray(s.story.history) && s.story.history.length === 1);
+    assert.strictEqual(s.story.history[0].status, "ended");
+    assert.strictEqual(s.story.history[0].choices.choose_route, "home");
+    await ST.flush();
+  });
+
+  /* ---------- T43 玩家姓名进入模型上下文；剧情内部变量默认不暴露 ---------- */
+  await test("T43 剧情输入写入统一玩家资料：模型请求注入【玩家资料】但不泄露剧情内部变量；显式白名单才暴露", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, ST = G.State, M = G.Model;
+    const s = ST.get();
+    s.settings.mock = true;
+    s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+    const col = ST.charById("colleague");
+
+    // 姓名为空时不注入玩家资料块（保持旧行为）
+    const reqEmpty = M.buildRequest(s, col, null, "你好");
+    assert.ok(!reqEmpty.messages[1].content.includes("【玩家资料】"), "未填姓名时不应多出玩家资料块");
+    assert.deepStrictEqual(J(SE.modelContext(s)), { player: { name: "" } });
+
+    await SE.importPack(demoStoryRaw());
+    assert.strictEqual(SE.start(s, "demo.first-step").ok, true);
+    let card = SE.getCard(s).card;
+    assert.strictEqual(SE.continueNode(s, card.guard).nodeId, "ask_name");
+    card = SE.getCard(s).card;
+    const res = SE.submitInput(s, { player_name: "阿青" }, card.guard);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(s.playerStats.name, "阿青");
+
+    // 塞入一个明显的剧情内部变量，确认默认不出现在请求或 interface 里
+    SE.getActive(s).variables.hidden_token = "ST_INTERNAL_SECRET_99";
+    const req = M.buildRequest(s, col, null, "今天怎么样？");
+    const usr = req.messages[1].content;
+    assert.ok(usr.includes("【玩家资料】"), "填了姓名后模型请求应包含玩家资料块");
+    assert.ok(usr.includes("阿青"), "玩家姓名应进入模型上下文");
+    assert.ok(!usr.includes("ST_INTERNAL_SECRET_99"), "剧情内部变量默认不能泄露给模型");
+    assert.ok(!usr.includes("hidden_token"));
+
+    const ctx = SE.modelContext(s);
+    assert.deepStrictEqual(J(ctx), { player: { name: "阿青" } });
+    const ctxFull = SE.modelContext(s, { allowStory: true });
+    assert.strictEqual(ctxFull.story.packId, "demo.first-step");
+    assert.ok(!("variables" in ctxFull.story), "未显式 exposeVariables 时不带任何变量");
+    const ctxWhite = SE.modelContext(s, { allowStory: true, exposeVariables: ["hidden_token", "not_defined"] });
+    assert.deepStrictEqual(J(ctxWhite.story.variables), { hidden_token: "ST_INTERNAL_SECRET_99" });
+
+    // 微信请求同样能读取玩家姓名
+    const chat = G.Phone.createPrivate(s, "colleague").chat;
+    const preq = M.buildPhoneRequest(s, col, chat, "在吗");
+    assert.ok(preq.messages[1].content.includes("【玩家资料】") && preq.messages[1].content.includes("阿青"), "微信模式也应注入玩家姓名");
+    await ST.flush();
+  });
+
+  /* ---------- T44 媒体资源库：格式识别、去重、存储失败、引用保护、持久化、URL 释放 ---------- */
+  await test("T44 媒体资源库：文件头识别图片/GIF/视频；同文件去重；ID 冲突/格式错误/配额不足有明确错误；引用防误删；重载仍在；取消加载释放 URL", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const MS = G.MediaStore, SE = G.StoryEngine;
+
+    // 文件头识别（不信任扩展名）
+    assert.strictEqual(MS.detectFormat(Uint8Array.from([0xFF, 0xD8, 0xFF, 0xE0])).kind, "image");
+    assert.strictEqual(MS.detectFormat(Uint8Array.from([0xFF, 0xD8, 0xFF, 0xE0])).mime, "image/jpeg");
+    assert.strictEqual(MS.detectFormat(gifBytes()).kind, "gif");
+    const staticWebp = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 0, 0, 0, 0, 0]);
+    const animWebp = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58, 0, 0, 0, 0, 0x02]);
+    assert.strictEqual(MS.detectFormat(staticWebp).kind, "image");
+    assert.strictEqual(MS.detectFormat(animWebp).kind, "gif");
+    assert.strictEqual(MS.detectFormat(mp4Bytes()).kind, "video");
+    assert.strictEqual(MS.detectFormat(mp4Bytes()).mime, "video/mp4");
+    assert.strictEqual(MS.detectFormat(webmBytes()).kind, "video");
+    assert.strictEqual(MS.detectFormat(webmBytes()).mime, "video/webm");
+    assert.strictEqual(MS.detectFormat(Uint8Array.from([1, 2, 3, 4, 5])), null);
+
+    // 导入图片
+    const png = pngBytes(64, 1);
+    let r = await MS.importFile(fakeMediaFile(png, "scene.png", "image/png"), { assetId: "img.test" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.id, "img.test");
+    assert.strictEqual(r.duplicate, false);
+    assert.strictEqual(r.asset.kind, "image");
+    assert.strictEqual(r.asset.mime, "image/png");
+    assert.strictEqual(r.asset.size, png.length);
+    assert.strictEqual(r.asset.hasData, true);
+    assert.ok(MS.getRecord("img.test").dataUrl.startsWith("data:image/png;base64,"), "localStorage 回退模式存 dataUrl");
+
+    // 同内容重复导入：复用已有资源，不重复占用
+    r = await MS.importFile(fakeMediaFile(png, "same-content-new-name.png", "image/png"), { assetId: "img.other" });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.duplicate, true, "相同文件应复用已有资源");
+    assert.strictEqual(r.id, "img.test");
+    assert.ok(r.message.includes("复用"));
+
+    // 同 ID 不同内容 → ID_EXISTS
+    r = await MS.importFile(fakeMediaFile(pngBytes(80, 2), "other.png", "image/png"), { assetId: "img.test" });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "ID_EXISTS");
+
+    // 不支持的格式（按文件头，改扩展名无效）
+    r = await MS.importFile(fakeMediaFile(Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]), "fake.png", "image/png"), { assetId: "bad.file" });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "UNSUPPORTED_FORMAT");
+    assert.ok(r.message.includes("仅支持"));
+
+    // 空文件 / 无文件 / 非法 ID
+    assert.strictEqual((await MS.importFile(fakeMediaFile(new Uint8Array(0), "empty.png"), { assetId: "empty.png" })).code, "EMPTY_FILE");
+    assert.strictEqual((await MS.importFile(null, { assetId: "none" })).code, "NO_FILE");
+    assert.strictEqual((await MS.importFile(fakeMediaFile(png, "x.png"), { assetId: "bad id!" })).code, "BAD_ID");
+
+    // GIF / 视频导入
+    r = await MS.importFile(fakeMediaFile(gifBytes(), "anim.gif", "image/gif"), { assetId: "gif.test" });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.asset.kind, "gif");
+    r = await MS.importFile(fakeMediaFile(mp4Bytes(), "clip.mp4", "video/mp4"), { assetId: "vid.test" });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.asset.kind, "video");
+    assert.strictEqual(r.asset.mime, "video/mp4");
+
+    // 持久化：重新加载后资源与内容仍在
+    await MS.reload();
+    assert.strictEqual(MS.getMeta("img.test").kind, "image");
+    assert.strictEqual(MS.getMeta("gif.test").kind, "gif");
+    assert.strictEqual(MS.getMeta("vid.test").kind, "video");
+    const urlRes = await MS.getURL("img.test");
+    assert.strictEqual(urlRes.ok, true);
+    assert.ok(urlRes.url.startsWith("data:image/png;base64,"));
+    assert.strictEqual(urlRes.revocable, false, "dataUrl 不需要 revoke");
+    const bytesBack = await MS.getBytes("img.test");
+    assert.strictEqual(bytesBack.length, png.length);
+    assert.strictEqual(bytesBack[0], 0x89);
+    assert.strictEqual(bytesBack[7], 0x0A);
+
+    const manifest = MS.exportManifest(["img.test"]);
+    assert.strictEqual(manifest.schemaVersion, 1);
+    assert.strictEqual(manifest.assets[0].id, "img.test");
+    assert.ok(!("dataUrl" in manifest.assets[0]) && !("bytes" in manifest.assets[0]) && !("blob" in manifest.assets[0]), "媒体清单不含二进制本体");
+
+    const usage = MS.usage();
+    assert.ok(usage.count >= 3 && usage.bytes > 0 && usage.limitBytes === 200 * 1024 * 1024);
+    const est = await MS.estimate();
+    assert.strictEqual(typeof est.supported, "boolean");
+
+    // 引用保护：被剧情引用的资源默认阻止删除，force 才删
+    const mediaPack = {
+      schemaVersion: 1, packId: "test.media.ref", packName: "媒体引用测试", packVersion: "1.0.0", entryNodeId: "m",
+      nodes: [
+        { id: "m", type: "media", mediaType: "image", assetId: "img.test", display: "cover", nextNodeId: "end" },
+        { id: "end", type: "end" }
+      ]
+    };
+    const pr = await SE.previewImport(mediaPack);
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr.errors));
+    assert.ok(pr.summary.assetRefs.some((a) => a.assetId === "img.test"));
+    await SE.importPack(mediaPack);
+    assert.deepStrictEqual(J(SE.referencingPacks("img.test").map((p) => p.packId)), ["test.media.ref"]);
+    assert.deepStrictEqual(J(SE.allReferencedAssets()), ["img.test"]);
+
+    r = await MS.deleteAsset("img.test");
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "REFERENCED");
+    assert.ok(Array.isArray(r.referencedBy) && r.referencedBy[0].packId === "test.media.ref");
+    assert.ok(MS.has("img.test"), "被引用时默认不能删");
+
+    // 类型不匹配也要报错
+    const wrongKind = J(mediaPack);
+    wrongKind.packId = "test.media.kind"; wrongKind.nodes[0].mediaType = "video";
+    const wk = await SE.previewImport(wrongKind);
+    assert.strictEqual(wk.ok, false);
+    assert.ok(wk.errors.some((e) => e.includes("媒体类型不匹配")));
+
+    r = await MS.deleteAsset("img.test", { force: true });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.forced, true);
+    assert.strictEqual(MS.has("img.test"), false);
+    assert.strictEqual(SE.referencingPacks("img.test").length, 1, "强制删除媒体不会改动剧情包里的 assetId 引用（运行时卡片按资源丢失处理）");
+    const afterDelete = SE.start(G.State.get(), "test.media.ref", { force: true });
+    assert.strictEqual(afterDelete.ok, true);
+    assert.strictEqual(afterDelete.card.cardType, "image");
+    assert.strictEqual(afterDelete.card.content.assetId, "img.test");
+    const afterDeleteUrl = await MS.getURL("img.test");
+    assert.strictEqual(afterDeleteUrl.ok, false);
+    assert.strictEqual(afterDeleteUrl.code, "NOT_FOUND", "强制删除后被引用的资源无法再取到地址，卡片应显示占位）；");
+
+    // 配额不足：localStorage 写失败给出明确错误，且不残留半成品记录
+    env.ls.failKey = G.Store.LS_MEDIA || "textgame.media.v1";
+    r = await MS.importFile(fakeMediaFile(pngBytes(96, 3), "quota.png"), { assetId: "img.quota" });
+    env.ls.failKey = null;
+    assert.strictEqual(r.ok, false);
+    assert.ok(["QUOTA_EXCEEDED", "STORAGE_FAILED"].includes(r.code), "存储失败应返回明确错误码：" + r.code);
+    assert.ok(/存储|空间|写入/.test(r.message));
+    assert.strictEqual(MS.has("img.quota"), false, "写入失败不应把记录留在内存里");
+
+    // 回退模式单文件上限
+    const huge = pngBytes(MS.LS_MAX_FILE_BYTES + 10, 4);
+    r = await MS.importFile(fakeMediaFile(huge, "big.png"), { assetId: "img.huge" });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "LS_LIMIT");
+
+    // 回退模式总容量上限（约 1.5MB）
+    const block = MS.LS_MAX_FILE_BYTES - 1024; // ~511KB
+    for (let i = 0; i < 3; i++) {
+      const rr = await MS.importFile(fakeMediaFile(pngBytes(block, 10 + i), "chunk" + i + ".png"), { assetId: "chunk." + i });
+      assert.strictEqual(rr.ok, true, "前 3 块应能导入：" + JSON.stringify(rr));
+    }
+    r = await MS.importFile(fakeMediaFile(pngBytes(block, 20), "chunk3.png"), { assetId: "chunk.3" });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "LS_LIMIT");
+    assert.ok(r.message.includes("总容量"));
+
+    // 卡片媒体 URL 释放：取消（卡片已切换）时立刻释放；releaseCardMedia 释放登记 URL
+    const released = [];
+    const fakeBox = { isConnected: false, querySelector: () => null };
+    const fakeRoot = { querySelector: (sel) => (sel === "[data-story-media]" ? fakeBox : null) };
+    const mediaCard = { cardType: "image", content: { mediaType: "image", assetId: "gif.test" } };
+    const loadRes = await G.StoryCards.loadMedia(fakeRoot, mediaCard, {
+      url: async () => ({ ok: true, url: "blob:fake/cancel", revocable: true }),
+      release: (u) => released.push(u)
+    });
+    assert.strictEqual(loadRes.ok, false);
+    assert.strictEqual(loadRes.code, "CANCELLED");
+    assert.deepStrictEqual(released, ["blob:fake/cancel"], "卡片切换后应释放异步取得的对象 URL");
+
+    const box2 = { _storyMediaUrl: "blob:fake/active", _storyMediaRelease: (u) => released.push(u) };
+    const freed = G.StoryCards.releaseCardMedia({ querySelectorAll: () => [box2] });
+    assert.strictEqual(freed, 1);
+    assert.deepStrictEqual(released, ["blob:fake/cancel", "blob:fake/active"]);
+    assert.strictEqual(box2._storyMediaUrl, "");
+  });
+
+  /* ---------- T45 卡片渲染：文本/输入/选择/图片/动图/视频/结束；转义安全；自动播放限制 ---------- */
+  await test("T45 卡片渲染：七类卡片结构正确、内容转义、发言人/表现配置写入 data 属性；视频默认不自动播放且带声音 autoplay 被忽略", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SC = G.StoryCards, SE = G.StoryEngine, ST = G.State;
+    assert.strictEqual(SC.STORY_CARDS_VERSION, 1);
+
+    // 文本卡：HTML 转义 + 对话发言人
+    const textCard = {
+      id: "t1", nodeId: "t1", nodeType: "text", cardType: "text", runId: "run1", visitSeq: 2,
+      content: { title: "标题<script>", body: "正文<img src=x onerror=alert(1)> & <b>不是标签</b>", textType: "dialogue", speakerId: "colleague", confirmLabel: "继续" },
+      presentation: { variant: "story-text", themeId: "default", resolvedThemeId: "default", backgroundId: "speaker:colleague", backgroundSource: "speaker" }
+    };
+    let html = SC.renderCard(textCard, { speakerName: "林岸" });
+    assert.ok(html.includes("story-card-text") && html.includes("text-dialogue"));
+    assert.ok(html.includes("data-speaker-id=\"colleague\"") && html.includes("data-presentation-variant=\"story-text\""));
+    assert.ok(html.includes("data-background-id=\"speaker:colleague\"") && html.includes("data-background-source=\"speaker\""));
+    assert.ok(html.includes("林岸"));
+    assert.ok(html.includes("&lt;script&gt;") && html.includes("&lt;img src=x onerror=alert(1)&gt;"), "所有用户文本必须转义");
+    assert.ok(!html.includes("<script>") && !html.includes("<img src=x"), "不能出现未转义 HTML");
+    assert.ok(html.includes("data-story-action=\"continue\""));
+
+    // 输入卡（从引擎获取真实结构）
+    await SE.importPack(demoStoryRaw());
+    const s = ST.get();
+    SE.start(s, "demo.first-step");
+    let engineCard = SE.getCard(s).card;
+    SE.continueNode(s, engineCard.guard);
+    engineCard = SE.getCard(s).card;
+    html = SC.renderCard(engineCard);
+    assert.ok(html.includes("<form") && html.includes("novalidate") && html.includes("story-card-input"));
+    assert.ok(html.includes("data-card-type=\"input\"") && html.includes("data-field-id=\"player_name\""));
+    assert.ok(html.includes("required aria-required=\"true\"") && html.includes("maxlength=\"20\""));
+    assert.ok(html.includes("最多 20 个字") && html.includes("data-story-action=\"submit-input\""));
+    assert.ok(!html.includes("writeTo") && !html.includes("player.name"), "卡片 HTML 不暴露内部数据写入配置");
+    assert.ok(html.includes("data-story-error"));
+
+    // 选择卡（真实流程）
+    SE.submitInput(s, { player_name: "测试" }, engineCard.guard);
+    engineCard = SE.getCard(s).card;
+    SE.continueNode(s, engineCard.guard);
+    engineCard = SE.getCard(s).card;
+    assert.strictEqual(engineCard.cardType, "choice");
+    html = SC.renderCard(engineCard);
+    assert.ok(html.includes("story-card-choice") && html.includes("role=\"group\""));
+    assert.ok(html.includes("data-option-id=\"home\"") && html.includes("data-option-id=\"walk\""));
+    assert.ok(html.includes("先回家") && html.includes("沿着街走一走"));
+    assert.ok(html.includes("story-option-desc"));
+
+    // 结束卡
+    html = SC.renderCard({ cardType: "end", id: "e1", nodeId: "e1", nodeType: "end", content: { title: "完", body: "回到聊天", confirmLabel: "返回聊天" }, presentation: {} });
+    assert.ok(html.includes("story-card-end") && html.includes("data-story-action=\"close\"") && html.includes("返回聊天"));
+
+    // 图片卡：不直接写 src；display / 最大宽高 / contain/cover；alt 转义
+    html = SC.renderCard({
+      id: "img1", nodeId: "img1", nodeType: "media", cardType: "image", runId: "r", visitSeq: 1,
+      content: { mediaType: "image", assetId: "img.test", title: "场景", body: "图注", alt: "<图>", display: "cover", maxWidth: 320, maxHeight: 240, confirmLabel: "继续" },
+      presentation: { variant: "story-image", mediaDisplay: "cover" }
+    });
+    assert.ok(html.includes("story-card-image") && html.includes("story-card-media"));
+    assert.ok(html.includes("data-media-type=\"image\"") && html.includes("data-asset-id=\"img.test\""));
+    assert.ok(html.includes("data-display=\"cover\"") && html.includes("style=\"max-width:320px;max-height:240px\""));
+    assert.ok(html.includes("alt=\"&lt;图&gt;\"") && html.includes("data-media-placeholder") && html.includes("data-media-el=\"image\""));
+    assert.ok(!/\ssrc=/.test(html), "媒体地址由 MediaStore 异步加载，不在首屏 HTML 里写 src");
+
+    // 动图卡
+    html = SC.renderCard({
+      id: "gif1", nodeId: "gif1", nodeType: "media", cardType: "gif",
+      content: { mediaType: "gif", assetId: "gif.test", display: "contain" }, presentation: { variant: "story-gif" }
+    });
+    assert.ok(html.includes("story-card-gif") && html.includes("data-media-el=\"gif\""));
+
+    // 视频卡：默认只有 controls 等，不带 autoplay；带声音的 autoplay 被忽略并提示
+    const videoBase = {
+      id: "v1", nodeId: "v1", nodeType: "media", cardType: "video",
+      content: { mediaType: "video", assetId: "vid.test", display: "contain", confirmLabel: "继续", autoplay: true, muted: false, loop: true },
+      presentation: { variant: "story-video" }
+    };
+    html = SC.renderCard(videoBase);
+    assert.ok(html.includes("<video") && html.includes("controls") && html.includes("playsinline") && html.includes("loop"));
+    assert.ok(!/\sautoplay(?:\s|>)/.test(html), "带声音时不能假设可以自动播放");
+    assert.ok(!/\smuted(?:\s|>)/.test(html));
+    assert.ok(html.includes("浏览器不允许带声音自动播放，请手动点击播放"));
+    html = SC.renderCard({ id: "v2", nodeId: "v2", nodeType: "media", cardType: "video", content: { mediaType: "video", assetId: "vid.test", autoplay: true, muted: true }, presentation: {} });
+    assert.ok(/\sautoplay(?:\s|>)/.test(html) && /\smuted(?:\s|>)/.test(html), "静音且声明 autoplay 才允许自动播放");
+    assert.ok(!html.includes("浏览器不允许带声音自动播放"));
+
+    // 缺省表现配置也能渲染；非法/未知卡片有明确错误
+    html = SC.renderCard({ cardType: "text", content: { body: "没有 presentation" } });
+    assert.ok(html.includes("story-card-text") && html.includes("data-theme-id=\"default\"") && html.includes("data-presentation-variant=\"story-text\""));
+    assert.ok(SC.renderCard({ cardType: "unknown" }).includes("不支持的卡片类型"));
+    assert.ok(SC.renderCard(null).includes("无效的剧情卡片"));
+  });
+
+  /* ---------- T46 旧档迁移、重开边界、独立存储、卸载快照 ---------- */
+  await test("T46 旧档无 story 自动补空；重开只清剧情进度与玩家/聊天内容，保留 API/角色卡/剧情包/媒体；卸载剧情包后当前快照仍可继续", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, ST = G.State, MS = G.MediaStore;
+
+    // 旧档没有 story 字段：规范化时补齐，不改变其他字段
+    const old = { playerStats: { name: "旧档玩家" }, log: [{ seq: 1 }] };
+    SE.normalizeState(old);
+    assert.deepStrictEqual(J(old.story), { version: 1, active: null, history: [] });
+    assert.strictEqual(old.playerStats.name, "旧档玩家");
+
+    // 活动的 story 缺 snapshot 时安全清空；节点丢失则标错误并结束
+    const broken = { story: { version: 1, active: { packId: "x", nodeId: "a" }, history: [] } };
+    SE.normalizeState(broken);
+    assert.strictEqual(broken.story.active, null, "无快照的运行态不能崩，清空处理");
+    const missingNode = {
+      story: {
+        version: 1, history: [],
+        active: { runId: "r", packId: "p", packName: "P", packVersion: "1", nodeId: "nope", visitSeq: 1, status: "running", completedNodes: [], enteredNodes: [], inputs: {}, choices: {}, variables: {}, packSnapshot: { packId: "p", packName: "P", packVersion: "1", entryNodeId: "a", variables: {}, nodes: [{ id: "a", type: "text", body: "x", nextNodeId: "a" }] } }
+      }
+    };
+    SE.normalizeState(missingNode);
+    assert.strictEqual(missingNode.story.active.status, "ended", "节点丢失应结束而不是继续坏循环");
+    assert.ok(missingNode.story.active.error.includes("找不到剧情节点"));
+    assert.strictEqual(SE.getCard(missingNode).ok, false);
+    assert.strictEqual(SE.getCard(missingNode).code, "NODE_NOT_FOUND");
+
+    // 导入剧情包与媒体，开始剧情并写入姓名，设置 API / 角色卡
+    await SE.importPack(demoStoryRaw());
+    const mr = await MS.importFile(fakeMediaFile(pngBytes(64, 7), "keep.png"), { assetId: "img.keep" });
+    assert.strictEqual(mr.ok, true);
+    const s = ST.get();
+    s.settings.mock = false;
+    s.settings.endpoint = "http://keep.local/v1";
+    s.settings.apiKey = "sk-keep-THIS";
+    s.settings.model = "keep-model";
+    s.day = 5; s.place = "company"; s.bootstrapped = true;
+    ST.setPlayerStat("name", "小满", "测试");
+    const cardsBefore = J(s.charCards);
+    const avatarsBefore = J(s.charAvatars);
+    assert.strictEqual(SE.start(s, "demo.first-step").ok, true);
+    const firstCard = SE.getCard(s).card;
+    assert.strictEqual(SE.continueNode(s, firstCard.guard).nodeId, "ask_name");
+    const askCard = SE.getCard(s).card;
+    assert.strictEqual(SE.submitInput(s, { player_name: "重置前" }, askCard.guard).ok, true);
+    const activePackId = SE.getActive(s).packId;
+    assert.ok(ST.get().story.active && ST.get().story.active.status === "running");
+
+    // 重开：只回滚游戏内容（含剧情进度），不重置 API/角色卡/世界书/头像，也不动独立剧情库和媒体库
+    ST.reset();
+    const s2 = ST.get();
+    assert.strictEqual(s2.settings.apiKey, "sk-keep-THIS", "API 配置不能被重开重置");
+    assert.strictEqual(s2.settings.endpoint, "http://keep.local/v1");
+    assert.strictEqual(s2.settings.model, "keep-model");
+    assert.deepStrictEqual(J(s2.charCards), cardsBefore, "角色卡（含世界书）应保留");
+    assert.deepStrictEqual(J(s2.charAvatars), avatarsBefore, "自定义头像应保留");
+    assert.strictEqual(s2.day, 1, "游戏内容回到开局");
+    assert.strictEqual(s2.playerStats.name, "", "玩家资料回到开局");
+    assert.ok(s2.log.length === 0 || s2.log.every((x) => !x.text || !String(x.text).includes("小满")), "聊天/流水账回到开局");
+    assert.deepStrictEqual(J(s2.story), { version: 1, active: null, history: [] }, "剧情进度随重开回滚");
+    assert.strictEqual(SE.isActive(s2), false);
+    assert.ok(SE.listPacks().some((p) => p.packId === activePackId), "重开不删除剧情包");
+    assert.ok(MS.has("img.keep"), "重开不删除媒体资源库");
+    await ST.flush();
+
+    // 停用 / 卸载剧情包：不能新开；正在进行的剧情凭快照继续到底
+    await SE.importPack(demoStoryRaw(), { replaceExisting: true });
+    const started = SE.start(s2, "demo.first-step", { force: true });
+    assert.strictEqual(started.ok, true);
+    assert.strictEqual((await SE.setEnabled("demo.first-step", false)).ok, true);
+    const disabledStart = SE.start(s2, "demo.first-step", { force: true });
+    assert.strictEqual(disabledStart.ok, false);
+    assert.strictEqual(disabledStart.code, "DISABLED");
+    assert.strictEqual((await SE.removePack("demo.first-step")).ok, true);
+    assert.strictEqual(SE.listPacks().length, 0);
+    let c = SE.getCard(s2).card;
+    assert.strictEqual(c.nodeId, "open");
+    let rr = SE.continueNode(s2, c.guard);
+    assert.strictEqual(rr.ok, true);
+    assert.strictEqual(rr.nodeId, "ask_name");
+    c = SE.getCard(s2).card;
+    assert.strictEqual(SE.submitInput(s2, { player_name: "卸载后的快照" }, c.guard).ok, true);
+    assert.strictEqual(s2.playerStats.name, "卸载后的快照", "卸载后当前剧情仍能写入正式玩家资料");
+    await ST.flush();
+  });
+
+  /* ---------- T47 条件系统与分支：eq/ne/exists/all/any/not 与 fallback；变量读写 ---------- */
+  await test("T47 条件系统：声明式 eq/ne/exists/all/any/not 与分支顺序、fallback；无 eval；变量读写与旧档恢复不重复执行", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, ST = G.State;
+    const s = ST.get();
+    const cond = (c) => SE.evalCondition(c, { a: 1, b: "", flag: true, zero: 0 });
+
+    assert.strictEqual(cond({ var: "a", op: "eq", value: 1 }), true);
+    assert.strictEqual(cond({ var: "a", op: "eq", value: "1" }), false, "eq/ne 使用严格相等，不做隐式类型转换");
+    assert.strictEqual(cond({ var: "a", op: "ne", value: 2 }), true);
+    assert.strictEqual(cond({ var: "b", exists: true }), true, "空字符串算已存在");
+    assert.strictEqual(cond({ var: "zero", exists: true }), true, "0 算已存在");
+    assert.strictEqual(cond({ var: "missing", exists: false }), true);
+    assert.strictEqual(cond({ var: "missing", exists: true }), false);
+    assert.strictEqual(cond({ all: [{ var: "a", op: "eq", value: 1 }, { var: "b", exists: true }, { not: { var: "flag", op: "ne", value: true } }] }), true);
+    assert.strictEqual(cond({ any: [{ var: "missing", exists: true }, { var: "a", op: "eq", value: 1 }] }), true);
+    assert.strictEqual(cond({ any: [{ var: "missing", exists: true }, { var: "a", op: "eq", value: 2 }] }), false);
+    assert.strictEqual(cond({ not: { var: "flag", op: "eq", value: true } }), false);
+    assert.strictEqual(cond({ var: "a", op: "eq" }), false, "缺 value 的坏条件安全返回 false");
+    assert.strictEqual(cond("eval('1')"), false, "字符串表达式永不执行");
+
+    function branchPack(packId, variables) {
+      return {
+        schemaVersion: 1, packType: "story", packId, packName: "分支测试", packVersion: "1.0.0", entryNodeId: "start", variables,
+        nodes: [
+          {
+            id: "start", type: "text", body: "起点",
+            branches: [
+              { when: { all: [{ var: "a", op: "eq", value: 1 }, { var: "b", exists: true }, { not: { var: "flag", op: "ne", value: true } }] }, nextNodeId: "ok" },
+              { when: { any: [{ var: "missing", exists: true }, { var: "a", op: "ne", value: 1 }] }, nextNodeId: "bad" }
+            ],
+            nextNodeId: "fallback"
+          },
+          { id: "ok", type: "text", body: "正确分支", setVariables: { visited: "ok" }, nextNodeId: "end" },
+          { id: "bad", type: "text", body: "第二分支", nextNodeId: "end" },
+          { id: "fallback", type: "text", body: "兜底分支", nextNodeId: "end" },
+          { id: "end", type: "end", title: "完" }
+        ]
+      };
+    }
+
+    // 分支 1：全部条件成立 → ok
+    let p1 = branchPack("test.branch.one", { a: 1, b: "", flag: true });
+    let pr = await SE.previewImport(p1);
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr.errors));
+    await SE.importPack(p1);
+    let st = SE.start(s, "test.branch.one", { force: true });
+    assert.strictEqual(st.ok, true);
+    let card = SE.getCard(s).card;
+    assert.strictEqual(card.nodeId, "start");
+    let res = SE.continueNode(s, card.guard);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.nodeId, "ok", "第一条满足的分支优先");
+    assert.strictEqual(SE.getActive(s).variables.visited, "ok", "节点 setVariables 生效");
+
+    // 模拟刷新 / 中断恢复：相同存档结构规范化后，不再重复执行已进入节点的 setVariables
+    const snapshot = J(s);
+    snapshot.story.active.variables.visited = "custom-after-enter";
+    SE.normalizeState(snapshot);
+    assert.strictEqual(snapshot.story.active.variables.visited, "custom-after-enter", "规范化/恢复不应重新执行节点 setVariables");
+    assert.strictEqual(snapshot.story.active.nodeId, "ok");
+    assert.strictEqual(SE.getCard(snapshot).card.nodeId, "ok", "恢复后仍停在当前节点");
+    const restored = SE.continueNode(snapshot, SE.getCard(snapshot).card.guard);
+    assert.strictEqual(restored.nodeId, "end");
+    assert.strictEqual(restored.status, "ended");
+
+    // 分支 2：a=2 命中 ne 分支 → bad
+    await SE.importPack(branchPack("test.branch.two", { a: 2, b: "", flag: true }));
+    SE.start(s, "test.branch.two", { force: true });
+    card = SE.getCard(s).card;
+    res = SE.continueNode(s, card.guard);
+    assert.strictEqual(res.nodeId, "bad", "eq 不成立时走 any 中的 ne 条件");
+
+    // fallback：a=2 但 b 不存在（无 b 变量），flag=false → 第一条不成立（b 不存在、flag ne false 成立但 all 为 false），第二条 a ne 1 成立 → bad；
+    // 再造一个只可能走 fallback 的：a=1、b=null（exists true? null 算不存在）、flag=false → 第一条 b exists 失败，第二条 missing exists false 且 a ne 1 false → fallback
+    const p3 = branchPack("test.branch.fallback", { a: 1, b: null, flag: false });
+    await SE.importPack(p3);
+    SE.start(s, "test.branch.fallback", { force: true });
+    card = SE.getCard(s).card;
+    res = SE.continueNode(s, card.guard);
+    assert.strictEqual(res.nodeId, "fallback", "无条件满足时走 nextNodeId 兜底");
+    assert.strictEqual(SE.evalCondition({ var: "b", exists: true }, { b: null }), false, "null 视为不存在");
+    await ST.flush();
   });
 
   /* ---------- 汇总 ---------- */

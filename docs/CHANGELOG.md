@@ -1,6 +1,19 @@
 # CHANGELOG
 
-## 内容包管理与角色行为画像升级（2026-12-31，最新）
+## 通用剧情卡片系统与界面表现层基础架构（2027-01-01，最新）
+
+- **定位**：按《拾光》剧情卡片系统与界面表现层基础架构 DeepSeek 开发委托书 v1.0 实现：剧情内容、节点执行、卡片表现、媒体资源、界面编排分离；不重写现有聊天/事件池/动作池/角色卡，不新增第三方框架或构建步骤。
+- **表现层模块**：新增 `js/presentation.js`（`PRESENTATION_VERSION = 1`）：`messageEnvelope / normalizePresentation / messageData / resolveBackground / storyCardPresentation / registerTheme / resolveTheme / listThemes`；普通聊天消息通过 `UI.messageAttrs` 写入 `data-message-id / data-message-type / data-speaker-id / data-presentation-variant / data-theme-id / data-background-id`；剧情卡片输出同一套表现元数据及默认 variant；仅建立主题/背景数据接口与未来规则，不实现透明气泡、自定义背景、自动切换或毛玻璃效果。
+- **媒体资源库**：新增 `js/media-store.js`（`MEDIA_SCHEMA_VERSION = 1`）：IndexedDB `media` 仓库（`DB_VERSION = 3`）/ localStorage `textgame.media.v1` / 内存回退；按文件头识别 JPEG/PNG/静态与动态 WebP/GIF/MP4/WebM；限制图片 8MB、动图 12MB、视频 40MB、总库 200MB（LS/内存回退 512KB / 1.5MB）；CRC32 指纹去重、ID 冲突校验、配额错误映射；引用检查 `REFERENCED` 防误删，`force:true` 才可强删；对象 URL 注册、释放与 `activeUrlCount` 检查；预留 `getBytes / exportManifest`（不实现 ZIP）。
+- **剧情引擎**：新增 `js/story-engine.js`（`STORY_SCHEMA_VERSION = 1`、`STORY_STATE_VERSION = 1`）：独立剧情包校验/规范/导入/冲突替换/启停/卸载/导出；`start / continueNode / submitInput / selectOption / getCard`；声明式条件 `eq/ne/exists/all/any/not`，不使用 eval；`guard:{runId,nodeId,visitSeq}` 防重复与旧卡片（`STALE`）；节点进入 `setVariables` 仅执行一次；`player.<字段>` 仅允许写入文本型玩家资料，`variables.*` 存剧情变量；运行快照 `packSnapshot` 保证停用/卸载后仍能继续；`state.story` 增量字段带版本，旧档缺失自动补齐；`history` 上限 20；`modelContext` 默认只提供玩家姓名，剧情变量默认不暴露。
+- **玩家姓名接入**：`data/rules.js` 玩家资料新增文本字段 `name`（名字）；输入卡 `writeTo:"player.name"` 通过 `State.setPlayerStat` 写入 `state.playerStats.name`；`js/model.js` 的 `playerContextBlock` 在大世界和微信请求附加 `【玩家资料】玩家姓名：…`。
+- **卡片渲染**：新增 `js/story-cards.js`（`STORY_CARDS_VERSION = 1`）：文本、输入、单选、图片、GIF、视频、结束七类卡片；统一 `dataAttrs` 输出；默认 variant；必填/长度校验错误内联显示；图片 contain/cover 与尺寸上限；GIF/动态 WebP；视频 `controls` 且不默认自动播放；媒体加载失败占位与对象 URL 释放（含卡片已切走时的异步取消）；所有用户文本转义；未知卡片类型安全占位。
+- **剧情 UI 与存储**：`js/store.js` 的 IndexedDB 升到 `DB_VERSION = 3`（保留 `saves`/`contentPacks`，新增 `storyPacks`/`media`）；新增 `js/story-ui.js`：独立 `#story-layer` 全屏剧情层、顶栏「继续剧情」、刷新自动恢复 `running` 剧情、结束卡渲染、最小化/关闭释放媒体 URL；设置页「剧情与媒体资源」→「打开剧情与媒体库…」支持剧情 JSON 预览/确认/同 ID 冲突保留或替换/查看/启停/开始试玩/导出/卸载，媒体导入（自定义 ID）、用量与配额估算、缩略图/预览、删除引用二次确认；`examples/story-demo.json` 最小示例（8 节点，输入姓名写玩家资料 + 两分支）。
+- **重开与存档**：`State.reset()` 清空 `story.active/history` 与 `playerStats.name`，保留模型配置、角色卡/世界书/头像、内容包、剧情包和媒体资源库；旧存档自动补 `state.story`，坏 active/缺失节点安全处理；导出/导入存档不包含剧情包与媒体库。
+- **测试**：`node tests/run-tests.js` 53 项全部通过（新增 T40 表现层信封/主题回退；T41 剧情包校验/预览/冲突/替换/启停/导出；T42 完整流程/必填/分支/防重复/结束；T43 玩家姓名进入大世界与微信请求、剧情变量默认不暴露；T44 文件头识别/去重/ID 冲突/媒体导入重载/引用保护与强删/配额/URL 释放；T45 七类卡片渲染/转义/默认表现/视频自动播放限制/错误卡；T46 旧档兼容/坏 active/State.reset 保留剧情包与媒体；T47 条件/分支顺序/恢复不重复写变量）。`node tests/browser-smoke.js` 139 项全部通过（B1 断言 DB v3 与 4 个对象仓库；新增 B16 管理面板与媒体/剧情全链路、真实浏览器 canvas 生成 PNG/WebM、GIF、防连点、对象 URL 计数、刷新恢复、最小化与继续、重开保留剧情包/媒体库；Windows 测试清理按临时 profile 杀无头 Edge 进程树，避免残留进程串档）。
+- **文档**：新增 `docs/剧情脚本Schema.md`、`docs/卡片类型说明.md`、`docs/剧情节点执行规则.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`、`docs/如何新增卡片类型.md`、`docs/如何编写剧情JSON.md`、`docs/如何导入和测试剧情包.md`、`docs/数据结构说明.md`；同步 `README.md`、`AGENTS.md`、`docs/开发说明书.md`、`docs/决策记录.md`（D-022）、`docs/内容包规范.md`。真实大模型 API 的剧情输出未做端到端实测。
+
+## 内容包管理与角色行为画像升级（2026-12-31）
 
 - **定位**：按《拾光：内容包管理与角色行为画像升级 DeepSeek 委托书》把事件/动作从写死的两段数据升级为「内置包 + 可导入内容包」并接入角色七维行为画像。不新增模型调用，不改固定剧情/任务/好感信任/时间；行为画像只影响软评分，所有硬性准入与玩家拒绝优先。
 - **全局规则集中化**：新增 `js/content-rules.js`（`Game.ContentRules`）：事件/动作默认权重与基础分、候选窗口（5）、历史上限（40）、合法类别/地点/时段/12 个信号/6 个情绪维度、旧六性格键、七维行为画像 `BEHAVIOR_DIMS`（`initiative / physicalIntimacy / emotionalExpression / socialPreference / adventurousness / emotionalOpenness / relationshipPace`，默认 0.5）、亲和度混合比例（事件 .65/.35，动作 .60/.40）、关系推进速度敏感度（relationship .25 / intimacy .35）、内置包元信息。

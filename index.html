@@ -61,6 +61,7 @@
       <div id="hud-stats" class="hud-stats"></div>
       <div class="tb-actions">
         <span id="hud-mode" class="mode-badge">模拟</span>
+        <button id="btn-story-resume" class="tb-btn hidden" type="button">继续剧情</button>
         <button id="btn-task" class="tb-btn">任务</button>
         <button id="btn-log" class="tb-btn">日志</button>
         <button id="btn-debug" class="tb-btn">调试</button>
@@ -100,6 +101,21 @@
       </div>
     </div>
 
+    <!-- 剧情卡片独立表现层：只在剧情脚本被明确启动时显示，不侵入普通聊天流 -->
+    <div id="story-layer" class="story-layer hidden" role="dialog" aria-modal="true" aria-labelledby="story-title">
+      <div class="story-panel">
+        <div class="story-head">
+          <div class="story-head-main">
+            <span class="story-brand">剧情</span>
+            <span id="story-title" class="story-title"></span>
+            <span id="story-progress" class="story-progress"></span>
+          </div>
+          <button id="story-btn-minimize" class="tb-btn" type="button">稍后继续</button>
+        </div>
+        <div id="story-card-host" class="story-card-host"></div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div><!-- /#app-shell -->
 
@@ -115,7 +131,11 @@
   <script src="data/events.test.js"></script>
   <script src="js/store.js"></script>
   <script src="js/ccard.js"></script>
+  <script src="js/presentation.js"></script>
   <script src="js/state.js"></script>
+  <script src="js/media-store.js"></script>
+  <script src="js/story-engine.js"></script>
+  <script src="js/story-cards.js"></script>
   <script src="js/memory.js"></script>
   <script src="js/pool-engine.js"></script>
   <script src="js/content-rules.js"></script>
@@ -131,6 +151,7 @@
   <script src="js/scheduler.js"></script>
   <script src="js/debug.js"></script>
   <script src="js/ui.js"></script>
+  <script src="js/story-ui.js"></script>
   <script src="js/main.js"></script>
 </body>
 </html>

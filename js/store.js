@@ -21,14 +21,18 @@ Game.Store = (function () {
   "use strict";
 
   var DB_NAME = "textgame";
-  var DB_VERSION = 2;
+  var DB_VERSION = 3;
   var STORE = "saves";
   var STORE_CONTENT = "contentPacks";
+  var STORE_STORY = "storyPacks";
+  var STORE_MEDIA = "media";
   var KEY_CURRENT = "current";
   var KEY_BACKUP_V1 = "backup:v1";
   var LS_LEGACY = "textgame.save.v1";
   var LS_CURRENT = "textgame.save.v2";
   var LS_CONTENT = "textgame.contentpacks.v1";
+  var LS_STORY = "textgame.stories.v1";
+  var LS_MEDIA = "textgame.media.v1";
   var KEY_RECOVERY = "backup:recovery";
   var LS_RECOVERY = "textgame.save.recovery";
 
@@ -37,6 +41,8 @@ Game.Store = (function () {
   var mem = null;
   var memRecovery = null;
   var memContent = {};
+  var memStory = {};
+  var memMedia = {};
   var whyNotIdb = "";
 
   function openIdb() {
@@ -56,9 +62,12 @@ Game.Store = (function () {
 
       req.onupgradeneeded = function () {
         var d = req.result;
-        // v1 → v2：只新增独立内容库表，已有的 saves 存档原样保留
+        // v1 → v2：新增独立内容库表 contentPacks；v2 → v3：新增剧情包表 storyPacks 与媒体资源表 media。
+        // 只新增对象仓库，已有 saves / contentPacks 数据原样保留，不清库。
         if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE);
         if (!d.objectStoreNames.contains(STORE_CONTENT)) d.createObjectStore(STORE_CONTENT);
+        if (!d.objectStoreNames.contains(STORE_STORY)) d.createObjectStore(STORE_STORY);
+        if (!d.objectStoreNames.contains(STORE_MEDIA)) d.createObjectStore(STORE_MEDIA);
       };
       req.onsuccess = function () {
         if (done) { try { req.result.close(); } catch (e) {} return; }
@@ -323,10 +332,105 @@ Game.Store = (function () {
     return true;
   }
 
+  function lsReadMap(key, label) {
+    var raw = lsGet(key);
+    if (!raw) return {};
+    try {
+      var obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("格式不对");
+      var out = {};
+      Object.keys(obj).forEach(function (k) { out[k] = obj[k]; });
+      return out;
+    } catch (e) {
+      throw new Error(label + "本地存储已损坏：" + describeLsError(e));
+    }
+  }
+
+  async function collectionReadAll(idbStore, lsKey, memObj, label) {
+    if (mode === "indexeddb" && db) {
+      var rows = await idbGetAllFrom(idbStore);
+      var out = {};
+      rows.forEach(function (row) {
+        if (row && typeof row === "object" && row.key != null) out[String(row.key)] = row.value;
+      });
+      return out;
+    }
+    if (mode === "localstorage") return lsReadMap(lsKey, label);
+    var memOut = {};
+    Object.keys(memObj).forEach(function (k) { memOut[k] = memObj[k]; });
+    return memOut;
+  }
+
+  async function collectionPut(idbStore, lsKey, memObj, label, key, val) {
+    var k = String(key);
+    if (mode === "indexeddb" && db) {
+      try {
+        await idbPutIn(idbStore, k, { key: k, value: val });
+      } catch (e) {
+        throw new Error(label + "写入失败：" + ((e && e.message) || e));
+      }
+      return true;
+    }
+    if (mode === "localstorage") {
+      var items = lsReadMap(lsKey, label);
+      items[k] = val;
+      lsSet(lsKey, JSON.stringify(items));
+      return true;
+    }
+    memObj[k] = val;
+    return true;
+  }
+
+  async function collectionDelete(idbStore, lsKey, memObj, label, key) {
+    var k = String(key);
+    if (mode === "indexeddb" && db) {
+      try {
+        await idbDeleteFrom(idbStore, k);
+      } catch (e) {
+        throw new Error(label + "删除失败：" + ((e && e.message) || e));
+      }
+      return true;
+    }
+    if (mode === "localstorage") {
+      var items = lsReadMap(lsKey, label);
+      delete items[k];
+      lsSet(lsKey, JSON.stringify(items));
+      return true;
+    }
+    delete memObj[k];
+    return true;
+  }
+
+  /* 独立剧情包库（IndexedDB 表 storyPacks / localStorage 键 textgame.stories.v1） */
+  function storyReadAll() {
+    return collectionReadAll(STORE_STORY, LS_STORY, memStory, "剧情库");
+  }
+  function storyPut(key, val) {
+    return collectionPut(STORE_STORY, LS_STORY, memStory, "剧情库", key, val);
+  }
+  function storyDelete(key) {
+    return collectionDelete(STORE_STORY, LS_STORY, memStory, "剧情库", key);
+  }
+
+  /* 独立媒体资源库（IndexedDB 表 media / localStorage 键 textgame.media.v1）
+   * IndexedDB 下 value 里保存 Blob；localStorage 回退时保存 dataUrl 字符串。 */
+  function mediaReadAll() {
+    return collectionReadAll(STORE_MEDIA, LS_MEDIA, memMedia, "媒体库");
+  }
+  function mediaPut(key, val) {
+    return collectionPut(STORE_MEDIA, LS_MEDIA, memMedia, "媒体库", key, val);
+  }
+  function mediaDelete(key) {
+    return collectionDelete(STORE_MEDIA, LS_MEDIA, memMedia, "媒体库", key);
+  }
+
   return {
     LS_LEGACY: LS_LEGACY,
     LS_CURRENT: LS_CURRENT,
     LS_CONTENT: LS_CONTENT,
+    LS_STORY: LS_STORY,
+    LS_MEDIA: LS_MEDIA,
+    DB_VERSION: DB_VERSION,
     KEY_RECOVERY: KEY_RECOVERY,
     LS_RECOVERY: LS_RECOVERY,
     open: open,
@@ -340,6 +444,12 @@ Game.Store = (function () {
     readRecovery: readRecovery,
     contentReadAll: contentReadAll,
     contentPut: contentPut,
-    contentDelete: contentDelete
+    contentDelete: contentDelete,
+    storyReadAll: storyReadAll,
+    storyPut: storyPut,
+    storyDelete: storyDelete,
+    mediaReadAll: mediaReadAll,
+    mediaPut: mediaPut,
+    mediaDelete: mediaDelete
   };
 })();

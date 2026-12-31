@@ -27,6 +27,7 @@ window.GameData.rules = {
 
   /* ── 玩家数值库 ────────────────────────────────────────── */
   playerStats: {
+    name:    { name: "名字", type: "text", default: "", group: "身份" },
     stamina: { name: "体力", type: "number", min: 0, max: 100, default: 80, group: "状态", hud: true },
     stress:  { name: "压力", type: "number", min: 0, max: 100, default: 44, group: "状态", hud: true },
 

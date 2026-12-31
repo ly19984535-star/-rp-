@@ -1,0 +1,104 @@
+{
+  "schemaVersion": 1,
+  "packType": "story",
+  "packId": "demo.first-step",
+  "packName": "拾光示例 · 第一步",
+  "packVersion": "1.0.0",
+  "description": "最小可运行的示例剧情：文本卡 → 输入姓名（写入玩家资料）→ 选择分支 → 结束回聊天。不含任何媒体引用。",
+  "entryNodeId": "open",
+  "variables": {
+    "met": false,
+    "route": ""
+  },
+  "nodes": [
+    {
+      "id": "open",
+      "type": "text",
+      "title": "新的开始",
+      "textType": "narration",
+      "body": "傍晚的光落在窗沿上。今天，会有人记住你的名字。",
+      "confirmLabel": "继续",
+      "nextNodeId": "ask_name"
+    },
+    {
+      "id": "ask_name",
+      "type": "input",
+      "title": "你叫什么？",
+      "description": "这个名字会保存到统一玩家资料，之后模型和 NPC 也能读到它。",
+      "submitLabel": "确认姓名",
+      "fields": [
+        {
+          "id": "player_name",
+          "label": "名字",
+          "placeholder": "输入你的名字",
+          "required": true,
+          "maxLength": 20,
+          "trim": true,
+          "writeTo": "player.name"
+        }
+      ],
+      "nextNodeId": "greet"
+    },
+    {
+      "id": "greet",
+      "type": "text",
+      "title": "登记完成",
+      "textType": "hint",
+      "body": "你的名字已经记下。接下来选择今天傍晚的去处。",
+      "setVariables": { "met": true },
+      "nextNodeId": "choose_route"
+    },
+    {
+      "id": "choose_route",
+      "type": "choice",
+      "title": "傍晚的去处",
+      "description": "单选。选择会记录到剧情变量 route，并进入不同分支。",
+      "options": [
+        {
+          "id": "home",
+          "title": "先回家",
+          "description": "回到熟悉的房间，把今天放慢一点。",
+          "setVariables": { "route": "home" },
+          "nextNodeId": "home_branch"
+        },
+        {
+          "id": "walk",
+          "title": "沿着街走一走",
+          "description": "不急着回去，看看街边还没熄的灯。",
+          "setVariables": { "route": "walk" },
+          "nextNodeId": "walk_branch"
+        }
+      ]
+    },
+    {
+      "id": "home_branch",
+      "type": "text",
+      "title": "回家",
+      "textType": "narration",
+      "body": "你推开门，屋里很安静。今天的名字，已经被这间屋子记住了。",
+      "nextNodeId": "finish_home"
+    },
+    {
+      "id": "walk_branch",
+      "type": "text",
+      "title": "散步",
+      "textType": "narration",
+      "body": "你沿着街走了一段，风把傍晚吹得很慢。有人回头看了你一眼。",
+      "nextNodeId": "finish_walk"
+    },
+    {
+      "id": "finish_home",
+      "type": "end",
+      "title": "示例结束 · 回家",
+      "body": "剧情结束，点击下方按钮回到普通聊天。",
+      "confirmLabel": "返回聊天"
+    },
+    {
+      "id": "finish_walk",
+      "type": "end",
+      "title": "示例结束 · 散步",
+      "body": "剧情结束，点击下方按钮回到普通聊天。",
+      "confirmLabel": "返回聊天"
+    }
+  ]
+}

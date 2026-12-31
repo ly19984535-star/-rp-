@@ -22,7 +22,7 @@
  */
 "use strict";
 
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -46,8 +46,18 @@ function getJson(u) {
   });
 }
 
+function killSmokeBrowsers(needle) {
+  if (process.platform !== "win32") return;
+  const safe = String(needle || "textgame-smoke-").replace(/'/g, "''");
+  const ps = "$p = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -like '*" + safe + "*' }; " +
+    "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+  try { spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore" }); } catch (e) {}
+}
+
 async function main() {
   if (!fs.existsSync(EDGE)) throw new Error("找不到浏览器：" + EDGE + "（可以用环境变量 EDGE_PATH 指定）");
+  // 清掉上次异常退出残留的无头测试浏览器（只匹配本测试专用临时 profile 前缀，不影响用户正常浏览器）
+  killSmokeBrowsers("textgame-smoke-");
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "textgame-smoke-"));
   const proc = spawn(EDGE, [
     "--headless=new",
@@ -62,7 +72,16 @@ async function main() {
   ], { stdio: "ignore" });
 
   let ws = null;
-  const cleanup = () => { try { if (ws) ws.close(); } catch (e) {} try { proc.kill(); } catch (e) {} };
+  const cleanup = () => {
+    try { if (ws) ws.close(); } catch (e) {}
+    try {
+      if (process.platform === "win32") {
+        // Edge 可能由启动器重新拉起子进程树，按本次唯一 profile 路径清理整个进程树
+        killSmokeBrowsers(path.basename(profile));
+        spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+      } else proc.kill();
+    } catch (e) {}
+  };
   try {
     // 等调试端口
     let wsUrl = null;
@@ -145,17 +164,22 @@ async function main() {
     if (mode === "indexeddb") {
       const inIdb = await evalJs(`(function(){
         return new Promise(function(resolve){
-          var req = indexedDB.open("textgame", 2);
+          var req = indexedDB.open("textgame", 3);
           req.onsuccess = function(){
             var db = req.result;
+            var names = Array.prototype.slice.call(db.objectStoreNames);
             var g = db.transaction("saves","readonly").objectStore("saves").get("current");
-            g.onsuccess = function(){ db.close(); resolve(typeof g.result === "string" && JSON.parse(g.result).version === 6); };
+            g.onsuccess = function(){
+              var okSave = typeof g.result === "string" && JSON.parse(g.result).version === 6;
+              var okStores = names.indexOf("contentPacks") >= 0 && names.indexOf("storyPacks") >= 0 && names.indexOf("media") >= 0;
+              db.close(); resolve(okSave && okStores ? true : ("save=" + okSave + ", stores=" + names.join(",")));
+            };
             g.onerror = function(){ db.close(); resolve("error"); };
           };
           req.onerror = function(){ resolve("open-error"); };
         });
       })()`);
-      ok("B1 存档真的进了 IndexedDB（DB v2，存档 schema version 6）", inIdb === true, String(inIdb));
+      ok("B1 存档真的进了 IndexedDB（DB v3，含 contentPacks/storyPacks/media，存档 schema version 6）", inIdb === true, String(inIdb));
     }
 
     /* ---------- B2 旧存档迁移 ---------- */
@@ -178,8 +202,13 @@ async function main() {
       localStorage.clear();
       localStorage.setItem("textgame.save.v1", raw);
       return new Promise(function(resolve, reject){
-        var req = indexedDB.open("textgame", 2);
-        req.onupgradeneeded = function(){ var d = req.result; if (!d.objectStoreNames.contains("saves")) d.createObjectStore("saves"); };
+        var req = indexedDB.open("textgame", 3);
+        req.onupgradeneeded = function(){
+          var d = req.result;
+          ["saves","contentPacks","storyPacks","media"].forEach(function(n){
+            if (!d.objectStoreNames.contains(n)) d.createObjectStore(n);
+          });
+        };
         req.onsuccess = function(){
           var db = req.result;
           var tx = db.transaction("saves","readwrite");
@@ -203,7 +232,7 @@ async function main() {
     if (mode === "indexeddb") {
       const backup = await evalJs(`(function(){
         return new Promise(function(resolve){
-          var req = indexedDB.open("textgame", 2);
+          var req = indexedDB.open("textgame", 3);
           req.onsuccess = function(){
             var db = req.result;
             var g = db.transaction("saves","readonly").objectStore("saves").get("backup:v1");
@@ -1090,6 +1119,322 @@ async function main() {
     await waitFor("document.getElementById('overlay').classList.contains('hidden')", 4000, "关闭内容库");
     await sleep(120);
 
+    /* ---------- B16 剧情卡片系统 + 媒体资源库 + 表现层基础架构（界面级验收） ---------- */
+    await evalJs(`(function(){
+      window.__smokeFileFromBase64 = function(b64, name, type){
+        var bin = atob(b64); var u = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        return new File([u], name, { type: type || '' });
+      };
+      window.__smokeFileFromBytes = function(bytes, name, type){
+        return new File([new Uint8Array(bytes)], name, { type: type || '' });
+      };
+      window.__smokeUploadFile = function(inputId, file){
+        var inp = document.getElementById(inputId);
+        if (!inp) throw new Error('找不到文件输入框：' + inputId);
+        var dt = new DataTransfer(); dt.items.add(file); inp.files = dt.files;
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      };
+      window.__smokePngB64 = (function(){
+        var c = document.createElement('canvas'); c.width = 4; c.height = 4;
+        var x = c.getContext('2d'); x.fillStyle = '#3a7'; x.fillRect(0, 0, 4, 4);
+        return c.toDataURL('image/png').split(',')[1];
+      })();
+      window.__smokeTempPngB64 = (function(){
+        var c = document.createElement('canvas'); c.width = 4; c.height = 4;
+        var x = c.getContext('2d'); x.fillStyle = '#d43'; x.fillRect(0, 0, 4, 4);
+        return c.toDataURL('image/png').split(',')[1];
+      })();
+      // 1×1 透明 GIF（常见有效文件）
+      window.__smokeGifB64 = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+      window.__smokeContinue = function(){
+        var b = document.querySelector('#story-card-host [data-story-action="continue"]');
+        if (!b) return false; b.click(); return true;
+      };
+      return true;
+    })()`);
+
+    // 用 canvas + MediaRecorder 在浏览器里生成一小段真实 WebM；不支持时退回假 MP4 字节测错误占位
+    const videoGenerated = await evalJs(`(async function(){
+      try {
+        if (typeof MediaRecorder === 'undefined') return 0;
+        var c = document.createElement('canvas'); c.width = 64; c.height = 48;
+        var ctx = c.getContext('2d');
+        function draw(color, x, y){ ctx.fillStyle = '#222'; ctx.fillRect(0, 0, 64, 48); ctx.fillStyle = color; ctx.fillRect(x, y, 22, 22); }
+        draw('#3a7', 4, 4);
+        var stream = c.captureStream ? c.captureStream(10) : null;
+        if (!stream) return 0;
+        var mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : (MediaRecorder.isTypeSupported('video/webm') ? 'video/webm' : '');
+        if (!mime) return 0;
+        var rec = new MediaRecorder(stream, { mimeType: mime });
+        var chunks = [];
+        rec.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
+        var stopped = new Promise(function(res){ rec.onstop = res; });
+        rec.start();
+        draw('#e54', 22, 12);
+        await new Promise(function(r){ setTimeout(r, 220); });
+        draw('#49e', 36, 20);
+        await new Promise(function(r){ setTimeout(r, 220); });
+        rec.stop(); await stopped;
+        try { stream.getTracks().forEach(function(t){ t.stop(); }); } catch (e2) {}
+        var blob = new Blob(chunks, { type: (chunks[0] && chunks[0].type) || mime });
+        if (!blob.size) return 0;
+        var buf = await blob.arrayBuffer();
+        window.__smokeVideoBytes = Array.from(new Uint8Array(buf));
+        window.__smokeVideoMime = blob.type || mime;
+        return blob.size;
+      } catch (e) { window.__smokeVideoErr = String((e && e.message) || e); return 0; }
+    })()`);
+    const videoOk = !!(videoGenerated && videoGenerated > 0);
+    if (!videoOk) {
+      await evalJs(`(function(){
+        // 文件头是合法 MP4（ftyp）但内容损坏，用来验证视频卡错误占位与错误提示
+        window.__smokeVideoBytes = [0,0,0,0x18,0x66,0x74,0x79,0x70,0x69,0x73,0x6F,0x6D,1,2,3,4,5,6,7,8];
+        window.__smokeVideoMime = 'video/mp4';
+        return true;
+      })()`);
+    }
+    console.log("      · B16 视频测试素材：" + (videoOk ? "浏览器 MediaRecorder 生成 WebM（" + videoGenerated + " 字节）" : "MediaRecorder 不可用，改用损坏 MP4 验证错误占位" + (await evalJs("window.__smokeVideoErr || ''") ? "（" + (await evalJs("window.__smokeVideoErr")) + "）" : "")));
+
+    const uiStory = {
+      schemaVersion: 1, packType: "story", packId: "ui.card.demo", packName: "界面剧情演示", packVersion: "1.0.0",
+      description: "浏览器测试用剧情：文本 → 输入 → 选择分支 → 图片 / 动图 / 视频 → 结束",
+      entryNodeId: "intro", variables: { route: "" },
+      nodes: [
+        { id: "intro", type: "text", title: "开场", textType: "narration", body: "这是开场文本。", confirmLabel: "继续", nextNodeId: "ask_name" },
+        { id: "ask_name", type: "input", title: "输入名字", description: "名字会写入统一玩家资料。", submitLabel: "确定",
+          fields: [{ id: "player_name", label: "你的名字", placeholder: "请输入名字", required: true, maxLength: 12, writeTo: "player.name" }], nextNodeId: "pick" },
+        { id: "pick", type: "choice", title: "选择分支", options: [
+          { id: "left", title: "左边：看图片和视频", description: "进入图片 / 动图 / 视频卡链", setVariables: { route: "left" }, nextNodeId: "ui_img" },
+          { id: "right", title: "右边：走文本分支", description: "跳到右侧文本再汇合", setVariables: { route: "right" }, nextNodeId: "right_text" }
+        ] },
+        { id: "right_text", type: "text", title: "右侧分支", textType: "hint", body: "这是右侧分支文本。", nextNodeId: "ui_gif" },
+        { id: "ui_img", type: "media", mediaType: "image", assetId: "ui_photo", title: "图片卡", body: "图片说明", alt: "示例图片", display: "cover", maxWidth: 320, maxHeight: 240, confirmLabel: "下一张", nextNodeId: "ui_gif" },
+        { id: "ui_gif", type: "media", mediaType: "gif", assetId: "ui_gif", title: "动图卡", body: "动图说明", display: "contain", confirmLabel: "下一段", nextNodeId: "ui_video_node" },
+        { id: "ui_video_node", type: "media", mediaType: "video", assetId: "ui_video", title: "视频卡", body: "视频说明", display: "contain", confirmLabel: "看完了", nextNodeId: "finish" },
+        { id: "finish", type: "end", title: "演示结束", body: "剧情演示完成，点击返回聊天。", confirmLabel: "返回聊天" }
+      ]
+    };
+
+    // 设置入口 → 剧情与媒体库
+    await evalJs("window.confirm = function(){ return true; }; document.getElementById('btn-settings').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '模型配置'", 4000, "模型配置面板");
+    ok("B16 模型配置页有「剧情与媒体资源」入口", await evalJs("!!document.getElementById('set-story-library') && document.getElementById('sheet-body').textContent.indexOf('剧情与媒体资源') >= 0"));
+    await evalJs("document.getElementById('set-story-library').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '剧情与媒体库'", 5000, "剧情与媒体库面板");
+    ok("B16 剧情与媒体库面板包含当前进度、剧情包导入/列表与媒体资源导入/列表",
+      await evalJs("document.getElementById('sheet-body').textContent.indexOf('当前剧情进度') >= 0 && document.getElementById('sheet-body').textContent.indexOf('剧情包') >= 0 && document.getElementById('sheet-body').textContent.indexOf('媒体资源库') >= 0 && !!document.getElementById('lib-story-file') && !!document.getElementById('lib-media-file') && !!document.getElementById('lib-media-id')"));
+
+    // 导入图片到媒体资源库
+    await evalJs("document.getElementById('lib-media-id').value = 'ui_photo'; __smokeUploadFile('lib-media-file', __smokeFileFromBase64(__smokePngB64, 'photo.png', 'image/png')); true");
+    await waitFor("!!document.querySelector('[data-media-row=\"ui_photo\"]') && document.getElementById('lib-msg').textContent.indexOf('已导入媒体') >= 0", 6000, "导入图片");
+    const photoMeta = JSON.parse(await evalJs("JSON.stringify(Game.MediaStore.getMeta('ui_photo'))"));
+    ok("B16 媒体导入：图片保存为 image，列表显示缩略图与资源 ID", photoMeta && photoMeta.kind === "image" && photoMeta.hasData === true && (await evalJs("document.querySelector('[data-media-row=\"ui_photo\"]').textContent.indexOf('图片') >= 0")));
+    await waitFor("!!document.querySelector('[data-thumb-id=\"ui_photo\"] img') && document.querySelector('[data-thumb-id=\"ui_photo\"] img').naturalWidth > 0", 5000, "图片缩略图");
+
+    // 相同文件重复导入：复用已有资源
+    const mediaCountBeforeDup = await evalJs("Game.MediaStore.list().length");
+    await evalJs("document.getElementById('lib-media-id').value = 'ui_photo_dup'; __smokeUploadFile('lib-media-file', __smokeFileFromBase64(__smokePngB64, 'photo-copy.png', 'image/png')); true");
+    await waitFor("document.getElementById('lib-msg').textContent.indexOf('复用') >= 0", 5000, "重复媒体复用提示");
+    ok("B16 相同文件重复导入复用已有资源（不新增记录）",
+      await evalJs("Game.MediaStore.list().length === " + mediaCountBeforeDup + " && !Game.MediaStore.has('ui_photo_dup') && Game.MediaStore.has('ui_photo')"));
+
+    // 导入 GIF
+    await evalJs("document.getElementById('lib-media-id').value = 'ui_gif'; __smokeUploadFile('lib-media-file', __smokeFileFromBase64(__smokeGifB64, 'anim.gif', 'image/gif')); true");
+    await waitFor("!!document.querySelector('[data-media-row=\"ui_gif\"]') && Game.MediaStore.has('ui_gif')", 6000, "导入 GIF");
+    ok("B16 媒体导入：GIF 识别为动图（gif）", (await evalJs("Game.MediaStore.getMeta('ui_gif').kind")) === "gif");
+
+    // 导入视频（WebM 或损坏 MP4 占位测试）
+    await evalJs("document.getElementById('lib-media-id').value = 'ui_video'; __smokeUploadFile('lib-media-file', __smokeFileFromBytes(window.__smokeVideoBytes, " + JSON.stringify(videoOk ? "clip.webm" : "broken.mp4") + ", window.__smokeVideoMime)); true");
+    await waitFor("!!document.querySelector('[data-media-row=\"ui_video\"]') && Game.MediaStore.has('ui_video')", 8000, "导入视频");
+    ok("B16 媒体导入：视频识别为 video（" + (videoOk ? "WebM" : "MP4") + "）", (await evalJs("Game.MediaStore.getMeta('ui_video').kind")) === "video");
+
+    // 媒体预览
+    await evalJs("document.querySelector('[data-lib-media-preview=\"ui_photo\"]').click(); true");
+    await waitFor("!!document.querySelector('[data-media-preview-box=\"ui_photo\"] img') && document.querySelector('[data-media-preview-box=\"ui_photo\"] img').naturalWidth > 0", 5000, "媒体预览图片");
+    ok("B16 媒体资源可预览（图片解密后挂载到预览框）", await evalJs("document.querySelector('[data-media-preview-box=\"ui_photo\"] img').src.indexOf('blob:') === 0 || document.querySelector('[data-media-preview-box=\"ui_photo\"] img').src.indexOf('data:image/png') === 0"));
+
+    // 剧情 JSON 预览导入
+    const storyJsonStr = JSON.stringify(uiStory);
+    await evalJs("__smokeUploadFile('lib-story-file', new File([" + JSON.stringify(storyJsonStr) + "], 'ui-story.json', { type: 'application/json' })); true");
+    await waitFor("!!document.querySelector('[data-lib-story-confirm]') && document.getElementById('sheet-body').textContent.indexOf('界面剧情演示') >= 0", 5000, "剧情导入预览");
+    const storyPreviewText = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B16 剧情 JSON 导入前先预览：名称/packId/版本/节点数/媒体引用/确认与取消",
+      storyPreviewText.includes("界面剧情演示") && storyPreviewText.includes("ui.card.demo") && storyPreviewText.includes("1.0.0") && storyPreviewText.includes("8 个节点") &&
+      storyPreviewText.includes("媒体引用") && storyPreviewText.includes("ui_photo") && storyPreviewText.includes("ui_gif") && storyPreviewText.includes("ui_video") &&
+      storyPreviewText.includes("确认导入") && storyPreviewText.includes("取消"), storyPreviewText.slice(0, 260));
+    await evalJs("document.querySelector('[data-lib-story-confirm]').click(); true");
+    await waitFor("!!document.querySelector('[data-pack-id=\"ui.card.demo\"]') && document.getElementById('lib-msg').textContent.indexOf('剧情包已导入') >= 0", 5000, "确认导入剧情包");
+    ok("B16 确认后剧情包入独立剧情库并显示在列表（8 节点，7 类卡片）",
+      await evalJs("Game.StoryEngine.listPacks().some(function(p){ return p.packId === 'ui.card.demo' && p.enabled === true && p.nodeCount === 8; })") &&
+      await evalJs("Game.StoryEngine.listPacks().filter(function(p){ return p.packId === 'ui.card.demo'; })[0].cardTypes.sort().join(',') === ['choice','end','gif','image','input','text','video'].sort().join(',')"));
+
+    // 同 packId 冲突：保留现有包 / 明确替换
+    const uiStoryV2 = JSON.parse(JSON.stringify(uiStory));
+    uiStoryV2.packVersion = "1.0.1";
+    const v2Json = JSON.stringify(uiStoryV2);
+    await evalJs("__smokeUploadFile('lib-story-file', new File([" + JSON.stringify(v2Json) + "], 'ui-story-v2.json', { type: 'application/json' })); true");
+    await waitFor("!!document.querySelector('[data-lib-story-replace]') && !!document.querySelector('[data-lib-story-keep]')", 5000, "同 packId 冲突预览");
+    const conflictText = await evalJs("document.querySelector('[data-lib-story-preview]').textContent");
+    ok("B16 同 packId 预览显示冲突并提供「保留现有包 / 替换现有包」", conflictText.includes("已存在同一 packId") && conflictText.includes("保留现有包") && conflictText.includes("替换现有包"), conflictText.slice(0, 220));
+    await evalJs("document.querySelector('[data-lib-story-keep]').click(); true");
+    await waitFor("!document.querySelector('[data-lib-story-replace]')", 3000, "保留现有包后收起预览");
+    ok("B16 点保留现有包后版本不变、仍只有一个同 ID 剧情包",
+      await evalJs("Game.StoryEngine.getPack('ui.card.demo').packVersion === '1.0.0' && Game.StoryEngine.listPacks().filter(function(p){ return p.packId === 'ui.card.demo'; }).length === 1"));
+    await evalJs("__smokeUploadFile('lib-story-file', new File([" + JSON.stringify(v2Json) + "], 'ui-story-v2.json', { type: 'application/json' })); true");
+    await waitFor("!!document.querySelector('[data-lib-story-replace]')", 5000, "再次冲突预览");
+    await evalJs("document.querySelector('[data-lib-story-replace]').click(); true");
+    await waitFor("document.getElementById('lib-msg').textContent.indexOf('已替换现有包') >= 0", 5000, "替换现有剧情包");
+    ok("B16 点替换现有包后切换为 v1.0.1 且仍只有一个同 ID 剧情包",
+      await evalJs("Game.StoryEngine.getPack('ui.card.demo').packVersion === '1.0.1' && Game.StoryEngine.listPacks().filter(function(p){ return p.packId === 'ui.card.demo'; }).length === 1"));
+
+    // 启停 / 查看节点
+    await evalJs("document.querySelector('[data-lib-story-toggle=\"ui.card.demo\"]').click(); true");
+    await waitFor("document.getElementById('lib-msg').textContent.indexOf('已停用') >= 0", 4000, "停用剧情包");
+    ok("B16 停用后不能开始（开始按钮禁用 + 引擎拒绝）",
+      await evalJs("Game.StoryEngine.listPacks().filter(function(p){ return p.packId === 'ui.card.demo'; })[0].enabled === false && document.querySelector('[data-lib-story-start=\"ui.card.demo\"]').disabled === true"));
+    await evalJs("document.querySelector('[data-lib-story-toggle=\"ui.card.demo\"]').click(); true");
+    await waitFor("document.getElementById('lib-msg').textContent.indexOf('已启用') >= 0", 4000, "启用剧情包");
+    ok("B16 重新启用后可以开始", await evalJs("!document.querySelector('[data-lib-story-start=\"ui.card.demo\"]').disabled"));
+    await evalJs("document.querySelector('[data-lib-story-view=\"ui.card.demo\"]').click(); true");
+    await waitFor("!!document.querySelector('.lib-pack-detail')", 3000, "查看剧情包节点");
+    const detailText = await evalJs("document.querySelector('.lib-pack-detail').textContent");
+    ok("B16 查看剧情包能看到入口节点与全部节点跳转", detailText.includes("intro") && detailText.includes("ask_name") && detailText.includes("ui_img") && detailText.includes("right_text") && detailText.includes("ui_video_node"), detailText.slice(0, 220));
+    await evalJs("document.querySelector('[data-lib-story-view=\"ui.card.demo\"]').click(); true");
+
+    // 引用中的媒体删除：第一次确认同意、第二次（强制删除）拒绝 → 资源必须还在
+    ok("B16 媒体列表标出被剧情包引用的资源", await evalJs("document.querySelector('[data-media-row=\"ui_photo\"]').textContent.indexOf('被剧情包引用') >= 0"));
+    await evalJs(`(function(){
+      window.__confirmCount = 0;
+      window.confirm = function(){ window.__confirmCount += 1; return window.__confirmCount === 1; };
+      document.querySelector('[data-lib-media-delete="ui_photo"]').click();
+      return true;
+    })()`);
+    await waitFor("window.__confirmCount >= 2", 5000, "被引用媒体二次确认");
+    await sleep(150);
+    ok("B16 删除被引用资源需要二次确认；拒绝强制删除后资源仍在",
+      await evalJs("window.__confirmCount === 2 && Game.MediaStore.has('ui_photo') && !!document.querySelector('[data-media-row=\"ui_photo\"]')"));
+    await evalJs("window.confirm = function(){ return true; }; true");
+
+    // 未被引用的临时媒体可以正常删除
+    await evalJs("document.getElementById('lib-media-id').value = 'ui_temp'; __smokeUploadFile('lib-media-file', __smokeFileFromBase64(__smokeTempPngB64, 'temp.png', 'image/png')); true");
+    await waitFor("!!document.querySelector('[data-media-row=\"ui_temp\"]') && Game.MediaStore.has('ui_temp')", 5000, "导入临时媒体");
+    await evalJs("document.querySelector('[data-lib-media-delete=\"ui_temp\"]').click(); true");
+    await waitFor("document.getElementById('lib-msg').textContent.indexOf('已删除媒体资源') >= 0 && !Game.MediaStore.has('ui_temp')", 5000, "删除临时媒体");
+    ok("B16 未被引用的媒体可直接删除并从列表移除", await evalJs("!document.querySelector('[data-media-row=\"ui_temp\"]') && !Game.MediaStore.has('ui_temp')"));
+
+    // 开始试玩：文本 → 输入（必填校验/写入玩家资料）→ 选择分支 → 图片 → 动图 → 视频 → 结束
+    await evalJs("document.querySelector('[data-lib-story-start=\"ui.card.demo\"]').click(); true");
+    await waitFor("!document.getElementById('story-layer').classList.contains('hidden') && !!document.querySelector('#story-card-host [data-card-type=\"text\"]')", 5000, "开始剧情进入文本卡");
+    ok("B16 从剧情库开始/试玩：全屏剧情层打开，显示文本卡与标题，普通聊天界面被保留在下方",
+      await evalJs("document.getElementById('story-title').textContent.indexOf('界面剧情演示') >= 0 && document.getElementById('story-card-host').textContent.indexOf('这是开场文本。') >= 0 && document.getElementById('overlay').classList.contains('hidden') && document.getElementById('btn-story-resume').classList.contains('hidden') && !!document.querySelector('.msg[data-message-id]')"));
+
+    await evalJs("__smokeContinue(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"input\"]')", 4000, "进入输入卡");
+    ok("B16 输入卡渲染：标题/说明/输入框/必填标记/最大长度/确认按钮",
+      await evalJs("(function(){ var h=document.getElementById('story-card-host'); var el=h.querySelector('[data-field-id=\"player_name\"]'); return !!el && el.required === true && el.maxLength === 12 && h.textContent.indexOf('输入名字') >= 0 && h.textContent.indexOf('你的名字') >= 0 && !!h.querySelector('[data-story-action=\"submit-input\"]'); })()"));
+    await evalJs("document.querySelector('#story-card-host [data-story-action=\"submit-input\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-story-error]:not(.hidden)')", 3000, "输入必填校验");
+    ok("B16 输入卡必填校验：空提交被拦截并卡内显示错误，不跳转",
+      await evalJs("document.querySelector('#story-card-host [data-story-error]').textContent.indexOf('不能为空') >= 0 && Game.State.get().story.active.nodeId === 'ask_name' && !!document.querySelector('#story-card-host [data-card-type=\"input\"]')"));
+    await evalJs("document.querySelector('#story-card-host [data-field-id=\"player_name\"]').value = '浏览器阿青'; document.querySelector('#story-card-host [data-story-action=\"submit-input\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"choice\"]')", 4000, "进入选择卡");
+    ok("B16 输入提交后写入统一玩家资料并进入选择卡",
+      await evalJs("Game.State.get().playerStats.name === '浏览器阿青' && Game.State.get().story.active.nodeId === 'pick' && !!document.querySelector('#story-card-host [data-option-id=\"left\"]') && !!document.querySelector('#story-card-host [data-option-id=\"right\"]')"));
+
+    // 双击同一选项只生效一次
+    await evalJs("(function(){ var b=document.querySelector('#story-card-host [data-option-id=\"left\"]'); b.click(); b.click(); return true; })()");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"image\"]')", 4000, "进入图片卡");
+    ok("B16 选择后跳转 + 防重复点击：连点两次只进入下一节点一次",
+      await evalJs("Game.State.get().story.active.nodeId === 'ui_img' && Game.State.get().story.active.choices.pick === 'left' && Game.State.get().story.active.variables.route === 'left' && Game.State.get().story.active.completedNodes.filter(function(x){ return x === 'pick'; }).length === 1"));
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"image\"] .story-media-box.is-ready img.story-media-el') && document.querySelector('#story-card-host [data-card-type=\"image\"] .story-media-box.is-ready img.story-media-el').naturalWidth > 0", 6000, "图片卡加载");
+    ok("B16 图片卡正常展示：显示模式 cover、assetId/发言人表现属性保留、图片真实解码成功",
+      await evalJs("(function(){ var c=document.querySelector('#story-card-host [data-card-type=\"image\"]'); var box=c.querySelector('[data-story-media]'); var img=box.querySelector('img.story-media-el'); return c.getAttribute('data-asset-id') === 'ui_photo' && c.getAttribute('data-presentation-variant') === 'story-image' && box.getAttribute('data-display') === 'cover' && img.naturalWidth > 0 && c.textContent.indexOf('图片说明') >= 0; })()"));
+    const activeUrlsAfterImg = await evalJs("Game.MediaStore.activeUrlCount()");
+    if (mode === "indexeddb") ok("B16 图片卡 Blob 对象 URL 已登记（IndexedDB 模式）", activeUrlsAfterImg === 1, String(activeUrlsAfterImg));
+
+    await evalJs("__smokeContinue(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"gif\"] .story-media-box.is-ready img.story-media-el') && document.querySelector('#story-card-host [data-card-type=\"gif\"] .story-media-box.is-ready img.story-media-el').naturalWidth > 0", 6000, "动图卡加载");
+    ok("B16 动图卡正常展示：GIF 图片加载成功，切换卡片时上一张图的对象 URL 已释放",
+      await evalJs("(function(){ var c=document.querySelector('#story-card-host [data-card-type=\"gif\"]'); var img=c.querySelector('img.story-media-el'); return c.getAttribute('data-asset-id') === 'ui_gif' && c.getAttribute('data-presentation-variant') === 'story-gif' && img.getAttribute('data-media-el') === 'gif' && img.naturalWidth > 0; })()") &&
+      (mode !== "indexeddb" || (await evalJs("Game.MediaStore.activeUrlCount()")) === 1));
+
+    await evalJs("__smokeContinue(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"video\"]')", 4000, "进入视频卡");
+    if (videoOk) {
+      await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"video\"] .story-media-box.is-ready video.story-media-el')", 8000, "视频卡元数据加载");
+      ok("B16 视频卡正常加载：带 controls / 不自动播放 / 真实 WebM 可解码（readyState≥1）",
+        await evalJs("(function(){ var c=document.querySelector('#story-card-host [data-card-type=\"video\"]'); var v=c.querySelector('video.story-media-el'); return !!v && v.controls === true && v.autoplay === false && v.readyState >= 1 && c.getAttribute('data-asset-id') === 'ui_video' && c.getAttribute('data-presentation-variant') === 'story-video'; })()"));
+    } else {
+      await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"video\"] .story-media-box.is-error')", 8000, "损坏视频错误占位");
+      ok("B16 视频卡加载失败时显示明确错误占位，同时保留播放器控件（当前环境不支持 MediaRecorder 真实视频）",
+        await evalJs("(function(){ var c=document.querySelector('#story-card-host [data-card-type=\"video\"]'); var v=c.querySelector('video.story-media-el'); return !!v && v.controls === true && c.querySelector('[data-media-placeholder]').textContent.indexOf('视频加载失败') >= 0; })()"));
+    }
+    if (mode === "indexeddb") ok("B16 视频卡阶段只保留当前卡片的对象 URL", (await evalJs("Game.MediaStore.activeUrlCount()")) === 1);
+
+    await evalJs("__smokeContinue(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"end\"]')", 4000, "进入结束卡");
+    ok("B16 结束卡显示标题/正文/返回聊天按钮，剧情状态标记 ended 且不再运行",
+      await evalJs("(function(){ var c=document.querySelector('#story-card-host [data-card-type=\"end\"]'); var run=Game.State.get().story.active; return c.textContent.indexOf('演示结束') >= 0 && c.textContent.indexOf('返回聊天') >= 0 && run.status === 'ended' && Game.StoryEngine.isActive(Game.State.get()) === false; })()"));
+    await evalJs("document.querySelector('#story-card-host [data-story-action=\"close\"]').click(); true");
+    await waitFor("document.getElementById('story-layer').classList.contains('hidden')", 4000, "结束卡关闭回聊天");
+    ok("B16 结束卡点返回聊天后剧情层关闭、顶栏继续按钮隐藏、卡片媒体 URL 全部释放",
+      await evalJs("document.getElementById('btn-story-resume').classList.contains('hidden') && Game.MediaStore.activeUrlCount() === 0 && document.getElementById('overlay').classList.contains('hidden')"));
+    ok("B16 普通聊天消息带消息信封属性（data-message-id / speaker-id / presentation-variant），未受卡片系统影响",
+      await evalJs("(function(){ var ms=document.querySelectorAll('.msg[data-message-id]'); if (!ms.length) return false; return Array.prototype.every.call(ms, function(el){ return !!el.getAttribute('data-speaker-id') && !!el.getAttribute('data-presentation-variant') && !!el.getAttribute('data-theme-id'); }); })()"));
+
+    // 第二轮：刷新恢复进度、不重复执行已完成节点；右边分支；最小化/继续
+    await evalJs("document.getElementById('btn-settings').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '模型配置'", 4000, "再次打开模型配置");
+    await evalJs("document.getElementById('set-story-library').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '剧情与媒体库'", 5000, "再次打开剧情与媒体库");
+    await evalJs("document.querySelector('[data-lib-story-start=\"ui.card.demo\"]').click(); true");
+    await waitFor("!document.getElementById('story-layer').classList.contains('hidden') && !!document.querySelector('#story-card-host [data-card-type=\"text\"]')", 5000, "第二次开始剧情");
+    await evalJs("__smokeContinue(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"input\"]')", 4000, "第二次输入卡");
+    await evalJs("document.querySelector('#story-card-host [data-field-id=\"player_name\"]').value = '刷新阿青'; document.querySelector('#story-card-host [data-story-action=\"submit-input\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"choice\"]')", 4000, "第二次选择卡");
+    await evalJs("Game.State.flush()");
+
+    // 刷新页面：未完成剧情应自动恢复到当前节点，且不会重新执行已完成的输入/节点
+    await evalJs("setTimeout(function(){ location.reload(); }, 30); true");
+    await sleep(450);
+    await waitFor("document.readyState === 'complete' && window.Game && Game.StoryUI && document.getElementById('story-layer') && !document.getElementById('story-layer').classList.contains('hidden') && !!document.querySelector('#story-card-host [data-card-type=\"choice\"]')", 12000, "刷新后自动恢复剧情");
+    const resumed = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var run = s.story.active;
+      return JSON.stringify({
+        nodeId: run.nodeId, status: run.status, playerName: s.playerStats.name,
+        input: run.inputs.ask_name && run.inputs.ask_name.player_name,
+        enteredCount: run.enteredNodes.filter(function(x){ return x === 'ask_name'; }).length,
+        completedCount: run.completedNodes.filter(function(x){ return x === 'intro'; }).length,
+        title: document.getElementById('story-title').textContent,
+        cardText: document.getElementById('story-card-host').textContent,
+        resumeHidden: document.getElementById('btn-story-resume').classList.contains('hidden')
+      });
+    })()`));
+    ok("B16 刷新后自动恢复未完成剧情：停在选择卡，已输入内容/玩家姓名保留且已完成节点没有重复记录",
+      resumed.nodeId === "pick" && resumed.status === "running" && resumed.playerName === "刷新阿青" && resumed.input === "刷新阿青" &&
+      resumed.enteredCount === 1 && resumed.completedCount === 1 && resumed.title.indexOf("界面剧情演示") >= 0 &&
+      resumed.cardText.indexOf("选择分支") >= 0 && resumed.resumeHidden === true, JSON.stringify(resumed));
+
+    await evalJs("document.querySelector('#story-card-host [data-option-id=\"right\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"text\"]') && document.getElementById('story-card-host').textContent.indexOf('这是右侧分支文本。') >= 0", 4000, "右侧分支文本");
+    ok("B16 分支跳转：选择右边进入 right_text（跳过图片卡），变量更新且玩家姓名未被重复覆盖",
+      await evalJs("(function(){ var s=Game.State.get(); var run=s.story.active; return run.nodeId === 'right_text' && run.variables.route === 'right' && s.playerStats.name === '刷新阿青' && run.completedNodes.filter(function(x){ return x === 'pick'; }).length === 1 && !run.completedNodes.includes('ui_img'); })()"));
+    await evalJs("document.querySelector('#story-card-host [data-story-action=\"continue\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"gif\"] .story-media-box.is-ready img.story-media-el')", 6000, "分支汇合到动图卡");
+    await evalJs("document.getElementById('story-btn-minimize').click(); true");
+    await waitFor("document.getElementById('story-layer').classList.contains('hidden') && !document.getElementById('btn-story-resume').classList.contains('hidden')", 4000, "最小化剧情层");
+    ok("B16 最小化剧情层不终止剧情：层隐藏、回到聊天，顶栏出现「继续剧情」按钮",
+      await evalJs("Game.State.get().story.active.nodeId === 'ui_gif' && Game.State.get().story.active.status === 'running' && document.getElementById('btn-story-resume').textContent.indexOf('继续剧情') >= 0"));
+    await evalJs("document.getElementById('btn-story-resume').click(); true");
+    await waitFor("!document.getElementById('story-layer').classList.contains('hidden') && !!document.querySelector('#story-card-host [data-card-type=\"gif\"]')", 5000, "继续剧情");
+    ok("B16 点顶栏「继续剧情」恢复剧情层并停在原节点", await evalJs("Game.State.get().story.active.nodeId === 'ui_gif' && Game.State.get().story.active.status === 'running'"));
+    await evalJs("document.getElementById('story-btn-minimize').click(); true");
+    await waitFor("document.getElementById('story-layer').classList.contains('hidden')", 3000, "B13 前最小化剧情层");
+    await sleep(120);
+
     /* ---------- B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像 ---------- */
     await evalJs(`(function(){
       window.confirm = function(){ return true; };
@@ -1135,12 +1480,21 @@ async function main() {
         affection: s.charStats.colleague.affection, defaultAffection: Game.State.fresh().charStats.colleague.affection,
         log: s.log.length, logHasOld: s.log.some(function(r){ return (r.text || '').indexOf('旧局') >= 0; }), chats: s.chats.length, tasks: s.tasks.length,
         digest: Object.keys(s.memoryDigest || {}).length, calls: s.calls.length,
-        activeInteraction: s.activeInteraction, interactionState: s.interactionState, actionState: s.actionState
+        activeInteraction: s.activeInteraction, interactionState: s.interactionState, actionState: s.actionState,
+        storyActive: s.story && s.story.active, storyHistory: s.story && s.story.history ? s.story.history.length : -1,
+        storyPacks: Game.StoryEngine.listPacks().map(function(p){ return p.packId; }),
+        mediaIds: Game.MediaStore.list().map(function(m){ return m.id; }),
+        storyLayerHidden: document.getElementById('story-layer').classList.contains('hidden'),
+        resumeHidden: document.getElementById('btn-story-resume').classList.contains('hidden')
       });
     })()`));
     ok("B13 重开后保留 API 配置、角色卡（含世界书）和头像", afterReset.endpoint === "http://keep.local/v1" && afterReset.model === "keep-browser-model" && afterReset.key === "sk-keep-browser-key" && afterReset.mock === false && afterReset.temp === 0.33 && afterReset.cardName === "林岸·重开保留" && afterReset.book === "重开后世界书仍在" && afterReset.avatar === "data:image/png;base64,AAAA", JSON.stringify(afterReset));
     ok("B13 重开后日期/地点/人物状态/记忆/聊天/任务/压缩/调用全部回到开局", afterReset.day === 1 && afterReset.slot === 0 && afterReset.place === "home" && afterReset.stamina === afterReset.defaultStamina && afterReset.affection === afterReset.defaultAffection && afterReset.log <= 1 && afterReset.logHasOld === false && afterReset.chats === 0 && afterReset.tasks === 0 && afterReset.digest === 0 && afterReset.calls === 0, JSON.stringify(afterReset));
     ok("B13 重开后互动事件与动作池运行态/历史也清空回到开局", afterReset.activeInteraction === null && afterReset.interactionState && afterReset.interactionState.recent.length === 0 && (afterReset.interactionState.lastDraw === null || afterReset.interactionState.lastDraw.reason === "no_candidate") && afterReset.interactionState.lastEnded === null && afterReset.interactionState.lastTurn === null && afterReset.actionState && afterReset.actionState.turn === 0 && afterReset.actionState.recent.length === 0 && Object.keys(afterReset.actionState.playerSignals).length === 0 && Object.keys(afterReset.actionState.lastMeta).length === 0 && Object.keys(afterReset.actionState.lastSelection).length === 0, JSON.stringify({ activeInteraction: afterReset.activeInteraction, lastDraw: afterReset.interactionState && afterReset.interactionState.lastDraw && afterReset.interactionState.lastDraw.reason, interactionState: afterReset.interactionState && { recent: afterReset.interactionState.recent, lastEnded: afterReset.interactionState.lastEnded, lastTurn: afterReset.interactionState.lastTurn }, actionState: afterReset.actionState }));
+    ok("B13 重开同步清空剧情卡片进度并隐藏剧情层/继续按钮，但保留剧情包与媒体资源库",
+      afterReset.storyActive === null && afterReset.storyHistory === 0 && afterReset.storyLayerHidden === true && afterReset.resumeHidden === true &&
+      afterReset.storyPacks.indexOf("ui.card.demo") >= 0 && afterReset.mediaIds.indexOf("ui_photo") >= 0 && afterReset.mediaIds.indexOf("ui_gif") >= 0 && afterReset.mediaIds.indexOf("ui_video") >= 0,
+      JSON.stringify({ storyActive: afterReset.storyActive, storyHistory: afterReset.storyHistory, storyPacks: afterReset.storyPacks, mediaIds: afterReset.mediaIds, layerHidden: afterReset.storyLayerHidden, resumeHidden: afterReset.resumeHidden }));
 
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);

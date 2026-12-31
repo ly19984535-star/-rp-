@@ -694,6 +694,16 @@ Game.UI = (function () {
     scrollBottom();
   }
 
+  function messageAttrs(input, s) {
+    if (!Game.Presentation || !Game.Presentation.messageData) return "";
+    try {
+      var d = Game.Presentation.messageData(input, { place: s && s.place });
+      return ' data-message-id="' + esc(d.id) + '" data-message-type="' + esc(d.messageType) + '"' +
+        ' data-speaker-id="' + esc(d.speakerId) + '" data-presentation-variant="' + esc(d.variant) + '"' +
+        ' data-theme-id="' + esc(d.themeId) + '" data-background-id="' + esc(d.backgroundId) + '"';
+    } catch (e) { return ""; }
+  }
+
   function fillDialog(s) {
     var box = $("dialog");
     if (!box) return;
@@ -704,12 +714,14 @@ Game.UI = (function () {
         var isPlayer = r.speaker === "player";
         var priv = (r.witnesses || []).length <= 1;
         if (isPlayer) {
-          return '<div class="msg player">' +
+          var pAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: "player", content: r.text, presentation: { variant: "player-dialogue" } }, s);
+          return '<div class="msg player"' + pAttrs + '>' +
             '<div class="msg-main"><div class="msg-meta"><span class="m-time">' + esc(meta) + '</span>' +
             (priv ? '<span class="privtag">私下</span>' : '') + '</div>' +
             '<div class="body">' + renderBody(r, "world") + '</div></div>' + avatarHTML("player", "msg-av") + '</div>';
         }
-        return '<div class="msg char">' + avatarHTML(r.speaker, "msg-av") +
+        var cAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: r.speaker, content: r.text, presentation: { variant: "character-dialogue" } }, s);
+        return '<div class="msg char"' + cAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
           '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(r.speaker)) + '</span>' +
           (priv ? '<span class="privtag">私下</span>' : '') +
           '<span class="m-time">' + esc(meta) + '</span></div>' +
@@ -717,15 +729,28 @@ Game.UI = (function () {
           '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
       }
       if (r.kind === "inner") {
-        return '<div class="msg inner">' + avatarHTML(r.speaker, "msg-av") +
+        var iAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "inner", speakerId: r.speaker, content: r.text, presentation: { variant: "inner" } }, s);
+        return '<div class="msg inner"' + iAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
           '<div class="msg-main"><div class="msg-meta"><span class="who">内心 · ' + esc(Game.State.charName(r.speaker)) + '</span>' +
           '<span class="privtag">只有自己知道</span><span class="m-time">' + esc(meta) + '</span></div>' +
           '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
       }
-      if (r.kind === "narrator") return '<div class="msg narrator"><div class="body">§ ' + renderBody(r, "world") + '</div></div>';
-      if (r.kind === "summary") return '<div class="msg summary"><div class="who">旧版摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
-      if (r.kind === "scene") return '<div class="msg event"><div class="body">' + esc(r.text) + '</div></div>';
-      if (r.kind === "phone") return '<div class="msg sys"><div class="body">' + esc(r.text) + '</div></div>';
+      if (r.kind === "narrator") {
+        var nAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "narration", speakerId: "narrator", content: r.text, presentation: { variant: "narrator" } }, s);
+        return '<div class="msg narrator"' + nAttrs + '><div class="body">§ ' + renderBody(r, "world") + '</div></div>';
+      }
+      if (r.kind === "summary") {
+        var suAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "summary", speakerId: "narrator", content: r.text, presentation: { variant: "summary" } }, s);
+        return '<div class="msg summary"' + suAttrs + '><div class="who">旧版摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
+      }
+      if (r.kind === "scene") {
+        var evAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "event", speakerId: "narrator", content: r.text, presentation: { variant: "event" } }, s);
+        return '<div class="msg event"' + evAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
+      }
+      if (r.kind === "phone") {
+        var phAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "system", speakerId: "narrator", content: r.text, presentation: { variant: "system" } }, s);
+        return '<div class="msg sys"' + phAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
+      }
       return "";
     }).join("");
 
@@ -818,7 +843,11 @@ Game.UI = (function () {
     if (!msgs.length) body += '<div class="empty">还没聊过。发一条微信试试（只有台词，像平时发消息那样）。</div>';
     msgs.forEach(function (r) {
       var me = r.speaker === "player";
-      body += '<div class="chat-msg' + (me ? " me" : "") + '">' +
+      var wxAttrs = messageAttrs({
+        id: "p" + (r.seq || ""), type: "phone", speakerId: me ? "player" : r.speaker, content: r.text,
+        presentation: { variant: me ? "player-phone" : "character-phone" }
+      }, s);
+      body += '<div class="chat-msg' + (me ? " me" : "") + '"' + wxAttrs + '>' +
         '<div class="meta">' + esc((me ? "你" : Game.State.charName(r.speaker)) + " · " + wxTime(r)) + '</div>' +
         '<div class="bubble">' + (me ? '' : thoughtHTML(r.thinking, "p" + r.seq)) + renderBody(r, "phone") + '</div></div>';
     });
@@ -2273,12 +2302,16 @@ Game.UI = (function () {
     currentSheet = "settings";
     var html = [
       '<div class="sec"><h4>重新开始这一局</h4>',
-      '<div class="hint-box">只回滚这一局的游戏内容：日期时段、地点、人物状态与数值、事件进度、流水账/角色记忆、微信聊天记录、任务、长期记忆压缩和调用记录都会回到开局。模型配置（接口地址、模型、密钥、采样参数、模拟/真实模式）、角色卡（含世界书）和自定义头像都会保留。</div>',
+      '<div class="hint-box">只回滚这一局的游戏内容：日期时段、地点、人物状态与数值、事件进度、流水账/角色记忆、微信聊天记录、任务、长期记忆压缩、调用记录和剧情卡片进度都会回到开局。模型配置（接口地址、模型、密钥、采样参数、模拟/真实模式）、角色卡（含世界书）和自定义头像都会保留；剧情包与媒体资源库独立保存，不随重开删除。</div>',
       '<div class="btn-row"><button id="set-reset">重新开始（只回滚游戏内容）</button></div></div>',
 
       '<div class="sec"><h4>事件与动作内容库</h4>',
       '<div class="hint-box">导入/导出/启用/停用/卸载事件包与动作包。内容包独立保存在浏览器中，不随存档导入导出或重开而改变；导入前会先预览、检查 ID 冲突，不会静默覆盖。</div>',
       '<div class="btn-row"><button id="set-content-library" type="button">打开内容库…</button></div></div>',
+
+      '<div class="sec"><h4>剧情与媒体资源</h4>',
+      '<div class="hint-box">导入剧情卡片 JSON、查看/启用/停用/卸载剧情包并试玩；管理图片、GIF、视频媒体资源库。剧情包与媒体独立保存在浏览器中，不随重开删除；剧情进度随存档保存。</div>',
+      '<div class="btn-row"><button id="set-story-library" type="button">打开剧情与媒体库…</button></div></div>',
 
       '<div class="sec"><h4>运行模式</h4><div class="btn-row">',
       '<button id="set-mock"' + (cfg.mock ? ' class="primary"' : '') + '>模拟（不联网）</button>',
@@ -2325,11 +2358,13 @@ Game.UI = (function () {
 
     openSheet("模型配置", html);
     $("set-content-library").onclick = function () { openContentLibrary(); };
+    $("set-story-library").onclick = function () { if (Game.StoryUI && Game.StoryUI.openLibrary) Game.StoryUI.openLibrary(); };
     $("set-reset").onclick = function () {
-      if (!confirm("确定重新开始吗？这一局的进度、人物状态、角色记忆和聊天记录会回到开局；模型配置、角色卡（含世界书）和头像保留。")) return;
+      if (!confirm("确定重新开始吗？这一局的进度、人物状态、角色记忆、聊天记录和剧情卡片进度会回到开局；模型配置、角色卡（含世界书）、头像和剧情包/媒体资源库保留。")) return;
       applySettings(null);
       Game.State.reset();
       Game.Scheduler.boot(Game.State.get());
+      if (Game.StoryUI && Game.StoryUI.onStateChanged) Game.StoryUI.onStateChanged();
       channel = "world";
       closeSheet();
       refreshAll();
@@ -2453,6 +2488,7 @@ Game.UI = (function () {
     refreshAll: refreshAll,
     toast: toast,
     closeSheet: closeSheet,
+    openSheet: openSheet,
     openDrawer: openDrawer,
     closeDrawer: closeDrawer,
     openCharacters: openCharacters,

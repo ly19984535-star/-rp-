@@ -132,7 +132,8 @@ Game.State = (function () {
       },
       lastEndAt: 0,
       lastSettle: null,   // 上一次「结束本场」到底改了什么（调试面板用）
-      lastSkip: null       // 上一次因 duration 跳过时段时记下的信息
+      lastSkip: null,     // 上一次因 duration 跳过时段时记下的信息
+      story: { version: 1, active: null, history: [] } // 通用剧情进度（独立于剧情包/媒体库，随重开回滚）
     };
   }
 
@@ -400,6 +401,8 @@ Game.State = (function () {
     // 动作系统 / 互动事件状态：旧档补空、坏字段裁剪
     if (window.Game && Game.Actions && Game.Actions.normalizeState) Game.Actions.normalizeState(p);
     if (window.Game && Game.InteractionEvents && Game.InteractionEvents.normalizeState) Game.InteractionEvents.normalizeState(p);
+    // 通用剧情进度（旧存档没有 story 字段时补空；version 1 独立于存档 schema 版本）
+    if (window.Game && Game.StoryEngine && Game.StoryEngine.normalizeState) Game.StoryEngine.normalizeState(p);
     // 本场摘要已停用：旧存档里可能残留草稿，直接清掉，不再弹窗也不参与剧情
     delete p.summaryDraft;
     return p;
@@ -604,7 +607,8 @@ Game.State = (function () {
     if (typeof old.charSeq === "number" && isFinite(old.charSeq)) base.charSeq = old.charSeq;
 
     // 其余全部回到新局：日期/时段/地点、玩家与角色数值、事件进度、流水账/角色记忆、聊天记录、
-    // 任务、长期记忆压缩、模型调用记录、草稿与随机种子；normalize 给导入角色补齐默认数值
+    // 任务、长期记忆压缩、模型调用记录、草稿、随机种子与剧情进度（story 随重开回滚）；
+    // 剧情包、媒体资源库保存在独立的存储里，不随重开删除。
     state = normalize(base);
     save();
     return state;
