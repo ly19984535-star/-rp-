@@ -1074,9 +1074,12 @@ Game.Scheduler = (function () {
 
     s.scene.turns += 1;
     s.scene.said += text + "\n";
-    Game.Memory.append(s, {
+    var playerRec = Game.Memory.append(s, {
       kind: "say", speaker: "player", text: text, witnesses: witnesses
     });
+    // 玩家消息一落账就立刻存盘并通知界面刷新，不等模型返回
+    Game.State.save();
+    if (onProgress) onProgress({ type: "player", record: playerRec });
 
     if (!speakers.length) {
       Game.Memory.append(s, {
@@ -1093,15 +1096,21 @@ Game.Scheduler = (function () {
       // 长期记忆超过 12 条时先把旧的压缩成摘要（按这个角色单独压，原始记录不删）
       await Game.Memory.ensureDigest(s, char.id);
       var req = Game.Model.buildRequest(s, char, ev, text);
-      var res = await Game.Model.call(req);
+      // 受众（witnesses）由业务层在这里确定并随请求上下文保留；重试/生成都不得重新推导
+      req.witnesses = witnesses.slice();
+      if (onProgress) onProgress({ type: "start", char: char });
+      var res = await Game.Model.call(req, {
+        onDelta: function (d) { if (onProgress) onProgress({ type: "delta", char: char, delta: d }); }
+      });
 
       if (!res.ok) {
         Game.State.save();
-        return { ok: false, error: res.error, errorCode: res.code || null, req: req, spoke: spoke, turns: turns };
+        return { ok: false, error: res.error, errorCode: res.code || null, req: req, witnesses: witnesses.slice(), spoke: spoke, turns: turns };
       }
 
       var added = Game.Memory.appendWorldReply(s, char.id, res.text, {
-        witnesses: witnesses, chatId: "scene", eventId: ev ? ev.id : null
+        witnesses: witnesses, chatId: "scene", eventId: ev ? ev.id : null,
+        thinking: (res.entry && res.entry.response) ? res.entry.response.reasoning : ""
       });
       var rec = added.visible || added.inner;
       turns.push({
@@ -1112,7 +1121,7 @@ Game.Scheduler = (function () {
         speaker: char.id
       });
       spoke += 1;
-      if (onProgress) onProgress(char);
+      if (onProgress) onProgress({ type: "char", char: char, record: rec });
     }
 
     Game.State.save();

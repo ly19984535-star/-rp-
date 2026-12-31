@@ -56,6 +56,30 @@ class Handler(SimpleHTTPRequestHandler):
 
         try:
             with urllib.request.urlopen(req, timeout=180) as r:
+                ctype = r.headers.get("Content-Type") or "application/json"
+                # 流式响应（SSE）：上游来一块就立刻转一块并 flush，浏览器才能边想边看
+                if "text/event-stream" in ctype.lower():
+                    self._send_stream(r.status, r, ctype)
+                else:
+                    data = r.read()
+                    self._send(r.status, data, ctype)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self._send(e.code, data, e.headers.get("Content-Type"))
+        except Exception as e:
+            self._send(502, json.dumps({
+                "error": {"message": "本地转发失败：" + str(e)}
+            }, ensure_ascii=False).encode("utf-8"), "application/json")
+
+    # GET /v1/...（例如拉取模型列表 /v1/models）也转发给上游
+    def _proxy_get(self):
+        target = UPSTREAM.rstrip("/") + self.path
+        req = urllib.request.Request(target, method="GET")
+        for h in ("Authorization", "Accept", "Content-Type"):
+            if self.headers.get(h):
+                req.add_header(h, self.headers.get(h))
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
                 data = r.read()
                 self._send(r.status, data, r.headers.get("Content-Type"))
         except urllib.error.HTTPError as e:
@@ -82,8 +106,30 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_stream(self, status, r, ctype):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype or "text/event-stream")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            while True:
+                reader = getattr(r, "read1", None)
+                chunk = reader(4096) if reader else r.read(1)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # 浏览器那边关了连接（例如用户停止生成），不用报错
+            pass
+
     # 不让浏览器把脚本本身当文件下走
     def do_GET(self):
+        if self.path.startswith("/v1/"):
+            self._proxy_get()
+            return
         if self.path.lower().endswith((".py", ".bat", ".sh")):
             self.send_error(404)
             return

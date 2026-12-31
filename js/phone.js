@@ -150,31 +150,39 @@ Game.Phone = (function () {
     });
     // 自己在这个聊天里发的消息当然算已读
     chat.readSeq = s.seq;
+    // 玩家消息一落账就立刻存盘并通知界面刷新，不等模型返回
+    Game.State.save();
+    if (onProgress) onProgress({ type: "player", char: char, record: pRec });
 
     // 微信私聊：对方至少回一条（只有台词）；模型可以分行连发多条，最多 3 条
     // 超过 12 条先按这个角色压成摘要（和当面说话共用同一套长期记忆）
     await Game.Memory.ensureDigest(s, charId);
     var req = Game.Model.buildPhoneRequest(s, char, chat, text);
-    var res = await Game.Model.call(req);
+    if (onProgress) onProgress({ type: "start", char: char });
+    var res = await Game.Model.call(req, {
+      onDelta: function (d) { if (onProgress) onProgress({ type: "delta", char: char, delta: d }); }
+    });
     if (!res.ok) {
       Game.State.save();
       return { ok: false, error: res.error, errorCode: res.code || null, req: req, spoke: 0, turns: [], msgSeq: pRec.seq };
     }
     var texts = Game.Model.parsePhoneReply(res.text);
     if (!texts.length) texts = [String(res.text || "").trim() || "……"];
+    var thinking = (res.entry && res.entry.response) ? res.entry.response.reasoning : "";
     var recs = [], turns = [];
-    texts.forEach(function (msgText) {
+    texts.forEach(function (msgText, idx) {
       var rec = Game.Memory.append(s, {
         kind: "say",
         speaker: charId,
         text: msgText,
+        thinking: idx === 0 ? thinking : undefined,
         witnesses: [charId],
         chatId: chat.id,
         chatLabel: label
       });
       recs.push(rec);
       turns.push({ req: req, seq: rec.seq, speaker: charId });
-      if (onProgress) onProgress(char, rec);
+      if (onProgress) onProgress({ type: "char", char: char, record: rec });
     });
     chat.readSeq = s.seq;
 

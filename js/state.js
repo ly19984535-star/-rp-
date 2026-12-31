@@ -117,7 +117,11 @@ Game.State = (function () {
       seq: 0,
       seed: (Math.floor(Math.random() * 1000000) + 1), // 随机种子：同一个存档不变，新开一局换一个
       settings: {
-        mock: true, endpoint: "", model: "", apiKey: "", maxTokens: 1200
+        mock: true, endpoint: "", model: "", apiKey: "", maxTokens: 1200,
+        // 生成参数（真实写入 /chat/completions 请求体）
+        temperature: 0.9, topP: 1, frequencyPenalty: 0, presencePenalty: 0,
+        // 分模式回复上限；reasoningReserve=0 表示按模型名自动判断是否预留思考额度
+        worldMaxTokens: 700, phoneMaxTokens: 120, reasoningReserve: 0, stream: true
       },
       lastEndAt: 0,
       lastSettle: null,   // 上一次「结束本场」到底改了什么（调试面板用）
@@ -364,6 +368,8 @@ Game.State = (function () {
     p.log.forEach(function (r) {
       if (!r.chatId) r.chatId = "scene";
       if (r.chatId === "scene") delete r.chatLabel;
+      // 手改/极旧存档可能缺 witnesses：一律收紧为“谁都不知道”，避免读取时抛错或误判为公开
+      if (!Array.isArray(r.witnesses)) r.witnesses = [];
     });
   }
 
@@ -371,6 +377,14 @@ Game.State = (function () {
   function normalize(p) {
     var base = fresh();
     Object.keys(base).forEach(function (k) { if (!(k in p)) p[k] = base[k]; });
+    if (!p.settings || typeof p.settings !== "object") p.settings = {};
+    var hadReserveSetting = typeof p.settings.reasoningReserve === "number";
+    var oldMaxTokens = Number(p.settings.maxTokens);
+    Object.keys(base.settings).forEach(function (k) {
+      if (!(k in p.settings) || p.settings[k] === undefined) p.settings[k] = base.settings[k];
+    });
+    // 旧版把 maxTokens 调高当作思考预算；迁移到新的「思考预留」字段，避免隐藏生效
+    if (!hadReserveSetting && oldMaxTokens > 1200) p.settings.reasoningReserve = oldMaxTokens - 1200;
     p.version = SAVE_VERSION;
     migrateOldStats(p);
     if (!p.charCards || typeof p.charCards !== "object") p.charCards = {};
@@ -412,7 +426,7 @@ Game.State = (function () {
   var waiters = [];
   var saveErr = "";
   var saveListeners = [];
-  var loadInfo = { migratedFromV1: false, source: "", error: "" };
+  var loadInfo = { migratedFromV1: false, source: "", error: "", saveBlocked: false };
 
   function onSaveError(fn) {
     if (typeof fn === "function") saveListeners.push(fn);
@@ -477,8 +491,13 @@ Game.State = (function () {
 
   function replace(next) { state = next; }
 
+  function saveBlockedMessage() {
+    return "损坏的旧存档未能备份，为避免覆盖原档，自动保存已暂停；请先在调试面板点「导出损坏存档备份」，导出后会自动恢复保存";
+  }
+
   function save() {
     if (!state) return;
+    if (loadInfo.saveBlocked) { setSaveErr(saveBlockedMessage()); return; }
     var json;
     try {
       json = JSON.stringify(state);
@@ -493,6 +512,7 @@ Game.State = (function () {
   // 上一次保存失败后手动重试
   function retrySave() {
     if (!state) return;
+    if (loadInfo.saveBlocked) { setSaveErr(saveBlockedMessage()); return; }
     if (failedJson != null && queuedJson == null) {
       queuedJson = failedJson;
       failedJson = null;
@@ -513,9 +533,16 @@ Game.State = (function () {
     });
   }
 
+  // 玩家已在调试面板导出损坏存档备份：解除保护并恢复自动保存
+  function allowSaveAfterRecovery() {
+    loadInfo.saveBlocked = false;
+    setSaveErr("");
+    save();
+  }
+
   async function load() {
     var raw = null;
-    loadInfo = { migratedFromV1: false, source: "", error: "" };
+    loadInfo = { migratedFromV1: false, source: "", error: "", saveBlocked: false };
     try {
       await Game.Store.open();
       loadInfo.source = Game.Store.mode();
@@ -536,14 +563,28 @@ Game.State = (function () {
 
     var parsed;
     try { parsed = JSON.parse(raw); }
-    catch (e) { state = fresh(); loadInfo.error = "旧存档读不出来，已新开一局"; return state; }
+    catch (e) {
+      // 关键：坏的旧存档不能直接被新开的局覆盖掉；先把原文另存一份恢复备份
+      var backedCorrupt = false;
+      try { backedCorrupt = await Game.Store.writeRecovery(raw); } catch (e2) { backedCorrupt = false; }
+      state = fresh();
+      loadInfo.saveBlocked = !backedCorrupt;
+      loadInfo.error = "旧存档读不出来，已新开一局" +
+        (backedCorrupt ? "（原始存档已另存为恢复备份，可在调试面板导出）" : "（原始存档备份失败，自动保存已暂停；请在调试面板导出损坏存档备份）");
+      return state;
+    }
 
     var oldVersion = parsed && parsed.version;
     if (oldVersion === 1) {
       parsed = migrateFromV1(parsed);
       loadInfo.migratedFromV1 = true;
     } else if (oldVersion !== SAVE_VERSION && oldVersion !== 2 && oldVersion !== 3 && oldVersion !== 4) {
+      var backedVer = false;
+      try { backedVer = await Game.Store.writeRecovery(raw); } catch (e3) { backedVer = false; }
       state = fresh();
+      loadInfo.saveBlocked = !backedVer;
+      loadInfo.error = "存档版本（" + (oldVersion == null ? "缺失" : oldVersion) + "）无法识别，已新开一局" +
+        (backedVer ? "（原始存档已另存为恢复备份，可在调试面板导出）" : "（原始存档备份失败，自动保存已暂停；请在调试面板导出损坏存档备份）");
       return state;
     }
     var changedVersion = oldVersion !== SAVE_VERSION;
@@ -1053,10 +1094,11 @@ Game.State = (function () {
     load: load,
     save: save,
     retrySave: retrySave,
+    allowSaveAfterRecovery: allowSaveAfterRecovery,
     flush: flush,
     saveError: saveError,
     onSaveError: onSaveError,
-    loadInfo: function () { return { migratedFromV1: loadInfo.migratedFromV1, source: loadInfo.source, error: loadInfo.error }; },
+    loadInfo: function () { return { migratedFromV1: loadInfo.migratedFromV1, source: loadInfo.source, error: loadInfo.error, saveBlocked: loadInfo.saveBlocked }; },
     reset: reset,
     applyStats: applyStats,
     applyCharStats: applyCharStats,

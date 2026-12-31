@@ -1,5 +1,48 @@
 # CHANGELOG
 
+## 稳定性审计与修复（2026-12-31）
+
+- **P1 私聊失败重试记忆泄漏**：`Scheduler.say` 为每个角色请求写入 `req.witnesses`，失败返回体带回原始 `witnesses`；`UI.onSay` 失败分支与 `UI.onRetry` 只复用业务层受众，不再调用 `State.presentIds()` 重新推导；没有有效原始受众时拒绝写入。公开/私聊正常路径不变，记忆过滤规则未改。
+- **P1 损坏/未知版本存档不被静默覆盖**：`Store.writeRecovery/readRecovery` 增加恢复备份（IndexedDB `backup:recovery`，localStorage 回退 `textgame.save.recovery`，另在会话内存保留）；`State.load` 在 JSON 解析失败或版本无法识别时先备份原文并设置明确提示；备份失败时暂停自动保存，避免 `Scheduler.boot`/`pagehide` 覆盖原始 current，直到玩家在调试面板导出备份后解除。调试面板新增「导出损坏存档备份」。
+- **P2 旧记录缺 witnesses 兜底**：`State.normalize/cleanLog` 把缺失或非法的 `witnesses` 收紧为 `[]`，角色看不到且请求构建不抛错。
+- **测试**：新增单元 T24（私聊/公开重试、重新生成、请求上下文）、T25（坏档/未知版本备份、保存保护）、T26（缺字段旧记录）；新增浏览器 B12（私聊失败重试 UI 不泄漏给周老板）。自动测试 32 项、浏览器冒烟 85 项全部通过。
+- **文档**：修正 `AGENTS.md`、`README.md`、`docs/开发说明书.md` 中把仓库根目录写成 `text-game/` 的路径漂移，并新增三份审计/修复/测试报告。
+
+## 模型思维链「内心戏」· 流式实时显示（2026-12-31）
+
+- 模型请求默认改为 SSE 流式（`stream:true`，设置页新增「流式输出」开关），`Model.call(req, opts)` 支持 `opts.onDelta({type:"reasoning"|"content", delta, text, finish})` 实时回调。
+- 新增 `pieceText / deltaReasoning / readStreamResponse`：兼容 `reasoning_content`、`reasoning`、`reasoning_details` 与字符串/数组 content，支持跨多字节分块的 SSE 解析；无 `body` 或 `application/json` 的兼容接口自动回退普通解析。
+- `proxy.py`：POST `/v1/...` 遇到 `text/event-stream` 逐块读取并 flush 转发；GET `/v1/...`（拉取模型列表）也转发给上游。
+- 角色回复记录新增 `thinking` 字段保存完整思维链，只展示给玩家，不进入 `text/raw`、记忆、摘要、压缩或后续提示词；微信一次多条时只挂第一条；重新生成会覆盖，旧消息无字段不显示。
+- 界面新增爱心 +「内心戏」折叠块（深蓝半透明气泡、爱心脉动、斜体思维链、可折叠、带「复制」按钮）；生成期间显示爱心脉动与实时思维链/正文，结束后落为正式折叠块；大世界与微信都支持。
+- 玩家发消息后立即显示玩家消息，随后进入带爱心的「内心戏」占位，再实时显示模型思考与正文。
+- 新增自动测试 T23、浏览器 B11（流式占位、内心戏折叠、微信挂载）；自动测试 29 项、浏览器冒烟 83 项通过。
+
+## 玩家消息即时显示（2026-12-31）
+
+- 大世界 `Scheduler.say` 与微信 `Phone.chatSay` 在玩家消息落账后立刻 `State.save()` 并回调界面刷新，不再等模型返回才一起显示。
+- 进度回调统一为事件对象：`{type:"player", record}` 在玩家消息落账时触发，`{type:"char", char, record}` 在角色回复追加后触发。
+- 失败时玩家消息保留且只记一次；重试只追加角色回复，不重复写入玩家消息。
+- 新增自动测试 T22；自动测试 28 项、浏览器冒烟 78 项通过。
+
+## 模型配置页升级（2026-12-31）· 参数真实生效
+
+- 设置面板升级为「模型配置」页，分：运行模式 / 接口地址 / 模型（拉取模型列表）/ 密钥 / 采样参数 / 回复长度与思考 / 测试连接与保存。
+- `settings` 新增并自动补全：`temperature`（0.9）、`topP`（1）、`frequencyPenalty`（0）、`presencePenalty`（0）、`worldMaxTokens`（700）、`phoneMaxTokens`（120）、`reasoningReserve`（0=自动）。
+- `Model.buildPayload` 统一组装请求体：`temperature`、`top_p`、`frequency_penalty`、`presence_penalty`、`max_tokens` 全部真实写入；越界/留空自动夹回默认值；调用记录 `params` 同步记录这些实际值。
+- `max_tokens` 公式：分模式回复上限（可改）+ 思考预留（手动填或模型名自动识别 3072）+ 重试追加额度；旧版 `maxTokens` 超过 1200 的预算自动迁移为 `reasoningReserve`。
+- 新增 `Model.listModels` 与设置页「拉取模型列表」按钮（GET `{endpoint}/models`），返回去重排序后的模型 id。
+- 新增自动测试 T21 与浏览器断言（模型配置控件、保存生效、恢复默认）；自动测试 27 项、浏览器冒烟 78 项通过。
+
+## 阶段八补丁（2026-12-31）· 修复推理模型正文被思考挤空
+
+- 修复「接口没给出正文（content = null；finish_reason: length）」反复出现：
+  - 已知推理模型名（`reasoner` / `deepseek-r1` / `qwq` / `thinking` 等）自动在模式上限外预留 3072 思考额度；
+  - `settings.maxTokens` 超过 1200 的部分真正转化为额外思考/输出预算（此前会被模式上限 700/120 截掉，调大无效）；
+  - 错误提示明确建议改用普通对话模型（如 `deepseek-chat`）或调到 6000 以上；
+  - 「增加额度重试」会在关闭思考的同时再追加 3072 额度，连续失败会提示换模型。
+- 新增自动测试 T20；自动测试 26 项、浏览器冒烟 75 项通过。
+
 ## 阶段八（2026-12-31）· 自然文本回复 / 渲染管线空位 / 酒馆原生角色卡
 
 ### 大世界回复与记忆

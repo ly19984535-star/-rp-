@@ -22,6 +22,9 @@ Game.Model = (function () {
 
   var MAX_CALLS = 30;
   var TIMEOUT_MS = 45000;
+  var BASE_GLOBAL_MAX = 1200;        // 设置里默认的「每次最多生成」
+  var REASONING_RESERVE = 3072;      // 已知推理模型自动预留的思考额度
+  var RETRY_REASONING_BOOST = 3072;  // 遇到“思考占满额度”时，重试额外增加的额度
 
   var MOCK = {
     colleague: [
@@ -426,6 +429,84 @@ Game.Model = (function () {
     return out;
   }
 
+  function pieceText(v) {
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) {
+      return v.map(function (p) {
+        if (typeof p === "string") return p;
+        if (p && typeof p.text === "string") return p.text;
+        return "";
+      }).join("");
+    }
+    return "";
+  }
+
+  function deltaReasoning(d) {
+    var s = "";
+    var a = d.reasoning_content != null ? d.reasoning_content : d.reasoning;
+    if (typeof a === "string") s += a;
+    if (Array.isArray(d.reasoning_details)) {
+      d.reasoning_details.forEach(function (x) {
+        if (!x) return;
+        if (typeof x.text === "string") s += x.text;
+        else if (typeof x.summary === "string") s += x.summary;
+      });
+    }
+    return s;
+  }
+
+  // 读取 OpenAI 兼容的 SSE 流：同时累积思维链和正文，并实时回调增量
+  async function readStreamResponse(resp, onDelta) {
+    var reader = resp.body.getReader();
+    var dec = (typeof TextDecoder !== "undefined") ? new TextDecoder("utf-8") : null;
+    var buf = "", rawAll = "", reasoning = "", content = "", finish = "", errMsg = "", saw = false;
+    function emit(type, delta) {
+      if (!delta || typeof onDelta !== "function") return;
+      try { onDelta({ type: type, delta: delta, text: type === "reasoning" ? reasoning : content, finish: finish }); } catch (e) { console.warn("流式回调出错：", e); }
+    }
+    function handleData(payload) {
+      payload = String(payload || "").trim();
+      if (!payload || payload === "[DONE]") return;
+      var obj;
+      try { obj = JSON.parse(payload); } catch (e) { return; }
+      if (obj && obj.error) { errMsg = obj.error.message || JSON.stringify(obj.error); return; }
+      var ch = obj && obj.choices && obj.choices[0];
+      if (!ch) return;
+      if (ch.finish_reason) finish = ch.finish_reason;
+      var d = ch.delta || ch.message || {};
+      var rz = deltaReasoning(d);
+      if (rz) { reasoning += rz; emit("reasoning", rz); }
+      var c = pieceText(d.content);
+      if (c) { content += c; emit("content", c); }
+    }
+    function handleLine(line) {
+      line = String(line || "").replace(/\r$/, "");
+      if (!line) return;
+      if (line.indexOf("data:") === 0) { saw = true; handleData(line.slice(5)); }
+      else if (line.charAt(0) === "{") { saw = true; handleData(line); }
+    }
+    while (true) {
+      var r = await reader.read();
+      if (r.done) break;
+      var chunk = typeof r.value === "string" ? r.value : (dec ? dec.decode(r.value, { stream: true }) : "");
+      rawAll += chunk; buf += chunk;
+      var idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        handleLine(buf.slice(0, idx));
+        buf = buf.slice(idx + 1);
+      }
+    }
+    if (dec) {
+      var tail = dec.decode();
+      if (tail) { rawAll += tail; buf += tail; }
+    }
+    if (buf) handleLine(buf);
+    return {
+      raw: rawAll, saw: saw, text: content.trim(), reasoning: reasoning, finish: finish, error: errMsg,
+      shape: "流式 choices[0].delta.reasoning_content=" + reasoning.length + " 字；content=" + content.length + " 字"
+    };
+  }
+
   /* ---- 调用记录 ---- */
 
   function cloneMessages(messages) {
@@ -477,12 +558,69 @@ Game.Model = (function () {
 
   /* ---- 调用 ---- */
 
-  function maxTokensFor(cfg, req) {
-    var globalMax = Number(cfg && cfg.maxTokens) > 0 ? Number(cfg.maxTokens) : 1200;
+  // 模型名里带这些词的，按推理/思考模型处理，自动多留思考额度
+  function looksLikeReasoningModel(name) {
+    return /(reasoner|deepseek[-_.]?r1|qwq|thinking)/i.test(String(name || "")) ||
+      /(^|[\/_.-])o[134]([\/_.-]|$)/i.test(String(name || ""));
+  }
+
+  function clampSetting(v, lo, hi, fallback) {
+    var n = Number(v);
+    if (v === "" || v === null || v === undefined || !isFinite(n)) return fallback;
+    return Math.max(lo, Math.min(hi, n));
+  }
+
+  // 采样参数：统一夹到合法范围，保证设置页填多少，请求体里就是多少（越界会被夹住）
+  function samplingParams(cfg) {
+    cfg = cfg || {};
+    return {
+      temperature: clampSetting(cfg.temperature, 0, 2, 0.9),
+      top_p: clampSetting(cfg.topP, 0, 1, 1),
+      frequency_penalty: clampSetting(cfg.frequencyPenalty, -2, 2, 0),
+      presence_penalty: clampSetting(cfg.presencePenalty, -2, 2, 0)
+    };
+  }
+
+  function maxTokensFor(cfg, req, opts) {
+    cfg = cfg || {};
+    var globalMax = Number(cfg.maxTokens) > 0 ? Number(cfg.maxTokens) : BASE_GLOBAL_MAX;
     var defs = (window.GameData && GameData.rules && GameData.rules.reply) || {};
     var mode = req && req.mode;
     var modeMax = (mode && defs[mode] && Number(defs[mode].maxTokens) > 0) ? Number(defs[mode].maxTokens) : 0;
-    return modeMax > 0 ? Math.min(globalMax, modeMax) : globalMax;
+    var boost = Number(opts && opts.reasoningBoost) || 0;
+    if (modeMax <= 0) return globalMax + boost;
+
+    // 模式回复上限：优先用设置页的分模式值，没填则回落到 data/rules.js 的默认值
+    var key = mode === "phone" ? "phoneMaxTokens" : (mode === "world" ? "worldMaxTokens" : "");
+    var custom = key ? Number(cfg[key]) : 0;
+    var base = Math.min(custom > 0 ? custom : modeMax, globalMax);
+    // 旧版「每次最多生成」超过 1200 的部分继续算作额外预算，兼容旧存档
+    var legacyExtra = Math.max(0, globalMax - BASE_GLOBAL_MAX);
+    // 思考预留：设置页手动填了就用填的；填 0 或没填时，已知推理模型自动预留
+    var manualReserve = Number(cfg.reasoningReserve) > 0 ? Number(cfg.reasoningReserve) : 0;
+    var autoReserve = looksLikeReasoningModel(cfg.model) ? REASONING_RESERVE : 0;
+    var reserve = manualReserve > 0 ? manualReserve : autoReserve;
+    var extra = Math.max(legacyExtra, reserve);
+    return base + extra + boost;
+  }
+
+  function buildPayload(cfg, req, opts) {
+    opts = opts || {};
+    var sp = samplingParams(cfg);
+    var payload = {
+      model: cfg.model,
+      messages: req.messages,
+      temperature: sp.temperature,
+      top_p: sp.top_p,
+      frequency_penalty: sp.frequency_penalty,
+      presence_penalty: sp.presence_penalty,
+      max_tokens: maxTokensFor(cfg, req, opts)
+    };
+    // 默认流式输出，这样思考过程可以边生成边显示；设置里关掉或接口不支持时走普通返回
+    if (cfg.stream !== false && opts.stream !== false) payload.stream = true;
+    // 推理模型会把额度花在思考上，正文就空了。noThink 时明确要求关掉思考
+    if (opts.noThink) payload.reasoning = { enabled: false };
+    return payload;
   }
 
   function mockReply(req) {
@@ -537,16 +675,16 @@ Game.Model = (function () {
     entry.url = url;
     entry.model = cfg.model;
 
-    var payload = {
-      model: cfg.model,
-      messages: req.messages,
-      temperature: 0.9,
-      max_tokens: maxTokensFor(cfg, req)
-    };
-    // 推理模型会把额度花在思考上，正文就空了。noThink 时明确要求关掉思考
-    if (opts.noThink) payload.reasoning = { enabled: false };
+    var payload = buildPayload(cfg, req, opts);
 
-    entry.params = { temperature: payload.temperature, max_tokens: payload.max_tokens };
+    entry.params = {
+      temperature: payload.temperature,
+      top_p: payload.top_p,
+      frequency_penalty: payload.frequency_penalty,
+      presence_penalty: payload.presence_penalty,
+      max_tokens: payload.max_tokens
+    };
+    if (payload.stream) entry.params.stream = true;
     if (payload.reasoning) entry.params.reasoning = payload.reasoning;
     if (opts.noThink) entry.noThink = true;
 
@@ -563,15 +701,17 @@ Game.Model = (function () {
         body: JSON.stringify(payload),
         signal: controller ? controller.signal : undefined
       });
-      clearTimeout(timer);
 
-      var raw = await resp.text();
-      var data = null;
-      try { data = JSON.parse(raw); } catch (e) { data = null; }
-      entry.response.raw = String(raw);   // 完整保存，不截断
       entry.response.status = resp.status;
+      var ct = (resp.headers && typeof resp.headers.get === "function") ? String(resp.headers.get("content-type") || "") : "";
+      var canStream = !!(payload.stream && resp.body && typeof resp.body.getReader === "function") && !/application\/json/i.test(ct);
+      var raw = "", data = null, got = null;
 
       if (!resp.ok) {
+        raw = await resp.text();
+        clearTimeout(timer);
+        try { data = JSON.parse(raw); } catch (e) { data = null; }
+        entry.response.raw = String(raw);
         var detail = (data && data.error)
           ? (data.error.message || JSON.stringify(data.error))
           : (raw || "").slice(0, 300);
@@ -579,22 +719,55 @@ Game.Model = (function () {
         return done({ ok: false, error: entry.response.error, status: resp.status });
       }
 
-      if (!data) {
-        entry.response.error = "接口返回的不是 JSON，开头是：" + String(raw).slice(0, 200);
-        return done({ ok: false, error: entry.response.error });
+      if (canStream) {
+        var st = await readStreamResponse(resp, opts.onDelta);
+        clearTimeout(timer);
+        raw = st.raw || "";
+        entry.response.raw = String(raw);
+        if (st.error) {
+          entry.response.error = "流式接口报错：" + st.error;
+          return done({ ok: false, error: entry.response.error });
+        }
+        if (st.saw) {
+          got = {
+            text: st.text || "", finish: st.finish || "", hasReasoning: !!st.reasoning,
+            reasoning: st.reasoning || "", shape: st.shape || "流式响应"
+          };
+        } else {
+          // 有些兼容接口声明 stream:true 却仍返回一整个 JSON，这里兜底按普通响应解析
+          try { data = JSON.parse(raw); } catch (e) { data = null; }
+          if (!data) {
+            entry.response.error = "接口返回的不是 JSON，开头是：" + String(raw).slice(0, 200);
+            return done({ ok: false, error: entry.response.error });
+          }
+          got = extractText(data.choices && data.choices[0]);
+        }
+      } else {
+        raw = await resp.text();
+        clearTimeout(timer);
+        try { data = JSON.parse(raw); } catch (e) { data = null; }
+        entry.response.raw = String(raw);   // 完整保存，不截断
+        if (!data) {
+          entry.response.error = "接口返回的不是 JSON，开头是：" + String(raw).slice(0, 200);
+          return done({ ok: false, error: entry.response.error });
+        }
+        got = extractText(data.choices && data.choices[0]);
       }
 
-      var got = extractText(data.choices && data.choices[0]);
       entry.response.reasoning = got.reasoning || "";
       entry.response.finish_reason = got.finish || "";
       if (!got.text) {
         var why = "接口没给出正文（" + got.shape + "；finish_reason: " + (got.finish || "未给") + "）";
         if (got.hasReasoning) {
           why += "\n这个回复把额度花在“思考”上了，正文被挤没了。";
-          entry.response.error = why + "\n直接点下面的「重试」就行——重试会自动关掉思考再发一次。";
+          if (opts.noThink || opts.reasoningBoost) {
+            entry.response.error = why + "\n已经尝试关闭思考并增加额度仍然不够。最稳的办法：去「设置」把模型名改成普通对话模型（例如 deepseek-chat），不用 reasoner / thinking 版本；或者把「每次最大生成」调大再试。";
+          } else {
+            entry.response.error = why + "\n可以点下面的「增加额度重试」再发一次；也可以去「设置」把模型换成普通对话模型（例如 deepseek-chat），或把回复上限 / 思考预留调大。";
+          }
           entry.code = "REASONING_ATE_TOKENS";
         } else {
-          entry.response.error = why + "\n可以：①去「设置」把「每次最多生成」调大；②换个模型（这个模型可能不擅长纯文字回复）。";
+          entry.response.error = why + "\n可以：①去「设置」把回复上限 / 思考预留调大；②换个模型（这个模型可能不擅长纯文字回复）。";
           entry.code = "NO_CONTENT";
         }
         return done({ ok: false, error: entry.response.error, code: entry.code });
@@ -607,6 +780,44 @@ Game.Model = (function () {
       clearTimeout(timer);
       entry.response.error = describeError(err);
       return done({ ok: false, error: entry.response.error });
+    }
+  }
+
+  // 获取该接口可用的模型列表（GET {endpoint}/models），不写入调用记录
+  async function listModels(cfg) {
+    cfg = cfg || (Game.State.get().settings || {});
+    var base = normalizeEndpoint(cfg.endpoint);
+    if (!base) return { ok: false, models: [], error: "还没填接口地址。" };
+    var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = setTimeout(function () { if (controller) controller.abort(); }, 20000);
+    try {
+      var resp = await fetch(base + "/models", {
+        method: "GET",
+        headers: { "Authorization": "Bearer " + (cfg.apiKey || "") },
+        signal: controller ? controller.signal : undefined
+      });
+      clearTimeout(timer);
+      var raw = await resp.text();
+      var data = null;
+      try { data = JSON.parse(raw); } catch (e) { data = null; }
+      if (!resp.ok) {
+        var detail = (data && data.error) ? (data.error.message || JSON.stringify(data.error)) : (raw || "").slice(0, 200);
+        return { ok: false, models: [], error: "HTTP " + resp.status + "：" + detail };
+      }
+      if (!data) return { ok: false, models: [], error: "接口返回的不是 JSON：" + String(raw).slice(0, 120) };
+      var arr = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : (Array.isArray(data) ? data : []));
+      var seen = {};
+      var models = [];
+      arr.forEach(function (item) {
+        var id = typeof item === "string" ? item : (item && (item.id || item.name));
+        if (id && !seen[id]) { seen[id] = true; models.push(String(id)); }
+      });
+      models.sort();
+      if (!models.length) return { ok: false, models: [], error: "接口返回里没有找到模型 id（data 字段为空或格式不同）。" };
+      return { ok: true, models: models, error: "" };
+    } catch (err) {
+      clearTimeout(timer);
+      return { ok: false, models: [], error: describeError(err) };
     }
   }
 
@@ -635,11 +846,17 @@ Game.Model = (function () {
     buildPhoneRequest: buildPhoneRequest,
     call: call,
     ping: ping,
+    listModels: listModels,
+    buildPayload: buildPayload,
+    samplingParams: samplingParams,
     payloadText: payloadText,
     scanLeaks: scanLeaks,
     normalizeEndpoint: normalizeEndpoint,
     parseWorldReply: parseWorldReply,
     parsePhoneReply: parsePhoneReply,
-    maxTokensFor: maxTokensFor
+    maxTokensFor: maxTokensFor,
+    looksLikeReasoningModel: looksLikeReasoningModel,
+    REASONING_RESERVE: REASONING_RESERVE,
+    RETRY_REASONING_BOOST: RETRY_REASONING_BOOST
   };
 })();

@@ -115,7 +115,8 @@ function createEnv() {
     clearTimeout,
     localStorage: ls,
     location: { search: "", href: "file:///game/index.html" },
-    fetch: fakeFetch
+    fetch: fakeFetch,
+    TextDecoder, TextEncoder
     // 不给 indexedDB：Store 会走 localStorage 回退路径（Node 里本来也没有）
   };
   vm.createContext(sandbox);
@@ -1708,6 +1709,9 @@ async function main() {
     assert.strictEqual(card.data.extensions.shiguang.speakPriority, 4);
     assert.strictEqual(card.data.mes_example, "旧档世界示例");
     assert.deepStrictEqual(J(card.data.extensions.shiguang.phoneExamples), ["旧档微信示例"]);
+    assert.strictEqual(s.settings.temperature, 0.9, "旧存档缺的新配置字段自动补默认值");
+    assert.strictEqual(s.settings.worldMaxTokens, 700, "旧存档补默认大世界上限");
+    assert.strictEqual(s.settings.phoneMaxTokens, 120, "旧存档补默认微信上限");
     await env.G.State.flush();
   });
 
@@ -1852,6 +1856,550 @@ async function main() {
     G.State.resetChar("colleague");
     assert.strictEqual(G.State.charById("colleague").data.description, G.State.baseChar("colleague").data.description);
     await G.State.flush();
+  });
+
+  /* ---------- T20 推理模型思考额度：自动预留、设置调大生效、重试加额度 ---------- */
+  await test("T20 推理模型思考额度：自动预留、设置调大生效、重试加额度并提示切换普通模型", async () => {
+    const env = createEnv();
+    const { G, D } = env;
+    await G.State.load();
+    const s = G.State.get();
+    realSettings(G, s);
+    s.settings.maxTokens = 1200; s.settings.model = "fake-model";
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "world" }), D.rules.reply.world.maxTokens, "普通模型仍使用模式上限");
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "phone" }), D.rules.reply.phone.maxTokens, "普通模型微信仍使用模式上限");
+
+    s.settings.model = "deepseek-reasoner";
+    assert.strictEqual(G.Model.looksLikeReasoningModel("deepseek-reasoner"), true);
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "world" }), D.rules.reply.world.maxTokens + G.Model.REASONING_RESERVE, "推理模型自动预留思考额度");
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "phone" }), D.rules.reply.phone.maxTokens + G.Model.REASONING_RESERVE, "微信同样预留思考额度，避免 120 全被思考吃光");
+
+    s.settings.maxTokens = 6000; s.settings.model = "fake-model";
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "world" }), D.rules.reply.world.maxTokens + 4800, "设置里调大每次最多生成应转化为额外预算");
+    assert.strictEqual(G.Model.maxTokensFor(s.settings, { mode: "phone" }), D.rules.reply.phone.maxTokens + 4800);
+
+    s.settings.maxTokens = 1200; s.settings.model = "deepseek-reasoner";
+    const bodies = [];
+    env.sandbox.fetch = async function (url, init) {
+      const body = JSON.parse(String(init.body || "{}"));
+      bodies.push(body);
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          choices: [{ message: { content: null, reasoning_content: "先想很多很多……" }, finish_reason: "length" }]
+        })
+      };
+    };
+    const req = {
+      kind: "chat", mode: "world", to: "colleague", toName: "同事·林岸",
+      audience: ["colleague"], chatId: "scene",
+      messages: [{ role: "system", content: "测试" }, { role: "user", content: "你好" }]
+    };
+    const r1 = await G.Model.call(req);
+    assert.strictEqual(r1.ok, false);
+    assert.strictEqual(r1.code, "REASONING_ATE_TOKENS");
+    assert.strictEqual(bodies[0].max_tokens, D.rules.reply.world.maxTokens + G.Model.REASONING_RESERVE, "首次请求已带自动预留额度");
+    assert.ok(r1.error.includes("增加额度重试"), "首次失败提示可加额度重试");
+
+    const r2 = await G.Model.call(req, { noThink: true, reasoningBoost: G.Model.RETRY_REASONING_BOOST });
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.code, "REASONING_ATE_TOKENS");
+    assert.strictEqual(bodies[1].max_tokens, D.rules.reply.world.maxTokens + G.Model.REASONING_RESERVE + G.Model.RETRY_REASONING_BOOST, "重试应在自动预留基础上再加额度");
+    assert.strictEqual(bodies[1].reasoning && bodies[1].reasoning.enabled, false, "重试仍携带关闭思考参数");
+    assert.ok(r2.error.includes("deepseek-chat"), "重试仍失败时提示改用普通对话模型");
+    await G.State.flush();
+  });
+
+  /* ---------- T21 模型配置参数真实生效 ---------- */
+  await test("T21 模型配置参数真实生效：采样参数写入请求体、分模式上限与思考预留、模型列表、存档默认补全", async () => {
+    const env = createEnv();
+    const { G } = env;
+    await G.State.load();
+    const s = G.State.get();
+    assert.strictEqual(s.settings.temperature, 0.9);
+    assert.strictEqual(s.settings.topP, 1);
+    assert.strictEqual(s.settings.frequencyPenalty, 0);
+    assert.strictEqual(s.settings.presencePenalty, 0);
+    assert.strictEqual(s.settings.worldMaxTokens, 700);
+    assert.strictEqual(s.settings.phoneMaxTokens, 120);
+    assert.strictEqual(s.settings.reasoningReserve, 0);
+
+    const reqW = { mode: "world", messages: [{ role: "user", content: "x" }] };
+    const cfg = {
+      model: "fake-model", maxTokens: 1200,
+      temperature: 0.35, topP: 0.88, frequencyPenalty: 0.4, presencePenalty: -0.2,
+      worldMaxTokens: 900, phoneMaxTokens: 180, reasoningReserve: 2048
+    };
+    const pW = G.Model.buildPayload(cfg, reqW, {});
+    assert.strictEqual(pW.temperature, 0.35);
+    assert.strictEqual(pW.top_p, 0.88);
+    assert.strictEqual(pW.frequency_penalty, 0.4);
+    assert.strictEqual(pW.presence_penalty, -0.2);
+    assert.strictEqual(pW.max_tokens, 900 + 2048, "大世界 max_tokens = 分模式上限 + 思考预留");
+    assert.strictEqual(G.Model.buildPayload(cfg, { mode: "phone", messages: [] }, {}).max_tokens, 180 + 2048, "微信 max_tokens 用微信上限");
+
+    const clamped = G.Model.buildPayload({ model: "x", temperature: 9, topP: -1, frequencyPenalty: 10, presencePenalty: -9, maxTokens: 1200 }, reqW, {});
+    assert.strictEqual(clamped.temperature, 2);
+    assert.strictEqual(clamped.top_p, 0);
+    assert.strictEqual(clamped.frequency_penalty, 2);
+    assert.strictEqual(clamped.presence_penalty, -2);
+    const fallback = G.Model.buildPayload({ model: "x", temperature: "", topP: "", frequencyPenalty: "", presencePenalty: "", maxTokens: 1200 }, reqW, {});
+    assert.strictEqual(fallback.temperature, 0.9);
+    assert.strictEqual(fallback.top_p, 1);
+    assert.strictEqual(fallback.frequency_penalty, 0);
+    assert.strictEqual(fallback.presence_penalty, 0);
+
+    // 实际调用：请求体与调用记录逐项一致
+    realSettings(G, s);
+    s.settings.temperature = 0.35; s.settings.topP = 0.88;
+    s.settings.frequencyPenalty = 0.1; s.settings.presencePenalty = 0.2;
+    s.settings.worldMaxTokens = 800; s.settings.reasoningReserve = 1000; s.settings.maxTokens = 1200;
+    let sentBody = null;
+    env.sandbox.fetch = async function (url, init) {
+      sentBody = JSON.parse(String(init.body || "{}"));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: "好。" }, finish_reason: "stop" }] }) };
+    };
+    const r = await G.Model.call({
+      kind: "chat", mode: "world", to: "colleague", toName: "同事·林岸",
+      audience: ["colleague"], chatId: "scene",
+      messages: [{ role: "system", content: "测试" }, { role: "user", content: "你好" }]
+    });
+    assert.strictEqual(r.ok, true, r.error || "");
+    assert.strictEqual(sentBody.temperature, 0.35);
+    assert.strictEqual(sentBody.top_p, 0.88);
+    assert.strictEqual(sentBody.frequency_penalty, 0.1);
+    assert.strictEqual(sentBody.presence_penalty, 0.2);
+    assert.strictEqual(sentBody.max_tokens, 800 + 1000);
+    const last = s.calls[s.calls.length - 1];
+    assert.strictEqual(last.params.temperature, 0.35);
+    assert.strictEqual(last.params.top_p, 0.88);
+    assert.strictEqual(last.params.frequency_penalty, 0.1);
+    assert.strictEqual(last.params.presence_penalty, 0.2);
+    assert.strictEqual(last.params.max_tokens, 1800);
+
+    // 拉取模型列表
+    let listUrl = "", listAuth = "";
+    env.sandbox.fetch = async function (url, init) {
+      listUrl = url; listAuth = init.headers.Authorization;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ id: "b-model" }, { id: "a-model" }, { id: "b-model" }] }) };
+    };
+    const lm = await G.Model.listModels(s.settings);
+    assert.strictEqual(lm.ok, true, lm.error || "");
+    assert.deepStrictEqual(J(lm.models), ["a-model", "b-model"], "模型列表去重并排序");
+    assert.strictEqual(listUrl, "http://fake.local/v1/models");
+    assert.strictEqual(listAuth, "Bearer " + s.settings.apiKey);
+
+    env.sandbox.fetch = async function () {
+      return { ok: false, status: 401, text: async () => JSON.stringify({ error: { message: "bad key" } }) };
+    };
+    const bad = await G.Model.listModels(s.settings);
+    assert.strictEqual(bad.ok, false);
+    assert.ok(bad.error.includes("401") && bad.error.includes("bad key"));
+    await G.State.flush();
+  });
+
+  /* ---------- T22 玩家消息先显示：落账即通知，不等模型返回 ---------- */
+  await test("T22 玩家消息先显示：大世界与微信都在落账后立刻回调，模型回复随后追加且玩家消息只记一次", async () => {
+    const env = createEnv();
+    const { G, D } = env;
+    D.events.length = 0;
+    await G.State.load();
+    const s = G.State.get();
+    s.settings.mock = true;
+    s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+    G.Scheduler.startSceneAtPlace(s);
+    G.Scheduler.setChat(s, "group");
+    const worldEvents = [];
+    const wr = await G.Scheduler.say(s, "大世界先显示我", function (evt) {
+      const says = s.log.filter(function (r) { return r.kind === "say" && (r.chatId || "scene") === "scene"; });
+      worldEvents.push({
+        type: evt && evt.type,
+        playerSays: says.filter(function (r) { return r.speaker === "player"; }).map(function (r) { return r.text; }),
+        charCount: says.filter(function (r) { return r.speaker !== "player"; }).length
+      });
+    });
+    assert.strictEqual(wr.ok, true, wr.error || "");
+    assert.strictEqual(worldEvents[0].type, "player", "第一个回调必须是玩家消息落账");
+    assert.deepStrictEqual(J(worldEvents[0].playerSays), ["大世界先显示我"], "回调时玩家消息已经在流水账里");
+    assert.strictEqual(worldEvents[0].charCount, 0, "玩家消息回调时角色回复还没生成");
+    assert.ok(worldEvents.length >= 2 && worldEvents[worldEvents.length - 1].type === "char", "角色回复生成后还会继续回调刷新");
+    assert.strictEqual(s.log.filter(function (r) { return r.kind === "say" && r.speaker === "player" && r.text === "大世界先显示我"; }).length, 1, "玩家消息只记一次");
+
+    const chat = G.Phone.createPrivate(s, "colleague").chat;
+    const phoneEvents = [];
+    const pr = await G.Phone.chatSay(s, chat.id, "微信先显示我", function (evt) {
+      const msgs = G.Phone.chatMessages(s, chat.id);
+      phoneEvents.push({
+        type: evt && evt.type,
+        texts: msgs.map(function (r) { return r.text; }),
+        speakers: msgs.map(function (r) { return r.speaker; })
+      });
+    });
+    assert.strictEqual(pr.ok, true, pr.error || "");
+    assert.strictEqual(phoneEvents[0].type, "player", "微信第一个回调也是玩家消息落账");
+    assert.deepStrictEqual(J(phoneEvents[0].texts), ["微信先显示我"], "回调时微信里只有玩家刚发的消息");
+    assert.deepStrictEqual(J(phoneEvents[0].speakers), ["player"]);
+    assert.ok(phoneEvents.length >= 2 && phoneEvents[phoneEvents.length - 1].type === "char", "角色微信回复随后回调");
+    assert.strictEqual(G.Phone.chatMessages(s, chat.id).filter(function (r) { return r.text === "微信先显示我"; }).length, 1, "玩家微信消息只记一次");
+
+    // 失败时玩家消息保留且不重复（重试只追加角色回复，不会重新走 say）
+    realSettings(G, s);
+    env.sandbox.fetch = async function () {
+      return { ok: false, status: 500, text: async () => JSON.stringify({ error: { message: "boom" } }) };
+    };
+    const failEvents = [];
+    const fr = await G.Scheduler.say(s, "失败也保留我", function (evt) { failEvents.push(evt && evt.type); });
+    assert.strictEqual(fr.ok, false);
+    assert.strictEqual(failEvents[0], "player");
+    assert.strictEqual(s.log.filter(function (r) { return r.kind === "say" && r.speaker === "player" && r.text === "失败也保留我"; }).length, 1, "失败后玩家消息仍保留且只有一条");
+    await G.State.flush();
+  });
+
+  /* ---------- T23 模型思维链：SSE 流式解析、实时增量、落库但不进提示词 ---------- */
+  await test("T23 思维链流式：SSE 分段解析并实时回调、思考/正文落库、微信只挂第一条、重生成可覆盖、不进任何提示词", async () => {
+    const env = createEnv();
+    const { G, D } = env;
+    D.events.length = 0;
+    await G.State.load();
+    const s = G.State.get();
+
+    function sseFetch(parts) {
+      const text = parts.map((o) => "data: " + JSON.stringify(o) + "\n\n").join("") + "data: [DONE]\n\n";
+      const bytes = new TextEncoder().encode(text);
+      return async function () {
+        let off = 0;
+        return {
+          ok: true, status: 200,
+          headers: { get: function () { return "text/event-stream; charset=utf-8"; } },
+          body: {
+            getReader: function () {
+              return {
+                read: async function () {
+                  if (off >= bytes.length) return { done: true, value: undefined };
+                  const next = bytes.slice(off, off + 7);   // 故意切成很小的块，跨中文多字节边界
+                  off += 7;
+                  return { done: false, value: next };
+                }
+              };
+            }
+          }
+        };
+      };
+    }
+
+    // 1) 直接调用：stream:true 写入请求体，reasoning/content 增量按顺序回调
+    realSettings(G, s);
+    s.settings.worldMaxTokens = 700; s.settings.reasoningReserve = 0;
+    let sent = null;
+    const sse1 = sseFetch([
+      { choices: [{ delta: { reasoning_content: "先想" } }] },
+      { choices: [{ delta: { reasoning_content: "一下" } }] },
+      { choices: [{ delta: { content: "你好" } }] },
+      { choices: [{ delta: { content: "。" } }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] }
+    ]);
+    env.sandbox.fetch = async function (url, init) {
+      sent = JSON.parse(String(init.body || "{}"));
+      return sse1(url, init);
+    };
+    const deltas = [];
+    const r = await G.Model.call({
+      kind: "chat", mode: "world", to: "colleague", toName: "同事·林岸",
+      audience: ["colleague"], chatId: "scene",
+      messages: [{ role: "system", content: "测试" }, { role: "user", content: "你好" }]
+    }, { onDelta: function (d) { deltas.push(d.type + ":" + d.delta); } });
+    assert.strictEqual(r.ok, true, r.error || "");
+    assert.strictEqual(sent.stream, true, "默认开启流式，请求体带 stream:true");
+    assert.strictEqual(r.text, "你好。", "正文由流式片段拼成");
+    assert.strictEqual(r.entry.response.reasoning, "先想一下", "思维链完整保存");
+    assert.strictEqual(r.entry.params.stream, true, "调用记录标明 stream");
+    assert.deepStrictEqual(J(deltas), ["reasoning:先想", "reasoning:一下", "content:你好", "content:。"], "增量按到达顺序实时回调");
+    assert.ok(r.entry.response.raw.includes("[DONE]"), "保留完整原始流");
+
+    // 关掉流式开关：不再写 stream:true，且旧式无 body 的响应仍走非流式
+    s.settings.stream = false;
+    env.sandbox.fetch = async function (url, init) {
+      sent = JSON.parse(String(init.body || "{}"));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: "普通回复" }, finish_reason: "stop" }] }) };
+    };
+    const rPlain = await G.Model.call({
+      kind: "chat", mode: "world", to: "colleague", chatId: "scene",
+      messages: [{ role: "user", content: "x" }]
+    });
+    assert.strictEqual(rPlain.ok, true, rPlain.error || "");
+    assert.strictEqual(sent.stream, undefined, "关闭流式后请求体不带 stream");
+    assert.strictEqual(rPlain.text, "普通回复");
+    await G.State.flush();
+
+    // 2) 大世界：玩家先回调 → start → delta → char；思维链存进记录，不进下一次提示词
+    const env2 = createEnv();
+    const G2 = env2.G;
+    env2.D.events.length = 0;
+    await G2.State.load();
+    const s2 = G2.State.get();
+    s2.day = 1; s2.slotIndex = 2; s2.place = "cafe"; s2.bootstrapped = true;
+    realSettings(G2, s2);
+    G2.Scheduler.startSceneAtPlace(s2);
+    G2.Scheduler.setChat(s2, "group");
+    env2.sandbox.fetch = sseFetch([
+      { choices: [{ delta: { reasoning_content: "秘密思维链XYZ" } }] },
+      { choices: [{ delta: { content: "公开台词" } }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] }
+    ]);
+    const seq = [];
+    const wr = await G2.Scheduler.say(s2, "你好", function (evt) {
+      if (!evt) return;
+      seq.push(evt.type);
+      if (evt.type === "delta") seq.push("d:" + evt.delta.type + ":" + evt.delta.delta);
+    });
+    assert.strictEqual(wr.ok, true, wr.error || "");
+    assert.strictEqual(seq[0], "player", "玩家消息仍然最先回调");
+    assert.ok(seq.indexOf("start") > 0 && seq.indexOf("d:reasoning:秘密思维链XYZ") > seq.indexOf("start"), "思考开始后有 start 与实时 reasoning 增量");
+    assert.ok(seq.indexOf("d:content:公开台词") > seq.indexOf("d:reasoning:秘密思维链XYZ"), "正文增量在思考之后");
+    assert.strictEqual(seq[seq.length - 1], "char", "最后以角色回复落账结束");
+    const said = s2.log.filter(function (x) { return x.kind === "say" && x.speaker === "colleague"; }).pop();
+    assert.ok(said && said.thinking === "秘密思维链XYZ", "大世界角色记录保存 thinking");
+    assert.strictEqual(said.text, "公开台词", "思维链不混进正文");
+    assert.ok(!/秘密思维链XYZ/.test(JSON.stringify(said.witnesses)) && !/秘密思维链XYZ/.test(said.text));
+    assert.ok(said.thinking !== undefined, "旧消息无 thinking 字段时不显示（新消息有）");
+
+    let nextBody = null;
+    env2.sandbox.fetch = async function (url, init) {
+      nextBody = String(init.body || "");
+      return sseFetch([{ choices: [{ delta: { content: "下一句" } }] }, { choices: [{ delta: {}, finish_reason: "stop" }] }])(url, init);
+    };
+    await G2.Scheduler.say(s2, "再来一句", function () {});
+    assert.ok(nextBody && !nextBody.includes("秘密思维链XYZ"), "思维链不进入后续请求/提示词");
+    // 摘要/压缩只取 r.text，不取 r.thinking（记录里 thinking 独立存放）
+    assert.ok(said.thinking && said.text.indexOf("秘密思维链XYZ") < 0, "思维链与正文分离，摘要/提示词只读取正文");
+
+    // 重生成覆盖思维链
+    const newRec = s2.log.filter(function (x) { return x.kind === "say" && x.speaker === "colleague"; }).pop();
+    const rp = G2.Memory.replaceWorldReply(s2, newRec.seq, "colleague", "改过的台词", "改过的思维链");
+    assert.strictEqual(rp.ok, true);
+    assert.strictEqual(newRec.thinking, "改过的思维链", "重新生成时更新思维链");
+    assert.strictEqual(newRec.text, "改过的台词");
+
+    // 3) 微信多条气泡：同一段思维链只挂在第一条上
+    let phoneCall = 0;
+    env2.sandbox.fetch = async function (url, init) {
+      phoneCall++;
+      return sseFetch([
+        { choices: [{ delta: { reasoning_content: "微信心思" } }] },
+        { choices: [{ delta: { content: "第一句\n第二句" } }] },
+        { choices: [{ delta: {}, finish_reason: "stop" }] }
+      ])(url, init);
+    };
+    const chat = G2.Phone.createPrivate(s2, "colleague").chat;
+    const pr = await G2.Phone.chatSay(s2, chat.id, "在吗", function () {});
+    assert.strictEqual(pr.ok, true, pr.error || "");
+    const msgs = G2.Phone.chatMessages(s2, chat.id).filter(function (x) { return x.speaker === "colleague"; });
+    assert.strictEqual(msgs.length, 2, "回复拆成两条气泡");
+    assert.strictEqual(msgs[0].thinking, "微信心思", "第一条气泡挂思维链");
+    assert.strictEqual(msgs[1].thinking, undefined, "后续气泡不重复挂思维链");
+    await G2.State.flush();
+  });
+
+  /* ---------- T24 P1 回归：私聊/公开发言失败重试、重新生成都保持原始受众，不扩大 witnesses ---------- */
+  await test("T24 私聊失败重试不泄漏给其他在场者；公开重试保留全体；重新生成保留原受众；请求上下文一致", async () => {
+    function pickReq(req) {
+      return {
+        mode: req.mode, to: req.to, audience: req.audience, witnesses: req.witnesses,
+        chatId: req.chatId, eventId: req.eventId, messages: req.messages
+      };
+    }
+    function failFetch() {
+      return async function () {
+        return {
+          ok: false, status: 500,
+          headers: { get: function () { return "application/json"; } },
+          text: async function () { return JSON.stringify({ error: { message: "模拟首次失败" } }); }
+        };
+      };
+    }
+    async function freshCafe() {
+      const env = createEnv();
+      env.D.events.length = 0;   // 本测试只验证对话写入受众，不让定时事件干扰
+      await env.G.State.load();
+      const s = env.G.State.get();
+      realSettings(env.G, s);
+      s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+      s.log = []; s.seq = 0; s.calls = []; s.scene = { turns: 0, said: "", startSeq: 0 };
+      return { env, G: env.G, s, goodFetch: env.sandbox.fetch };
+    }
+    function sees(G, s, charId, needle) {
+      const v = G.Memory.viewFor(s, charId);
+      const all = v.heard.concat(v.memories).map(function (r) { return r.text || ""; }).join("\n");
+      return all.indexOf(needle) >= 0;
+    }
+
+    // A 正常私聊：两个 NPC 都在场，私下对同事说 → 同事可见，店主不可见
+    {
+      const { G, s, goodFetch } = await freshCafe();
+      assert.deepStrictEqual(J(G.State.presentIds()), ["colleague", "shopkeeper"], "测试前提：林岸与周老板都在场");
+      G.Scheduler.setChat(s, "private", "colleague");
+      const r = await G.Scheduler.say(s, "正常私聊暗号A", function () {});
+      assert.strictEqual(r.ok, true, r.error || "");
+      const says = s.log.filter(function (x) { return x.kind === "say"; });
+      assert.strictEqual(says.length, 2, "玩家发言 + 林岸回复");
+      says.forEach(function (x) { assert.deepStrictEqual(J(x.witnesses), ["colleague"], "正常私聊只记给林岸"); });
+      assert.strictEqual(sees(G, s, "colleague", "正常私聊暗号A"), true, "林岸记得");
+      assert.strictEqual(sees(G, s, "shopkeeper", "正常私聊暗号A"), false, "周老板不记得");
+      await G.State.flush();
+    }
+
+    // B 私聊首次失败 → 重试成功：witnesses 只能沿用失败请求里的 [colleague]
+    let savedReq = null;
+    {
+      const { env, G, s, goodFetch } = await freshCafe();
+      G.Scheduler.setChat(s, "private", "colleague");
+      env.sandbox.fetch = failFetch();
+      const failed = await G.Scheduler.say(s, "失败重试私聊暗号B", function () {});
+      assert.strictEqual(failed.ok, false, "首次请求模拟失败");
+      assert.deepStrictEqual(J(failed.witnesses), ["colleague"], "失败结果必须带回原始受众");
+      assert.deepStrictEqual(J(failed.req.witnesses), ["colleague"], "请求上下文保存原始受众");
+      assert.deepStrictEqual(J(failed.req.audience), ["colleague"], "原始请求 audience 仍是林岸");
+      assert.ok(G.State.presentIds().indexOf("shopkeeper") >= 0, "此时周老板确实仍在场（旧实现会在 UI 里重新推导成两人）");
+      assert.strictEqual(s.log.filter(function (x) { return x.kind === "say"; }).length, 1, "失败时只留下玩家本人发言");
+      savedReq = failed.req;
+      const snapshot = J(pickReq(failed.req));
+
+      env.sandbox.fetch = goodFetch;
+      const rr = await G.Model.call(failed.req);
+      assert.strictEqual(rr.ok, true, rr.error || "");
+      // 模拟 UI onRetry：复用 failed.witnesses，绝不调用 presentIds
+      G.Memory.appendWorldReply(s, failed.req.to, rr.text, {
+        witnesses: failed.witnesses.slice(), chatId: failed.req.chatId || "scene", eventId: failed.req.eventId || null
+      });
+      const says = s.log.filter(function (x) { return x.kind === "say"; });
+      assert.strictEqual(says.length, 2, "重试成功后玩家发言 + 回复");
+      says.forEach(function (x) { assert.deepStrictEqual(J(x.witnesses), ["colleague"], "重试不能把周老板写进 witnesses"); });
+      assert.strictEqual(sees(G, s, "shopkeeper", "失败重试私聊暗号B"), false, "周老板仍看不到私聊内容");
+      assert.strictEqual(sees(G, s, "colleague", "失败重试私聊暗号B"), true, "林岸看到对话");
+      const shopReq = G.Model.buildRequest(s, G.State.charById("shopkeeper"), null, "你好");
+      assert.ok(JSON.stringify(shopReq.messages).indexOf("失败重试私聊暗号B") < 0, "发给周老板的请求里没有私聊内容");
+      // E 原始请求与重试请求的关键业务参数保持一致
+      assert.deepStrictEqual(J(pickReq(failed.req)), snapshot, "重试没有改动原始请求上下文（受众/消息/事件等一致）");
+      await G.State.flush();
+    }
+
+    // C 公开发言首次失败 → 重试成功：所有在场者仍然是知情者
+    {
+      const { env, G, s, goodFetch } = await freshCafe();
+      G.Scheduler.setChat(s, "group");
+      env.sandbox.fetch = failFetch();
+      const failed = await G.Scheduler.say(s, "失败重试公开暗号C", function () {});
+      assert.strictEqual(failed.ok, false);
+      assert.deepStrictEqual(J(failed.witnesses).slice().sort(), ["colleague", "shopkeeper"], "公开失败保留全体在场受众");
+      assert.deepStrictEqual(J(failed.req.witnesses).slice().sort(), ["colleague", "shopkeeper"]);
+      env.sandbox.fetch = goodFetch;
+      const rr = await G.Model.call(failed.req);
+      assert.strictEqual(rr.ok, true, rr.error || "");
+      G.Memory.appendWorldReply(s, failed.req.to, rr.text, {
+        witnesses: failed.witnesses.slice(), chatId: failed.req.chatId || "scene", eventId: failed.req.eventId || null
+      });
+      const says = s.log.filter(function (x) { return x.kind === "say"; });
+      says.forEach(function (x) {
+        assert.deepStrictEqual(J(x.witnesses).slice().sort(), ["colleague", "shopkeeper"], "公开重试保持全体知情");
+      });
+      assert.strictEqual(sees(G, s, "colleague", "失败重试公开暗号C"), true, "林岸知道公开内容");
+      assert.strictEqual(sees(G, s, "shopkeeper", "失败重试公开暗号C"), true, "周老板知道公开内容");
+      await G.State.flush();
+    }
+
+    // D 重新生成：只替换文字，保留原记录的 witnesses，不新增记录、不扩大可见范围
+    {
+      const { G, s, goodFetch } = await freshCafe();
+      G.Scheduler.setChat(s, "private", "colleague");
+      const ok1 = await G.Scheduler.say(s, "重新生成前暗号D", function () {});
+      assert.strictEqual(ok1.ok, true);
+      const rec = s.log.filter(function (x) { return x.kind === "say" && x.speaker === "colleague"; }).pop();
+      const before = J(rec.witnesses);
+      const logCount = s.log.length;
+      const res = await G.Model.call(ok1.turns[0].req);
+      assert.strictEqual(res.ok, true, res.error || "");
+      const rp = G.Memory.replaceWorldReply(s, rec.seq, "colleague", "重新生成后的私聊回复D", "");
+      assert.strictEqual(rp.ok, true);
+      assert.deepStrictEqual(J(rec.witnesses), before, "重新生成不得改变 witnesses");
+      assert.deepStrictEqual(J(rec.witnesses), ["colleague"]);
+      assert.strictEqual(s.log.length, logCount, "重新生成不新增记录");
+      assert.strictEqual(sees(G, s, "shopkeeper", "重新生成后的私聊回复D"), false, "重新生成不对周老板可见");
+      assert.strictEqual(sees(G, s, "colleague", "重新生成后的私聊回复D"), true);
+      await G.State.flush();
+    }
+  });
+
+  await test("T25 损坏/未知版本存档读取失败不静默覆盖：先备份原文、提示原因，新局保存后备份仍在", async () => {
+    // A JSON 解析失败
+    {
+      const env = createEnv();
+      const raw = "{这不是合法JSON";
+      env.ls.setItem("textgame.save.v2", raw);
+      const s = await env.G.State.load();
+      assert.strictEqual(s.version, 5, "读不出来时新开一局（版本 5）");
+      assert.ok(env.G.State.loadInfo().error.indexOf("读不出来") >= 0, "loadInfo 带明确错误提示");
+      assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "原始坏档原文另存到恢复备份键");
+      assert.strictEqual(await env.G.Store.readRecovery(), raw, "Store.readRecovery 可读回原文");
+      env.G.State.save();
+      await env.G.State.flush();
+      const cur = env.ls.getItem("textgame.save.v2");
+      assert.ok(cur && cur !== raw && JSON.parse(cur).version === 5, "新局正常覆盖 current");
+      assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "覆盖 current 后恢复备份仍保留原坏档");
+    }
+    // B 未知版本号
+    {
+      const env = createEnv();
+      const raw = JSON.stringify({ version: 99, log: [{ text: "旧未来档" }] });
+      env.ls.setItem("textgame.save.v2", raw);
+      const s = await env.G.State.load();
+      assert.strictEqual(s.version, 5, "未知版本也新开一局");
+      assert.ok(env.G.State.loadInfo().error.indexOf("无法识别") >= 0, "提示版本无法识别");
+      assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "未知版本原始文本也备份");
+      env.G.State.save();
+      await env.G.State.flush();
+      assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "保存新局不会覆盖恢复备份");
+    }
+    // C 备份写入失败时如实提示失败，不假装备份成功；暂停自动保存保护原始 current，导出备份后才解除
+    {
+      const env = createEnv();
+      const raw = "{坏的";
+      env.ls.setItem("textgame.save.v2", raw);
+      env.ls.failKey = "textgame.save.recovery";
+      await env.G.State.load();
+      assert.ok(env.G.State.loadInfo().error.indexOf("备份失败") >= 0, "备份失败必须明确说明");
+      assert.strictEqual(env.ls.getItem("textgame.save.recovery"), null);
+      assert.strictEqual(env.G.State.loadInfo().saveBlocked, true, "备份失败时进入保存保护");
+      assert.strictEqual(await env.G.Store.readRecovery(), raw, "本次会话内存里仍保留原档用于导出");
+      env.G.State.save();
+      await env.G.State.flush();
+      assert.strictEqual(env.ls.getItem("textgame.save.v2"), raw, "保护期间绝不覆盖原始 current");
+      assert.ok(env.G.State.saveError().indexOf("自动保存已暂停") >= 0, "保存错误横幅有明确提示");
+      env.G.State.allowSaveAfterRecovery();
+      await env.G.State.flush();
+      const cur = env.ls.getItem("textgame.save.v2");
+      assert.ok(cur !== raw && JSON.parse(cur).version === 5, "导出确认后才允许写入新局");
+      assert.strictEqual(await env.G.Store.readRecovery(), raw, "恢复原档仍可读回（会话内）");
+    }
+  });
+
+  await test("T26 手改存档缺 witnesses 不崩溃：加载时收紧为空数组，角色视角与请求构建都不包含该记录", async () => {
+    const env = createEnv();
+    env.ls.setItem("textgame.save.v2", JSON.stringify({ version: 5 }));
+    const s = await env.G.State.load();
+    realSettings(env.G, s);
+    s.log = [{ seq: 1, kind: "say", speaker: "player", text: "缺字段的旧记录", witnesses: null, chatId: "scene" }];
+    env.G.State.save();
+    await env.G.State.flush();
+    const env2 = createEnv();
+    env2.ls.setItem("textgame.save.v2", env.ls.getItem("textgame.save.v2"));
+    const s2 = await env2.G.State.load();
+    assert.deepStrictEqual(J(s2.log[0].witnesses), [], "缺失的 witnesses 收紧为空数组");
+    const v = env2.G.Memory.viewFor(s2, "colleague");
+    const all = JSON.stringify(v);
+    assert.ok(all.indexOf("缺字段的旧记录") < 0, "任何角色都看不到这条记录");
+    assert.doesNotThrow(function () {
+      env2.G.Model.buildRequest(s2, env2.G.State.charById("colleague"), null, "你好");
+    }, "构建请求不抛错");
   });
 
   /* ---------- 汇总 ---------- */

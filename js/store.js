@@ -27,10 +27,13 @@ Game.Store = (function () {
   var KEY_BACKUP_V1 = "backup:v1";
   var LS_LEGACY = "textgame.save.v1";
   var LS_CURRENT = "textgame.save.v2";
+  var KEY_RECOVERY = "backup:recovery";
+  var LS_RECOVERY = "textgame.save.recovery";
 
   var mode = "memory";
   var db = null;
   var mem = null;
+  var memRecovery = null;
   var whyNotIdb = "";
 
   function openIdb() {
@@ -173,15 +176,41 @@ Game.Store = (function () {
     try { await idbPut(KEY_BACKUP_V1, raw); return true; } catch (e) { return false; }
   }
 
+  // 读档失败/版本不认识时，在覆盖当前存档之前把原始文本另存一份，避免直接丢失
+  async function writeRecovery(raw) {
+    if (typeof raw !== "string" || !raw) return false;
+    memRecovery = raw;   // 即使持久化备份失败，本次会话内仍可导出
+    if (mode === "indexeddb" && db) {
+      try { await idbPut(KEY_RECOVERY, raw); return true; } catch (e) { return false; }
+    }
+    if (mode === "localstorage") {
+      try { lsSet(LS_RECOVERY, raw); return true; } catch (e) { return false; }
+    }
+    return mode === "memory";
+  }
+
+  async function readRecovery() {
+    if (mode === "indexeddb" && db) {
+      var v = await idbGet(KEY_RECOVERY);
+      return (typeof v === "string") ? v : memRecovery;
+    }
+    if (mode === "localstorage") return lsGet(LS_RECOVERY) || memRecovery;
+    return memRecovery;
+  }
+
   return {
     LS_LEGACY: LS_LEGACY,
     LS_CURRENT: LS_CURRENT,
+    KEY_RECOVERY: KEY_RECOVERY,
+    LS_RECOVERY: LS_RECOVERY,
     open: open,
     mode: function () { return mode; },
     fallbackReason: function () { return whyNotIdb; },
     read: read,
     write: write,
     readLegacy: readLegacy,
-    writeBackupV1: writeBackupV1
+    writeBackupV1: writeBackupV1,
+    writeRecovery: writeRecovery,
+    readRecovery: readRecovery
   };
 })();

@@ -27,6 +27,12 @@
   Game.State.onSaveError(function (msg) { Game.UI.showSaveError(msg); });
   Game.UI.showSaveError(Game.State.saveError());
 
+  // 读档失败/版本不认识：明确告诉玩家原始存档是否已另存备份，别让人以为只是普通新局
+  var loadNotice = Game.State.loadInfo().error;
+  if (loadNotice) {
+    setTimeout(function () { Game.UI.toast("读档提醒：" + loadNotice); }, 600);
+  }
+
   // 存储降级要提前说一声（每种情况只说一次，记在 localStorage 里）
   function noticeOnce(key, msg) {
     try {

@@ -18,6 +18,9 @@ Game.UI = (function () {
   var lastReqWitnesses = null;
   var lastTurn = null;
   var retryNoThink = false;
+  var live = null;             // 正在流式生成的回复 { mode:"world"|"phone", charId, reasoning:"", content:"" }
+  var collapsedThoughts = {};  // 已折叠的「内心戏」key
+  var thoughtTexts = {};       // key -> 原始思维链，复制用
   var currentSheet = null;
   var channel = "world";       // "world" | "p:<角色id>"
   var charEditId = null;       // 「角色卡」面板当前选中的角色
@@ -57,6 +60,97 @@ Game.UI = (function () {
       });
     }
     return multiText(r ? r.text : "");
+  }
+
+  // 爱心图标：内心戏 / 思考中
+  function heartSVG() {
+    return '<svg class="heart-ic" viewBox="0 0 24 24" aria-hidden="true">' +
+      '<path d="M12 21.2s-7.2-4.4-9.5-8.8C.8 8.7 2.7 4.8 6.5 4.4c2.2-.25 4.1.9 5.5 2.9 1.4-2 3.3-3.15 5.5-2.9 3.8.4 5.7 4.3 4 8-2.3 4.4-9.5 8.8-9.5 8.8z"/>' +
+      '</svg>';
+  }
+
+  // 已完成的回复：可折叠的「内心戏」块，带复制按钮；样式参考截图
+  function thoughtHTML(text, key) {
+    if (!text) return "";
+    thoughtTexts[key] = String(text);
+    var closed = !!collapsedThoughts[key];
+    return '<div class="inner-drama' + (closed ? ' collapsed' : '') + '" data-thought-key="' + esc(key) + '">' +
+      '<div class="inner-head"><button type="button" class="inner-toggle" aria-expanded="' + (!closed) + '">' +
+      heartSVG() + '<span class="inner-title">内心戏</span><span class="inner-chev">▾</span></button>' +
+      '<button type="button" class="inner-copy" title="复制完整思维链">复制</button></div>' +
+      '<div class="inner-text">' + multiText(text) + '</div></div>';
+  }
+
+  // 流式生成中：爱心跳动 + 实时思维链 + 实时正文
+  function liveThoughtHTML(lv) {
+    var text = lv.reasoning ? multiText(lv.reasoning) : '<span class="think-wait">正在思考…</span>';
+    return '<div class="inner-drama live" id="live-drama" data-thought-key="live">' +
+      '<div class="inner-head"><span class="inner-toggle static">' + heartSVG() +
+      '<span class="inner-title">内心戏</span><span class="inner-chev">▾</span></span></div>' +
+      '<div class="inner-text" id="live-thought">' + text + '</div></div>';
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed"; ta.style.left = "-9999px"; ta.style.top = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      if (!btn) return;
+      var old = btn.getAttribute("data-old") || btn.textContent || "复制";
+      btn.setAttribute("data-old", old);
+      btn.textContent = "已复制";
+      setTimeout(function () { if (btn) btn.textContent = old; }, 1400);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { if (fallbackCopy(text)) done(); });
+    } else if (fallbackCopy(text)) done();
+  }
+
+  // 给当前面板里所有「内心戏」块绑定折叠/复制（每次 innerHTML 重建后调用）
+  function bindThoughtBlocks(root) {
+    root = root || document;
+    Array.prototype.forEach.call(root.querySelectorAll(".inner-drama:not(.live)"), function (box) {
+      var key = box.getAttribute("data-thought-key");
+      var toggle = box.querySelector(".inner-toggle");
+      if (toggle) toggle.onclick = function () {
+        var closed = box.classList.toggle("collapsed");
+        if (closed) collapsedThoughts[key] = true; else delete collapsedThoughts[key];
+        toggle.setAttribute("aria-expanded", String(!closed));
+      };
+      var cp = box.querySelector(".inner-copy");
+      if (cp) cp.onclick = function () { copyText(thoughtTexts[key] || "", cp); };
+    });
+  }
+
+  // 流式增量到达时只更新正在生成的块，不重建整个对话区
+  function updateLiveDom() {
+    if (!live) return;
+    var drama = $("live-drama");
+    var th = $("live-thought");
+    var ct = $("live-content");
+    if (th) th.innerHTML = live.reasoning ? multiText(live.reasoning) : '<span class="think-wait">正在思考…</span>';
+    if (ct) ct.innerHTML = live.content ? multiText(live.content) : "";
+    if (drama) drama.style.display = (live.content && !live.reasoning) ? "none" : "";
+    if (live.mode === "world") scrollBottom(); else scrollWxBottom();
+  }
+
+  function handleLiveDelta(d) {
+    if (!live || !d) return;
+    var delta = d.delta || "";
+    if (!delta) return;
+    if (d.type === "reasoning") live.reasoning += delta;
+    else if (d.type === "content") live.content += delta;
+    updateLiveDom();
   }
 
   function statName(k) {
@@ -609,6 +703,7 @@ Game.UI = (function () {
           '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(r.speaker)) + '</span>' +
           (priv ? '<span class="privtag">私下</span>' : '') +
           '<span class="m-time">' + esc(meta) + '</span></div>' +
+          thoughtHTML(r.thinking, "w" + r.seq) +
           '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
       }
       if (r.kind === "inner") {
@@ -624,12 +719,22 @@ Game.UI = (function () {
       return "";
     }).join("");
 
+    // 正在流式生成的回复：玩家消息已显示，角色占位 + 实时思考/正文
+    if (live && live.mode === "world") {
+      html += '<div class="msg char live-msg">' + avatarHTML(live.charId, "msg-av") +
+        '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(live.charId)) + '</span>' +
+        '<span class="m-time">正在想…</span></div>' +
+        liveThoughtHTML(live) +
+        '<div class="body" id="live-content">' + (live.content ? multiText(live.content) : '') + '</div></div></div>';
+    }
+
     // 上一句还能重新生成：只替换文本，不碰结算
     if (lastTurn) {
       var still = s.log.filter(function (r) { return r.seq === lastTurn.seq; })[0];
       if (still) html += '<div class="regen-row"><button id="btn-regen">↻ 重新生成这句</button></div>';
     }
     box.innerHTML = html;
+    bindThoughtBlocks(box);
 
     var rb = $("btn-regen");
     if (rb) rb.onclick = onRegen;
@@ -705,8 +810,14 @@ Game.UI = (function () {
       var me = r.speaker === "player";
       body += '<div class="chat-msg' + (me ? " me" : "") + '">' +
         '<div class="meta">' + esc((me ? "你" : Game.State.charName(r.speaker)) + " · " + wxTime(r)) + '</div>' +
-        '<div class="bubble">' + renderBody(r, "phone") + '</div></div>';
+        '<div class="bubble">' + (me ? '' : thoughtHTML(r.thinking, "p" + r.seq)) + renderBody(r, "phone") + '</div></div>';
     });
+    if (live && live.mode === "phone" && live.charId === charId) {
+      body += '<div class="chat-msg live-chat-msg">' +
+        '<div class="meta">' + esc(Game.State.charName(live.charId)) + ' · 正在想…</div>' +
+        '<div class="bubble">' + liveThoughtHTML(live) +
+        '<div class="live-content" id="live-content">' + (live.content ? multiText(live.content) : '') + '</div></div></div>';
+    }
     body += '</div>';
 
     var foot = '<div class="chat-foot wx-foot">' +
@@ -715,6 +826,7 @@ Game.UI = (function () {
       '<div class="mini wx-note">他在大世界游玩时也记得这里说过的话（不会主动说破）。</div></div>';
 
     els.chatPanel.innerHTML = head + body + foot;
+    bindThoughtBlocks(els.chatPanel);
 
     $("ch-menu").onclick = function () { openChatMenu(Game.State.get(), chat); };
     var input = $("chat-input");
@@ -838,15 +950,27 @@ Game.UI = (function () {
     if (!text) return;
 
     busy = true;
+    live = null;
     input.value = "";
     hideError();
     render();
 
     try {
-      var res = await Game.Scheduler.say(Game.State.get(), text, function () {
-        render();
-        scrollBottom();
+      var res = await Game.Scheduler.say(Game.State.get(), text, function (evt) {
+        if (!evt) { render(); scrollBottom(); return; }
+        if (evt.type === "player") {
+          render(); scrollBottom();
+        } else if (evt.type === "start") {
+          live = { mode: "world", charId: evt.char.id, reasoning: "", content: "" };
+          render(); scrollBottom();
+        } else if (evt.type === "delta") {
+          handleLiveDelta(evt.delta);
+        } else if (evt.type === "char") {
+          live = null;
+          render(); scrollBottom();
+        }
       });
+      live = null;
       if (res.ok) {
         lastReq = null;
         lastReqWitnesses = null;
@@ -855,13 +979,17 @@ Game.UI = (function () {
         if (res.spoke === 0) toast("没有人接话。");
       } else if (res.error) {
         lastReq = res.req || null;
-        lastReqWitnesses = Game.State.presentIds();
+        // 只能复用业务层随请求返回的原始受众；绝不在这里用 presentIds() 重新推导（会扩大私聊可见范围）
+        lastReqWitnesses = (Array.isArray(res.witnesses) && res.witnesses.length)
+          ? res.witnesses.slice()
+          : ((lastReq && Array.isArray(lastReq.witnesses) && lastReq.witnesses.length) ? lastReq.witnesses.slice() : null);
         retryNoThink = (res.errorCode === "REASONING_ATE_TOKENS");
         showError(res.error);
       } else if (res.reason) {
         toast(res.reason);
       }
     } catch (e) {
+      live = null;
       showError(e && e.message ? e.message : String(e));
     }
 
@@ -880,18 +1008,31 @@ Game.UI = (function () {
     var s = Game.State.get();
     var chat = Game.Phone.privateChatFor(s, charId) || Game.Phone.createPrivate(s, charId).chat;
     busy = true;
+    live = null;
     input.value = "";
     render();
     try {
-      var res = await Game.Phone.chatSay(Game.State.get(), chat.id, text, function () {
-        render();
-        scrollWxBottom();
+      var res = await Game.Phone.chatSay(Game.State.get(), chat.id, text, function (evt) {
+        if (!evt) { render(); scrollWxBottom(); return; }
+        if (evt.type === "player") {
+          render(); scrollWxBottom();
+        } else if (evt.type === "start") {
+          live = { mode: "phone", charId: evt.char.id, reasoning: "", content: "" };
+          render(); scrollWxBottom();
+        } else if (evt.type === "delta") {
+          handleLiveDelta(evt.delta);
+        } else if (evt.type === "char") {
+          live = null;
+          render(); scrollWxBottom();
+        }
       });
+      live = null;
       if (!res.ok) {
         if (res.reason) toast(res.reason);
         else if (res.error) toast("发送失败：" + short(String(res.error).split("\n")[0], 60));
       }
     } catch (e) {
+      live = null;
       toast("发送出错：" + ((e && e.message) || e));
     }
     busy = false;
@@ -901,16 +1042,28 @@ Game.UI = (function () {
 
   async function onRetry() {
     if (busy || !lastReq) return;
+    if (!Array.isArray(lastReqWitnesses) || !lastReqWitnesses.length) {
+      showError("无法重试：原始受众信息丢失。为避免扩大可见范围，本次不会写入回复，请重新发送消息。");
+      return;
+    }
     busy = true;
     hideError();
+    live = { mode: "world", charId: lastReq.to, reasoning: "", content: "" };
     render();
     try {
-      var res = await Game.Model.call(lastReq, { noThink: retryNoThink });
+      var opts = retryNoThink
+        ? { noThink: true, reasoningBoost: Game.Model.RETRY_REASONING_BOOST }
+        : {};
+      opts.onDelta = function (d) { handleLiveDelta(d); };
+      var retryWitnesses = lastReqWitnesses.slice();
+      var res = await Game.Model.call(lastReq, opts);
+      live = null;
       if (res.ok) {
         var s = Game.State.get();
-        var witnesses = lastReqWitnesses || Game.State.presentIds();
+        var witnesses = retryWitnesses;
         var added = Game.Memory.appendWorldReply(s, lastReq.to, res.text, {
-          witnesses: witnesses, chatId: lastReq.chatId || "scene", eventId: lastReq.eventId || null
+          witnesses: witnesses, chatId: lastReq.chatId || "scene", eventId: lastReq.eventId || null,
+          thinking: (res.entry && res.entry.response) ? res.entry.response.reasoning : ""
         });
         var rec = added.visible || added.inner;
         lastTurn = {
@@ -925,9 +1078,11 @@ Game.UI = (function () {
         retryNoThink = false;
         hideError();
       } else {
-        showError(res.error);
+        retryNoThink = (res.code === "REASONING_ATE_TOKENS");
+        showError(res.error, res.code);
       }
     } catch (e) {
+      live = null;
       showError(e && e.message ? e.message : String(e));
     }
     busy = false;
@@ -940,19 +1095,23 @@ Game.UI = (function () {
     if (busy || !lastTurn) return;
     busy = true;
     hideError();
+    live = { mode: "world", charId: lastTurn.speaker, reasoning: "", content: "" };
     render();
     try {
-      var res = await Game.Model.call(lastTurn.req);
+      var res = await Game.Model.call(lastTurn.req, { onDelta: function (d) { handleLiveDelta(d); } });
+      live = null;
       if (res.ok) {
         var s = Game.State.get();
         var seq = lastTurn.visibleSeq != null ? lastTurn.visibleSeq : lastTurn.seq;
-        var r2 = Game.Memory.replaceWorldReply(s, seq, lastTurn.speaker, res.text);
+        var r2 = Game.Memory.replaceWorldReply(s, seq, lastTurn.speaker, res.text,
+          (res.entry && res.entry.response) ? res.entry.response.reasoning : "");
         if (!r2.ok) showError(r2.reason || "替换失败");
         else hideError();
       } else {
         showError(res.error);
       }
     } catch (e) {
+      live = null;
       showError(e && e.message ? e.message : String(e));
     }
     busy = false;
@@ -962,7 +1121,7 @@ Game.UI = (function () {
 
   function showError(msg, code) {
     els.errorText.textContent = msg;
-    if (els.retry) els.retry.textContent = (code === "REASONING_ATE_TOKENS" || retryNoThink) ? "关闭思考重试" : "重试";
+    if (els.retry) els.retry.textContent = (code === "REASONING_ATE_TOKENS" || retryNoThink) ? "增加额度重试" : "重试";
     els.errorBar.classList.remove("hidden");
   }
 
@@ -1858,38 +2017,60 @@ Game.UI = (function () {
 
   function openSettings() {
     var s = Game.State.get();
+    var cfg = s.settings || {};
+    var defs = (GameData.rules && GameData.rules.reply) || {};
+    var dw = (defs.world && defs.world.maxTokens) || 700;
+    var dp = (defs.phone && defs.phone.maxTokens) || 120;
     currentSheet = "settings";
     var html = [
       '<div class="sec"><h4>重新开始这一局</h4>',
       '<div class="hint-box">想从第 1 天重新玩、或者要把旧存档换掉，就点下面这个。只清掉当前进度，接口地址、模型名、密钥都不会动。</div>',
       '<div class="btn-row"><button id="set-reset">重新开始（清掉当前进度）</button></div></div>',
 
-      '<div class="sec"><h4>用哪种模式</h4><div class="btn-row">',
-      '<button id="set-mock"' + (s.settings.mock ? ' class="primary"' : '') + '>模拟（不联网）</button>',
-      '<button id="set-real"' + (!s.settings.mock ? ' class="primary"' : '') + '>真实接口</button>',
-      '</div><div class="hint-box">模拟模式不发任何请求，回固定的占位台词，用来测玩法。真实接口才会花你的额度。</div></div>',
+      '<div class="sec"><h4>运行模式</h4><div class="btn-row">',
+      '<button id="set-mock"' + (cfg.mock ? ' class="primary"' : '') + '>模拟（不联网）</button>',
+      '<button id="set-real"' + (!cfg.mock ? ' class="primary"' : '') + '>真实接口</button>',
+      '</div><div class="hint-box">模拟模式不发任何请求，回固定的占位台词，用来测玩法。真实接口才会发请求、花额度。</div></div>',
 
       '<div class="sec"><h4>接口地址</h4>',
-      '<input id="set-endpoint" class="field" placeholder="https://api.deepseek.com/v1" value="' + esc(s.settings.endpoint) + '">',
-      '<div class="hint-box">填到 /v1 为止就行，程序自己接 /chat/completions；只填域名会自动补 https。' +
+      '<input id="set-endpoint" class="field" placeholder="https://api.deepseek.com/v1" value="' + esc(cfg.endpoint) + '">',
+      '<div class="hint-box">填到 /v1 为止就行，程序自己接 /chat/completions 和 /models；只填域名会自动补 https。' +
       '如果接口不允许网页直连（报「Failed to fetch」），用文件夹里的 proxy.py 起本地转发，这里填 http://127.0.0.1:8787/v1。</div></div>',
 
-      '<div class="sec"><h4>模型名</h4>',
-      '<input id="set-model" class="field" placeholder="deepseek-chat" value="' + esc(s.settings.model) + '"></div>',
-
-      '<div class="sec"><h4>每次最多生成（token）</h4>',
-      '<input id="set-maxtokens" class="field" type="number" min="128" step="128" value="' + esc(String(s.settings.maxTokens || 1200)) + '">',
-      '<div class="hint-box">默认 1200。填小了，推理模型会把额度全花在“思考”上，正文就空了（就是刚才那个报错）。正常调大不影响回复长度。</div></div>',
+      '<div class="sec"><h4>模型</h4>',
+      '<div class="param-row2"><input id="set-model" class="field" placeholder="deepseek-chat" value="' + esc(cfg.model) + '">' +
+      '<button id="set-fetch-models" type="button">拉取模型列表</button></div>',
+      '<select id="set-model-list" class="field" style="display:none;margin-top:8px"></select>',
+      '<div class="hint-box">「拉取模型列表」会请求 {接口地址}/models，把账号下可用的模型列出来，选一个自动填入。普通 RP 建议用非思考模型（如 deepseek-chat）。</div></div>',
 
       '<div class="sec"><h4>密钥</h4>',
-      '<input id="set-key" class="field" type="password" placeholder="sk-..." value="' + esc(s.settings.apiKey) + '">',
+      '<input id="set-key" class="field" type="password" placeholder="sk-..." value="' + esc(cfg.apiKey) + '">',
       '<div class="hint-box">只存在这台电脑的浏览器里，代码里没有写任何密钥。导出存档时会自动剔除密钥。</div></div>',
 
-      '<div class="btn-row"><button id="set-test">测试连接</button><button id="set-save" class="primary">保存</button></div>',
+      '<div class="sec"><h4>采样参数</h4>',
+      '<div class="param-grid">',
+      paramItem("set-temperature", "温度 temperature", "0 ~ 2，越高越发散，默认 0.9", cfg.temperature, "0", "2", "0.05"),
+      paramItem("set-topp", "top_p", "0 ~ 1，核采样，默认 1", cfg.topP, "0", "1", "0.01"),
+      paramItem("set-frequency", "frequency_penalty", "-2 ~ 2，重复词惩罚，默认 0", cfg.frequencyPenalty, "-2", "2", "0.1"),
+      paramItem("set-presence", "presence_penalty", "-2 ~ 2，新话题惩罚，默认 0", cfg.presencePenalty, "-2", "2", "0.1"),
+      '</div>',
+      '<div class="hint-box">这四个值会原样写进 /chat/completions 请求体；越界或留空会自动夹回默认值。不同平台支持程度不同，有的平台会忽略不支持的参数。</div></div>',
+
+      '<div class="sec"><h4>回复长度与思考</h4>',
+      '<div class="param-grid">',
+      paramItem("set-world-max", "大世界回复上限", "token，默认 " + dw, cfg.worldMaxTokens || dw, "32", "8192", "16"),
+      paramItem("set-phone-max", "微信回复上限", "token，默认 " + dp, cfg.phoneMaxTokens || dp, "16", "4096", "8"),
+      paramItem("set-reasoning-reserve", "思考预留（推理模型）", "0 = 自动按模型名预留 3072", cfg.reasoningReserve || 0, "0", "16384", "256"),
+      '</div>',
+      '<div class="hint-box">实际 max_tokens = 回复上限 + 思考预留。思考预留填 0 时：模型名带 reasoner / deepseek-r1 / qwq / thinking 等会自动预留 3072，普通模型不预留。' +
+      '用推理模型时建议填 4096；如果还报“正文被思考挤空”，最稳的是换普通对话模型。</div>' +
+      '<label class="param-check"><input type="checkbox" id="set-stream"' + (cfg.stream !== false ? ' checked' : '') + '> <span>流式输出（模型一边思考/回复，一边显示；需要 proxy.py 也支持流式转发）</span></label></div>',
+
+      '<div class="btn-row"><button id="set-template" type="button">恢复默认参数</button><button id="set-test" type="button">测试连接</button><button id="set-save" class="primary" type="button">保存</button></div>',
       '<div id="set-result" class="mini" style="margin-top:10px"></div>'
     ].join("");
 
-    openSheet("设置", html);
+    openSheet("模型配置", html);
     $("set-reset").onclick = function () {
       if (!confirm("确定重新开始吗？当前这一局的进度会被清掉（接口和密钥保留）。")) return;
       applySettings(null);
@@ -1904,8 +2085,40 @@ Game.UI = (function () {
     $("set-real").onclick = function () { applySettings(false); openSettings(); };
     $("set-save").onclick = function () {
       applySettings(null);
-      toast("设置已保存");
+      toast("模型配置已保存");
       openSettings();
+    };
+    $("set-template").onclick = function () {
+      setValue("set-temperature", 0.9);
+      setValue("set-topp", 1);
+      setValue("set-frequency", 0);
+      setValue("set-presence", 0);
+      setValue("set-world-max", dw);
+      setValue("set-phone-max", dp);
+      setValue("set-reasoning-reserve", 0);
+      var stEl = $("set-stream"); if (stEl) stEl.checked = true;
+      applySettings(null);
+      toast("采样与长度参数已恢复默认");
+      openSettings();
+    };
+    $("set-fetch-models").onclick = async function () {
+      applySettings(null);
+      var box = $("set-result");
+      var btn = $("set-fetch-models");
+      box.textContent = "正在获取模型列表……";
+      btn.disabled = true;
+      var res = await Game.Model.listModels(Game.State.get().settings);
+      btn.disabled = false;
+      if (res.ok) {
+        var sel = $("set-model-list");
+        sel.innerHTML = '<option value="">模型列表（' + res.models.length + ' 个，选一个自动填入）</option>' +
+          res.models.map(function (id) { return '<option value="' + esc(id) + '">' + esc(id) + '</option>'; }).join("");
+        sel.style.display = "block";
+        sel.onchange = function () { if (this.value) { $("set-model").value = this.value; this.selectedIndex = 0; } };
+        box.innerHTML = '<span class="ok-mark">✔ 已获取 ' + res.models.length + ' 个模型</span>';
+      } else {
+        box.innerHTML = '<span class="bad-mark">✘ 获取失败</span>\n' + esc(res.error || "未知错误");
+      }
     };
     $("set-test").onclick = async function () {
       applySettings(null);
@@ -1923,17 +2136,48 @@ Game.UI = (function () {
     };
   }
 
+  function setValue(id, v) { var el = $(id); if (el) el.value = String(v); }
+  function readValue(id) { var el = $(id); return el ? el.value : ""; }
+
+  function paramItem(id, label, hint, value, min, max, step) {
+    return '<label class="param-item" for="' + id + '"><span>' + esc(label) + '</span>' +
+      '<input id="' + id + '" class="field" type="number" min="' + min + '" max="' + max + '" step="' + step + '" value="' + esc(String(value == null ? "" : value)) + '">' +
+      '<small>' + esc(hint) + '</small></label>';
+  }
+
   // mock=null 表示只读输入框、不改模式
   function applySettings(mock) {
     var s = Game.State.get();
-    var e = $("set-endpoint"), m = $("set-model"), k = $("set-key"), t = $("set-maxtokens");
+    var defs = (GameData.rules && GameData.rules.reply) || {};
+    var dw = (defs.world && defs.world.maxTokens) || 700;
+    var dp = (defs.phone && defs.phone.maxTokens) || 120;
+    var e = $("set-endpoint"), m = $("set-model"), k = $("set-key");
     if (e) s.settings.endpoint = e.value.trim();
     if (m) s.settings.model = m.value.trim();
     if (k) s.settings.apiKey = k.value.trim();
-    if (t) {
-      var n = parseInt(t.value, 10);
-      s.settings.maxTokens = (n > 0) ? Math.max(128, n) : 1200;
-    }
+
+    var sp = Game.Model.samplingParams({
+      temperature: readValue("set-temperature"),
+      topP: readValue("set-topp"),
+      frequencyPenalty: readValue("set-frequency"),
+      presencePenalty: readValue("set-presence")
+    });
+    s.settings.temperature = sp.temperature;
+    s.settings.topP = sp.top_p;
+    s.settings.frequencyPenalty = sp.frequency_penalty;
+    s.settings.presencePenalty = sp.presence_penalty;
+
+    var wm = parseInt(readValue("set-world-max"), 10);
+    var pm = parseInt(readValue("set-phone-max"), 10);
+    var rr = parseInt(readValue("set-reasoning-reserve"), 10);
+    s.settings.worldMaxTokens = (wm > 0) ? Math.max(32, Math.min(8192, wm)) : dw;
+    s.settings.phoneMaxTokens = (pm > 0) ? Math.max(16, Math.min(4096, pm)) : dp;
+    s.settings.reasoningReserve = (rr > 0) ? Math.min(16384, rr) : 0;
+    var stEl = $("set-stream");
+    if (stEl) s.settings.stream = !!stEl.checked;
+    // 新页面已经用 worldMaxTokens / phoneMaxTokens / reasoningReserve 显式管理预算，旧字段归位
+    s.settings.maxTokens = 1200;
+
     if (mock !== null && mock !== undefined) s.settings.mock = !!mock;
     Game.State.save();
     render();

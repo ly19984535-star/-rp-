@@ -608,6 +608,7 @@ Game.Debug = (function () {
       '<div class="mini">游戏每次动作都会自动存到这台机器的浏览器里（IndexedDB）。重开只清掉进度，右上角设置里的接口和密钥不会被动。</div>',
       '<div class="btn-row">',
       '<button id="dbg-export">导出存档</button>',
+      '<button id="dbg-export-recovery">导出损坏存档备份</button>',
       '<button id="dbg-import">导入存档</button>',
       '<button id="dbg-reset" class="primary">重开</button>',
       '</div></div>',
@@ -623,14 +624,27 @@ Game.Debug = (function () {
   }
 
   /* 导出存档（调试面板按钮和“存档失败”横幅的导出按钮共用） */
-  function exportSave() {
-    var data = JSON.stringify(Game.State.exportObject(), null, 2);
+  function downloadText(data, filename) {
     var blob = new Blob([data], { type: "application/json" });
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "文字游戏存档-" + new Date().toISOString().slice(0, 10) + ".json";
+    a.download = filename;
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+  }
+  function exportSave() {
+    var data = JSON.stringify(Game.State.exportObject(), null, 2);
+    downloadText(data, "文字游戏存档-" + new Date().toISOString().slice(0, 10) + ".json");
+  }
+  function exportRecovery() {
+    Game.Store.readRecovery().then(function (raw) {
+      if (!raw) { Game.UI.toast("没有损坏存档的恢复备份"); return; }
+      downloadText(raw, "文字游戏损坏存档备份-" + new Date().toISOString().slice(0, 10) + ".json");
+      if (Game.State.loadInfo().saveBlocked) {
+        Game.State.allowSaveAfterRecovery();
+        Game.UI.toast("已导出损坏存档备份，自动保存已恢复");
+      }
+    }, function () { Game.UI.toast("读取恢复备份失败"); });
   }
 
   function renderInto(el) {
@@ -658,6 +672,8 @@ Game.Debug = (function () {
 
     var exportBtn = el.querySelector("#dbg-export");
     if (exportBtn) exportBtn.onclick = exportSave;
+    var exportRecoveryBtn = el.querySelector("#dbg-export-recovery");
+    if (exportRecoveryBtn) exportRecoveryBtn.onclick = exportRecovery;
 
     var importBtn = el.querySelector("#dbg-import");
     if (importBtn) importBtn.onclick = function () {

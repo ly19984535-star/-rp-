@@ -43,6 +43,8 @@ Game.Memory = (function () {
     if (entry.status) rec.status = entry.status;
     if (entry.fixed) rec.fixed = true;
     if (entry.raw != null) rec.raw = String(entry.raw);   // 模型原始回复，留给以后正则/高级渲染重渲染
+    // 模型思维链：只给玩家看，不进入记忆文本/提示词/摘要
+    if (entry.thinking != null && entry.thinking !== "") rec.thinking = String(entry.thinking);
     s.log.push(rec);   // 不截断：原始记录永远保留
     return rec;
   }
@@ -55,13 +57,14 @@ Game.Memory = (function () {
     var parsed = Game.Model.parseWorldReply(raw);
     var rec = append(s, {
       kind: "say", speaker: charId, text: parsed.text || "……", raw: parsed.raw || parsed.text || "",
+      thinking: opts.thinking,
       witnesses: opts.witnesses || [], chatId: opts.chatId || "scene", eventId: opts.eventId || null
     });
     return { visible: rec, inner: null, parsed: parsed };
   }
 
   // 重新生成上一句大世界回复：替换可见原文；旧的关联 inner 兼容清理
-  function replaceWorldReply(s, visibleSeq, charId, raw) {
+  function replaceWorldReply(s, visibleSeq, charId, raw, thinking) {
     var parsed = Game.Model.parseWorldReply(raw);
     var rec = null;
     for (var i = 0; i < s.log.length; i++) if (s.log[i].seq === visibleSeq) { rec = s.log[i]; break; }
@@ -69,6 +72,10 @@ Game.Memory = (function () {
     if (parsed.text || parsed.raw) {
       rec.text = parsed.text || "……";
       rec.raw = parsed.raw || parsed.text || "";
+    }
+    if (thinking !== undefined) {
+      if (thinking) rec.thinking = String(thinking);
+      else delete rec.thinking;
     }
     var innerIdx = -1;
     for (var j = 0; j < s.log.length; j++) {

@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
 > 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`。
-> 最后核验：2026-12-31，自动测试 25 项、浏览器冒烟测试 75 项全部通过。
+> 最后核验：2026-12-31，自动测试 32 项、浏览器冒烟测试 85 项全部通过。
 
 ## 1. 项目一句话
 
@@ -10,9 +10,9 @@
 ## 2. 开始工作前必须做
 
 1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节。
-2. 确认当前基线测试通过（在 `text-game/` 目录执行）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 25 项）
-   - `node tests\browser-smoke.js`（Edge 无头，当前 75 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖）
+2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 32 项）
+   - `node tests\browser-smoke.js`（Edge 无头，当前 85 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖）
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
 4. 不确定的现有实现先读源码，不要凭本文件猜测细节。
 
@@ -26,6 +26,11 @@
   - **角色卡原生酒馆 Character Card V2**：`data/characters.js` 默认卡即 V2 结构；游戏专属字段在 `data.extensions.shiguang`；支持 PNG/JSON 导入导出、导入预览、导出 PNG 写入 `tEXt chara`。
   - 角色卡字段 `system_prompt`、`post_history_instructions`、`scenario` 已注入提示词；`first_mes`/`alternate_greetings` 默认空且只保存；`character_book` 只保存不触发。
   - 提示词记录带 `mode`（`world`/`phone`）与模式筛选；`data/prompts.js` 现有 8 个默认关闭的空槽位（含 `renderHintsWorld` / `renderHintsPhone`）。
+  - 阶段八补丁：
+  - **模型配置页**：设置面板含接口地址、模型名（可 GET `/models` 拉取列表）、密钥、采样参数（`temperature/topP/frequencyPenalty/presencePenalty`）、分模式回复上限（`worldMaxTokens/phoneMaxTokens`）与 `reasoningReserve`；全部真实写入请求体，`Model.buildPayload` 是唯一组装入口；越界/留空夹回默认值。
+  - **模型思维链「内心戏」流式显示**：请求默认 `stream:true`（设置 `stream` 开关），`Model.call(req, {onDelta})` 通过 SSE 实时回调 reasoning/content；`proxy.py` 对 `text/event-stream` 逐块 flush 转发。角色回复记录的 `thinking` 字段保存完整思维链，只展示给玩家，不进入任何记忆/提示词/摘要；微信多条回复只挂钩第一条。界面为爱心 +「内心戏」折叠块（可折叠、可复制），生成期间爱心脉动并实时显示思考与正文。玩家消息在 `Scheduler.say` / `Phone.chatSay` 落账后立即回调显示，随后才进入角色生成。
+  - **推理模型额度**：`max_tokens = 分模式回复上限 + 思考预留 + 重试追加额度`；`reasoningReserve=0` 时模型名带 `reasoner/deepseek-r1/qwq/thinking/o1/o3/o4` 自动预留 3072；旧 `settings.maxTokens > 1200` 自动迁移为 `reasoningReserve`；重试按钮「增加额度重试」关闭思考并追加 3072。
+  - **稳定性修复（2026-12-31）**：私聊请求失败重试复用业务层保存的原始 `witnesses`，不再由 UI 用 `presentIds()` 推导，避免其他在场 NPC 被写入知情者；损坏或未知版本存档读取失败时先备份原文到恢复键 `backup:recovery` / `textgame.save.recovery` 并提示，避免被新局静默覆盖；手改存档缺失 `witnesses` 时收紧为空数组；调试面板可导出损坏存档备份。详见 `docs/核心不变量审计报告.md`、`docs/稳定性修复记录.md`、`docs/稳定性测试报告.md`。
   - 文档：`docs/开发说明书.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
   - 世界书关键词触发引擎（只有 `worldbook` 空槽位与 `character_book` 数据保存）；
@@ -38,7 +43,7 @@
 ## 4. 模块地图
 
 ```
-text-game/
+（仓库根目录；本地文件夹名通常为 text-game/）
 ├─ index.html            页面结构 + 脚本加载顺序（data/prompts.js → data/render-rules.js → … → js/ccard.js → js/state.js → … → js/prompts.js → js/render.js → js/model.js）
 ├─ css/style.css         全部样式，阶段八渲染钩子占位在末尾
 ├─ docs/
@@ -69,8 +74,8 @@ text-game/
 │  ├─ debug.js           调试面板（数值、记忆视角、调用列表、存档等）
 │  └─ main.js            启动入口
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，25 项）
-   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（75 项）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，32 项）
+   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（85 项）
 ```
 
 ## 5. 核心不变量（不要破坏）
@@ -138,7 +143,7 @@ text-game/
 
 ## 8. 每次交付清单
 
-- [ ] 测试通过：`node tests\run-tests.js`（25）、`node tests\browser-smoke.js`（75）
+- [ ] 测试通过：`node tests\run-tests.js`（32）、`node tests\browser-smoke.js`（85）
 - [ ] 新/改行为有对应测试
 - [ ] `README.md`、`docs/` 已同步
 - [ ] 没有遗留调试代码、密钥、个人存档

@@ -360,6 +360,39 @@ async function main() {
       return JSON.stringify({ vw: innerWidth, vh: innerHeight, x: b.x, y: b.y, w: b.width, h: b.height, right: b.right, radius: cs.borderTopLeftRadius, shellCls: document.getElementById('app-shell').className, overlayHidden: document.getElementById('overlay').classList.contains('hidden'), appW: app.width, appX: app.x });
     })()`));
     ok("B8 弹层也是右侧抽屉卡片：贴右、上下留边、左侧圆角，主卡片缩成卡片衬在后面", !sheetGeo.overlayHidden && Math.abs(sheetGeo.right - sheetGeo.vw) <= 2 && sheetGeo.h <= sheetGeo.vh - 19 && sheetGeo.h >= sheetGeo.vh - 40 && sheetGeo.x > 200 && sheetGeo.w <= 470 && sheetGeo.radius === "24px" && sheetGeo.shellCls.indexOf("sheet-open") >= 0 && sheetGeo.appW < geoWide.app.w - 20, JSON.stringify(sheetGeo));
+    const cfgSheet = JSON.parse(await evalJs(`JSON.stringify({
+      title: document.getElementById('sheet-title').textContent,
+      ids: ['set-endpoint','set-model','set-fetch-models','set-key','set-temperature','set-topp','set-frequency','set-presence','set-world-max','set-phone-max','set-reasoning-reserve','set-template','set-test','set-save'].map(function(id){ return !!document.getElementById(id); }),
+      temp: document.getElementById('set-temperature').value,
+      world: document.getElementById('set-world-max').value,
+      phone: document.getElementById('set-phone-max').value,
+      reserve: document.getElementById('set-reasoning-reserve').value
+    })`));
+    ok("B8 模型配置页：连接、模型列表、采样参数、分模式上限、思考预留等控件齐全", cfgSheet.title === "模型配置" && cfgSheet.ids.every(Boolean) && cfgSheet.temp === "0.9" && cfgSheet.world === "700" && cfgSheet.phone === "120" && cfgSheet.reserve === "0", JSON.stringify(cfgSheet));
+    await evalJs(`(function(){
+      document.getElementById('set-temperature').value = '0.4';
+      document.getElementById('set-topp').value = '0.9';
+      document.getElementById('set-frequency').value = '0.2';
+      document.getElementById('set-presence').value = '-0.1';
+      document.getElementById('set-world-max').value = '900';
+      document.getElementById('set-phone-max').value = '180';
+      document.getElementById('set-reasoning-reserve').value = '1024';
+      document.getElementById('set-save').click();
+      return true;
+    })()`);
+    await waitFor("Game.State.get().settings.worldMaxTokens === 900 && Game.State.get().settings.reasoningReserve === 1024", 4000, "模型配置保存");
+    const cfgSaved = JSON.parse(await evalJs(`JSON.stringify({
+      temp: Game.State.get().settings.temperature, topP: Game.State.get().settings.topP,
+      freq: Game.State.get().settings.frequencyPenalty, pres: Game.State.get().settings.presencePenalty,
+      world: Game.State.get().settings.worldMaxTokens, phone: Game.State.get().settings.phoneMaxTokens,
+      reserve: Game.State.get().settings.reasoningReserve, maxLegacy: Game.State.get().settings.maxTokens,
+      worldBudget: Game.Model.maxTokensFor(Game.State.get().settings, { mode: 'world' })
+    })`));
+    ok("B8 模型配置保存：采样参数写入存档，世界/微信上限与思考预留真实参与 max_tokens 计算", cfgSaved.temp === 0.4 && cfgSaved.topP === 0.9 && cfgSaved.freq === 0.2 && cfgSaved.pres === -0.1 && cfgSaved.world === 900 && cfgSaved.phone === 180 && cfgSaved.reserve === 1024 && cfgSaved.maxLegacy === 1200 && cfgSaved.worldBudget === 900 + 1024, JSON.stringify(cfgSaved));
+    await evalJs("document.getElementById('set-template').click(); true");
+    await waitFor("Game.State.get().settings.worldMaxTokens === 700 && Game.State.get().settings.reasoningReserve === 0", 4000, "恢复默认参数");
+    const cfgReset = JSON.parse(await evalJs(`JSON.stringify({temp: Game.State.get().settings.temperature, topP: Game.State.get().settings.topP, world: Game.State.get().settings.worldMaxTokens, phone: Game.State.get().settings.phoneMaxTokens})`));
+    ok("B8 模型配置「恢复默认参数」：采样与长度参数回到默认值", cfgReset.temp === 0.9 && cfgReset.topP === 1 && cfgReset.world === 700 && cfgReset.phone === 120, JSON.stringify(cfgReset));
     await evalJs("Game.UI.closeSheet(); true");
     await sleep(200);
     ok("B8 弹层关闭后主卡片恢复原样", (await evalJs("document.getElementById('app-shell').classList.contains('sheet-open')")) === false && (await evalJs("document.getElementById('overlay').classList.contains('hidden')")) === true);
@@ -714,6 +747,87 @@ async function main() {
     })()`));
     ok("B10 提示词记录可以按角色/类型筛选", promptFiltered.active.includes("同事·林岸") && promptFiltered.n > 0, JSON.stringify(promptFiltered));
     await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+
+    /* ---------- B11 思维链：爱心内心戏、流式实时显示、折叠、复制、微信首条挂载 ---------- */
+    await evalJs(`(function(){
+      var s = Game.State.get();
+      s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+      Game.Scheduler.startSceneAtPlace(s);
+      Game.Scheduler.setChat(s, "group");
+      Game.UI.openChannel("world");
+      window.__origModelCall = Game.Model.call;
+      Game.Model.call = async function(req, opts){
+        if (opts && typeof opts.onDelta === "function") {
+          opts.onDelta({ type: "reasoning", delta: "实时思考第一段" });
+          await new Promise(function(r){ setTimeout(r, 90); });
+          opts.onDelta({ type: "content", delta: "实时正文" });
+          await new Promise(function(r){ setTimeout(r, 90); });
+        }
+        return { ok: true, text: "实时正文", entry: { response: { reasoning: "实时思考第一段" } } };
+      };
+      return true;
+    })()`);
+    await evalJs(`(function(){
+      document.getElementById("say-input").value = "流式测试发言";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("!!document.querySelector('#dialog .inner-drama.live') && document.getElementById('dialog').textContent.indexOf('流式测试发言') >= 0", 2500, "大世界流式内心戏占位");
+    const liveInfo = await evalJs("(function(){ var d=document.querySelector('#dialog .inner-drama.live'); return { heart: !!d.querySelector('.heart-ic'), text: d.textContent, body: document.getElementById('live-content') ? document.getElementById('live-content').textContent : '' }; })()");
+    ok("B11 大世界发送后：玩家消息已显示，同时出现爱心「内心戏」流式占位", liveInfo.heart && liveInfo.text.indexOf("内心戏") >= 0, JSON.stringify(liveInfo));
+    await waitFor("!!document.querySelector('#dialog .inner-drama:not(.live)') && !document.querySelector('#dialog .inner-drama.live')", 3000, "大世界思维链落定");
+    const thoughtInfo = await evalJs("(function(){ var d=document.querySelector('#dialog .inner-drama:not(.live)'); return { heart: !!d.querySelector('.heart-ic'), text: d.querySelector('.inner-text').textContent, copy: !!d.querySelector('.inner-copy'), title: d.querySelector('.inner-title').textContent }; })()");
+    ok("B11 回复完成后保留爱心「内心戏」折叠块，思维链与复制按钮齐全", thoughtInfo.heart && thoughtInfo.title === "内心戏" && thoughtInfo.copy && thoughtInfo.text.indexOf("实时思考第一段") >= 0, JSON.stringify(thoughtInfo));
+    await evalJs("document.querySelector('#dialog .inner-drama:not(.live) .inner-toggle').click()");
+    const collapsed = await evalJs("(function(){ var d=document.querySelector('#dialog .inner-drama:not(.live)'); return { cls: d.classList.contains('collapsed'), disp: getComputedStyle(d.querySelector('.inner-text')).display }; })()");
+    ok("B11 点「内心戏」可折叠/展开", collapsed.cls && collapsed.disp === "none", JSON.stringify(collapsed));
+    await evalJs("document.querySelector('#dialog .inner-drama:not(.live) .inner-toggle').click()");
+
+    // 微信私聊：流式期间也显示爱心，回复拆两条时思维链只挂第一条
+    await evalJs(`(function(){
+      Game.State.get().settings.mock = true;
+      Game.UI.openChannel("p:colleague");
+      document.getElementById("chat-input").value = "流式微信测试";
+      document.getElementById("chat-send").click();
+      return true;
+    })()`);
+    await waitFor("!!document.querySelector('.chat-msg .inner-drama.live') && document.querySelector('#chat-msgs').textContent.indexOf('流式微信测试') >= 0", 2500, "微信流式内心戏占位");
+    ok("B11 微信发送后：玩家气泡已显示，并出现流式「内心戏」爱心占位", true);
+    await waitFor("!document.querySelector('.chat-msg .inner-drama.live') && !!document.querySelector('.chat-msg:not(.me) .inner-drama:not(.live)')", 3000, "微信思维链落定");
+    const wxThought = await evalJs("(function(){ var msgs=document.querySelectorAll('.chat-msg:not(.me)'); var out=[]; Array.prototype.forEach.call(msgs, function(m){ var d=m.querySelector('.inner-drama'); if(d) out.push(d.querySelector('.inner-text').textContent); }); return out; })()");
+    ok("B11 微信回复落定后：思维链挂在角色气泡里", wxThought.some(function(t){ return t.indexOf("实时思考第一段") >= 0; }), JSON.stringify(wxThought));
+    await evalJs("(function(){ Game.Model.call = window.__origModelCall; Game.UI.openChannel('world'); return true; })()");
+    await sleep(200);
+
+    /* ---------- B12 私聊失败重试：UI 必须复用原始受众，不能把其他在场者写进 witnesses ---------- */
+    await evalJs(`(function(){
+      var s = Game.State.get();
+      s.day = 1; s.slotIndex = 2; s.place = "cafe";
+      Game.Scheduler.setChat(s, "private", "colleague");
+      Game.UI.openChannel("world");
+      window.__origModelCall2 = Game.Model.call;
+      window.__firstFail = true;
+      Game.Model.call = async function(req, opts){
+        if (window.__firstFail) {
+          window.__firstFail = false;
+          return { ok: false, error: "模拟首次请求失败（私聊重试测试）", code: null, entry: { response: { ok: false, error: "fail" } } };
+        }
+        return { ok: true, text: "私下重试回复", entry: { response: { reasoning: "" } } };
+      };
+      document.getElementById("say-input").value = "失败重试私聊测试";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("!document.getElementById('error-bar').classList.contains('hidden') && !!document.getElementById('btn-retry')", 3000, "首次失败错误条");
+    const preRetry = await evalJs("(function(){ var s=Game.State.get(); return { present: Game.State.presentIds(), says: s.log.filter(function(r){return r.kind==='say' && r.text==='失败重试私聊测试';}).map(function(r){return r.witnesses;}) }; })()");
+    ok("B12 私聊首次失败：周老板仍在场，但玩家私聊记录只记给林岸", preRetry.present.indexOf("shopkeeper") >= 0 && preRetry.says.length === 1 && JSON.stringify(preRetry.says[0]) === JSON.stringify(["colleague"]), JSON.stringify(preRetry));
+    await evalJs("document.getElementById('btn-retry').click()");
+    await waitFor("document.getElementById('error-bar').classList.contains('hidden') && document.getElementById('dialog').textContent.indexOf('私下重试回复') >= 0", 4000, "私聊重试成功");
+    const postRetry = await evalJs("(function(){ var s=Game.State.get(); var says=s.log.filter(function(r){return r.kind==='say' && (r.text==='失败重试私聊测试' || r.text==='私下重试回复');}); var shop=Game.Model.buildRequest(s, Game.State.charById('shopkeeper'), null, '你好'); return { recs: says.map(function(r){return {sp:r.speaker,t:r.text,w:r.witnesses};}), leak: JSON.stringify(shop.messages).indexOf('失败重试私聊测试') >= 0 || JSON.stringify(shop.messages).indexOf('私下重试回复') >= 0 }; })()");
+    const allPrivate = postRetry.recs.length === 2 && postRetry.recs.every(function(r){ return JSON.stringify(r.w) === JSON.stringify(["colleague"]); });
+    ok("B12 私聊重试成功后：玩家发言与角色回复都只记给林岸，周老板请求里没有泄漏", allPrivate && postRetry.leak === false, JSON.stringify(postRetry));
+    await evalJs("(function(){ Game.Model.call = window.__origModelCall2; Game.Scheduler.setChat(Game.State.get(), 'group'); return true; })()");
     await sleep(200);
 
     /* ---------- B5 保存失败横幅 ---------- */
