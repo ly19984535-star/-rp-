@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
 > 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`。
-> 最后核验：2026-12-31，自动测试 33 项、浏览器冒烟测试 85 项全部通过。
+> 最后核验：2026-12-31，自动测试 41 项、浏览器冒烟测试 89 项全部通过。
 
 ## 1. 项目一句话
 
@@ -11,8 +11,8 @@
 
 1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节。
 2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 33 项）
-   - `node tests\browser-smoke.js`（Edge 无头，当前 85 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖）
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 41 项）
+   - `node tests\browser-smoke.js`（Edge 无头，当前 89 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖）
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
 4. 不确定的现有实现先读源码，不要凭本文件猜测细节。
 
@@ -33,20 +33,21 @@
   - **稳定性修复（2026-12-31）**：私聊请求失败重试复用业务层保存的原始 `witnesses`，不再由 UI 用 `presentIds()` 推导，避免其他在场 NPC 被写入知情者；损坏或未知版本存档读取失败时先备份原文到恢复键 `backup:recovery` / `textgame.save.recovery` 并提示，避免被新局静默覆盖；手改存档缺失 `witnesses` 时收紧为空数组；调试面板可导出损坏存档备份。详见 `docs/核心不变量审计报告.md`、`docs/稳定性修复记录.md`、`docs/稳定性测试报告.md`。
   - **「重开 / 重新开始」只回滚游戏内容**：`State.reset()` 保留 `settings`（接口地址、模型、密钥、采样参数、模拟/真实模式）、`charCards`（含世界书 `character_book`）、`charAvatars` 和 `charSeq`；其余如日期/时段/地点、玩家与角色数值、事件进度、流水账/角色记忆、聊天记录、任务、长期记忆压缩、调用记录与草稿全部回到新局。设置页 `#set-reset` 与调试面板 `#dbg-reset` 共用此入口（T27 / B13 覆盖）。
   - **已停用「本场摘要」**：结束本场只结算并推进，不再生成 `summaryDraft`、不再调用摘要模型、不再弹摘要确认框、不再写新的 `summary` 流水账；原话已在 `log` 中并带 `witnesses`，长期记忆由 `Memory.ensureDigest` 按角色自动压缩。旧存档已有的 `kind:"summary"` 记录继续保留并显示为「旧版摘要」；加载时清理残留的 `summaryDraft` 字段（`State.normalize`）。
-  - 文档：`docs/开发说明书.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
+  - **动作系统（Action System）MVP**：轻量混合 Utility AI，不新增模型调用。`data/actions.js` 定义 20 个动作（日常 6 / 情绪 5 / 关系 4 / 亲密 5）；`js/actions.js` 的 `Game.Actions` 负责硬筛选、六维评分（relationship/context/personality/emotion/playerSignal/freshness）、候选白名单（最多 4 个，低于 0.34 不入选）、元数据校验与 `state.actionState` 持久化（不升 `SAVE_VERSION=5`）。大世界请求在「这一轮的节奏」后注入候选与尾部 `[[SHIGUANG_META]]` 协议；模型只在同一次回复里选候选并上报 `chosenActionId/actionIntent/playerSignals`（10 个固定信号，最多留 8 条/角色，5 回合衰减）。`parseWorldReply` 剥离元数据，流式用 `streamVisibleText` 隐藏标记，记忆与流水账只写剥离后的正文；原始完整回复只在 `calls`。亲密动作（`offer_hand/hug/attempt_kiss/confess_feelings`）记 `pending_response`，下一回合按玩家信号结算为 `accepted/rejected/cancelled`，第一版不改好感/信任/flag/时间/事件；`move_closer` 只记 `initiated`。微信私聊不接动作。调试面板新增「动作系统（大世界动作池 · 调试）」区块。详见 `docs/动作系统设计说明.md`；测试 T28–T35、浏览器 B14。
+  - 文档：`docs/开发说明书.md`、`docs/动作系统设计说明.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
   - 世界书关键词触发引擎（只有 `worldbook` 空槽位与 `character_book` 数据保存）；
   - 具体 Tavo 风格正则/高级渲染规则、把 `extensions.shiguang.renderRules` 自动加载进渲染管线；
   - 酒馆 V3 图片/资产解析、压缩 `iTXt` PNG 角色卡读取；
   - 将角色渲染规则产生的 `visibility` 反馈给记忆隔离（目前 `visibility` 只是分段元数据）；
-  - GitHub 自动上传（本机未检测到 git/gh；需要用户安装并登录后另行进行）。
+  - 动作系统第一版的 `effects` 数值/剧情结算（接受/拒绝后改好感、flag 等）与 `completed` 状态；真实大模型 API 的 meta 输出稳定性尚未实测。
 - 任务系统 `Tasks.promptBlock` 目前返回空，不实际注入角色提示词。
 
 ## 4. 模块地图
 
 ```
 （仓库根目录；本地文件夹名通常为 text-game/）
-├─ index.html            页面结构 + 脚本加载顺序（data/prompts.js → data/render-rules.js → … → js/ccard.js → js/state.js → … → js/prompts.js → js/render.js → js/model.js）
+├─ index.html            页面结构 + 脚本加载顺序（data/prompts.js → data/render-rules.js → … → data/characters.js → data/actions.js → … → js/ccard.js → js/state.js → … → js/memory.js → js/actions.js → js/tasks.js → … → js/prompts.js → js/render.js → js/model.js）
 ├─ css/style.css         全部样式，阶段八渲染钩子占位在末尾
 ├─ docs/
 │  ├─ 开发说明书.md      模块地图、数据结构、角色卡、提示词、记忆、渲染、测试、边界
@@ -56,6 +57,7 @@
 │  ├─ rules.js           玩家数值库 / 角色数值库（好感/信任）/ 行动消耗 / 分模式 reply.maxTokens
 │  ├─ places.js          地点与各时段氛围
 │  ├─ characters.js      默认角色（原生酒馆 V2 卡）；默认数据不要原地改
+│  ├─ actions.js         动作库：20 个动作定义（日常/情绪/关系/亲密）
 │  ├─ prompts.js         预留提示词槽位定义（默认全部 enabled:false 且为空）
 │  ├─ render-rules.js    全局渲染规则空数组（以后放正则/高级渲染）
 │  ├─ events.js          剧情事件
@@ -66,6 +68,7 @@
 │  ├─ ccard.js           酒馆角色卡规范化/宏/JSON/PNG tEXt/CRC32/Base64/UTF-8
 │  ├─ state.js           存档 v5、charCards、charAvatars、charStats、playerStats、迁移
 │  ├─ memory.js          流水账 append、appendWorldReply/replaceWorldReply、记忆视角、长期压缩、旧版摘要兼容、时间线
+│  ├─ actions.js         动作系统：硬筛选、六维评分、候选、元数据校验与结算、actionState 持久化
 │  ├─ tasks.js           任务/邀约状态机
 │  ├─ phone.js           微信私聊频道、发消息、未读、删除窗口/记忆
 │  ├─ prompts.js         提示词槽位解析与动态注册
@@ -76,8 +79,8 @@
 │  ├─ debug.js           调试面板（数值、记忆视角、调用列表、存档等）
 │  └─ main.js            启动入口
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，33 项）
-   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（85 项）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，41 项）
+   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（89 项）
 ```
 
 ## 5. 核心不变量（不要破坏）
@@ -101,7 +104,7 @@
 - 调用记录 `scanLeaks` 用于检测泄漏。
 
 ### 提示词
-- `Model.buildRequest` 大世界顺序：共用核心（含 `system_prompt`）→ 大世界模式模块（正向自然叙述，**不要求任何标记，不写反向格式暗示**）→ `worldStyle` → `mes_example`（宏已替换）→ system 槽位 → user: 场景 → 在场 → `scenario` → beforeMemory 槽位 → 更早记忆 → 本场记录 → 任务 → beforeFinal 槽位 → 节奏 → `post_history_instructions` → 最终玩家消息。
+- `Model.buildRequest` 大世界顺序：共用核心（含 `system_prompt`）→ 大世界模式模块（正向自然叙述，**不要求任何标记，不写反向格式暗示**）→ `worldStyle` → `mes_example`（宏已替换）→ system 槽位 → user: 场景 → 在场 → `scenario` → beforeMemory 槽位 → 更早记忆 → 本场记录 → 任务 → beforeFinal 槽位 → 节奏 →（动作候选区块仅当候选非空；末尾元数据协议大世界始终注入）→ `post_history_instructions` → 最终玩家消息。
 - `Model.buildPhoneRequest` 微信顺序：共用核心 → 微信模式模块 → `phoneStyle` → `phoneExamples` → system 槽位 → user: 场景：微信私聊 → `scenario` → beforeMemory 槽位 → 统一时间线 → 任务 → beforeFinal 槽位 → `post_history_instructions` → 最终玩家消息。
 - 共用层字段两种模式都注入；`worldStyle` / `mes_example` 只进大世界；`phoneStyle` / `phoneExamples` 只进微信。
 - `{{char}}` → 当前角色名，`{{user}}` → “玩家”；未知宏原样保留。
@@ -110,7 +113,7 @@
 - 分模式生成上限在 `data/rules.js` 的 `reply.world/phone.maxTokens`，实际取全局与模式上限较小值。
 
 ### 回复解析与渲染
-- `Model.parseWorldReply` 只做换行规范化与 trim，返回 `{ raw, text, segments:[{type:"text",text,visibility:"public"}] }`；不得重新引入 `【可见】/【心理】` 强制标记。
+- `Model.parseWorldReply` 返回 `{ raw, text, segments:[{type:"text",text,visibility:"public"}], meta, metaError }`：只做换行规范化/trim 并剥离尾部 `[[SHIGUANG_META]]` 元数据块；不得重新引入 `【可见】/【心理】` 强制标记。`raw` 保留完整模型原文仅给 `calls`；写入记忆/流水账的 `text/raw` 都是剥离后的正文。`streamVisibleText` 用于流式隐藏未完成元数据；UI 不得把元数据显示给玩家。
 - `Model.parsePhoneReply` 按行拆最多 3 条，多出的并入第 3 条；不做自动重试。
 - UI 消息正文统一走 `Game.Render.render` / `renderBody`；默认 `plainHtml` 转义并换行；不得绕过安全过滤直接插入规则输出。
 - 渲染规则接口见 `docs/开发说明书.md` 第 8 节；规则抛错回退原文，不得白屏。
@@ -145,7 +148,7 @@
 
 ## 8. 每次交付清单
 
-- [ ] 测试通过：`node tests\run-tests.js`（32）、`node tests\browser-smoke.js`（85）
+- [ ] 测试通过：`node tests\run-tests.js`（41）、`node tests\browser-smoke.js`（89）
 - [ ] 新/改行为有对应测试
 - [ ] `README.md`、`docs/` 已同步
 - [ ] 没有遗留调试代码、密钥、个人存档

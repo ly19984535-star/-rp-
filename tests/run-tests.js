@@ -39,6 +39,7 @@ const LOAD_FILES = [
   "data/render-rules.js",
   "data/places.js",
   "data/characters.js",
+  "data/actions.js",
   "data/events.js",
   "data/events.test.js",
   "data/tasks.js",
@@ -46,6 +47,7 @@ const LOAD_FILES = [
   "js/ccard.js",
   "js/state.js",
   "js/memory.js",
+  "js/actions.js",
   "js/tasks.js",
   "js/phone.js",
   "js/prompts.js",
@@ -2434,6 +2436,12 @@ async function main() {
     s.taskSeq = 1;
     s.memoryDigest.colleague = { blocks: [{ id: "b1", fromSeq: 1, toSeq: 1, text: "旧压缩记忆" }] };
     s.calls = [{ n: 1, kind: "chat", request: { messages: [] }, response: { ok: true, text: "旧调用" } }];
+    s.actionState = {
+      turn: 9,
+      recent: [{ charId: "colleague", actionId: "listen_closely", category: "daily", atAbs: 4, sceneTurn: 2, turn: 9, replySeq: 3, status: "initiated", actionIntent: "听", resolvedTurn: null }],
+      playerSignals: { colleague: [{ type: "warmth", strength: 0.7, turn: 9, atAbs: 4, sceneTurn: 2, replySeq: 3 }] },
+      lastMeta: { colleague: { turn: 9, atAbs: 4, valid: true, chosenActionId: "listen_closely", error: "", signalCount: 1, signals: [] } }
+    };
     s.seq = 77;
 
     const rst = G.State.reset();
@@ -2478,6 +2486,7 @@ async function main() {
     assert.strictEqual(rst.calls.length, 0, "调用记录应清空");
     assert.strictEqual(rst.seq, 0);
     assert.strictEqual(rst.scene.turns, 0);
+    assert.deepStrictEqual(J(rst.actionState), J({ turn: 0, recent: [], playerSignals: {}, lastMeta: {} }), "动作状态/信号/历史随重开清空");
 
     await G.State.flush();
     const env2 = createEnv();
@@ -2488,6 +2497,778 @@ async function main() {
     assert.strictEqual(env2.G.State.charById(customId).data.name, "新客·阿澈");
     assert.strictEqual(s2.log.length, 0, "重开后存档里没有旧局记忆");
     assert.strictEqual(s2.chats.length, 0, "重开后存档里没有旧聊天");
+  });
+
+  /* ====================================================================== */
+  /* 动作系统（Action System）测试                                          */
+  /* ====================================================================== */
+
+  const ACTION_IDS = [
+    "share_memory", "ask_personal", "listen_closely", "tease_gently", "change_topic", "stay_silent",
+    "compliment", "show_concern", "seek_comfort", "apologize", "express_displeasure",
+    "test_feelings", "express_care", "show_jealousy", "suggest_next_date",
+    "move_closer", "offer_hand", "hug", "attempt_kiss", "confess_feelings"
+  ];
+  const RESPONSE_ACTION_IDS = ["offer_hand", "hug", "attempt_kiss", "confess_feelings"];
+  const INTIMATE_IDS = ["move_closer", "offer_hand", "hug", "attempt_kiss", "confess_feelings"];
+
+  async function setupActionWorld(opts = {}) {
+    const env = createEnv();
+    const { G, D } = env;
+    D.events.length = 0;
+    await G.State.load();
+    const s = G.State.get();
+    realSettings(G, s);
+    s.bootstrapped = true;
+    s.day = opts.day != null ? opts.day : 1;
+    s.slotIndex = opts.slotIndex != null ? opts.slotIndex : 2;
+    s.place = opts.place || "cafe";
+    G.Scheduler.startSceneAtPlace(s);
+    return { env, G, D, s };
+  }
+
+  function addActionChar(env, cfg) {
+    const data = {
+      name: cfg.name,
+      description: cfg.description || "测试用角色",
+      personality: cfg.personality || "",
+      scenario: "", first_mes: "", mes_example: "",
+      extensions: {
+        shiguang: {
+          schedule: cfg.schedule || { morning: null, noon: null, evening: "home" },
+          speakPriority: cfg.speakPriority != null ? cfg.speakPriority : 100
+        }
+      }
+    };
+    if (cfg.traits) data.extensions.shiguang.actionTraits = cfg.traits;
+    const res = env.G.State.importCharCard({ spec: "chara_card_v2", spec_version: "2.0", data: data }, {});
+    assert.strictEqual(res.ok, true, res.reason || "导入测试角色卡失败");
+    return res.id;
+  }
+
+  function traceOf(ev, id) { return ev.trace.filter((r) => r.id === id)[0]; }
+  function recentOf(s, charId) { return s.actionState.recent.filter((e) => e.charId === charId); }
+  function signalListOf(s, charId) { return (s.actionState.playerSignals[charId] || []); }
+  function metaReq(candidates, turn) {
+    return { actionTurn: turn, actionCandidates: (candidates || []).map((id) => ({ id: id })) };
+  }
+
+  await test("T28 动作库：20 个动作、ID 唯一、六维权重归一、非法权重/重复/缺字段安全处理", async () => {
+    const env = createEnv();
+    const { G, D } = env;
+    const lib = G.Actions.validateLibrary(D.actions);
+    assert.strictEqual(lib.ok, true, "内置动作库应无问题：" + lib.issues.join("；"));
+    assert.strictEqual(lib.issues.length, 0);
+    assert.strictEqual(D.actions.length, 20, "动作库应有 20 个动作");
+    const ids = D.actions.map((a) => a.id);
+    assert.strictEqual(new Set(ids).size, 20, "动作 ID 必须唯一");
+    ACTION_IDS.forEach((id) => assert.ok(ids.includes(id), "缺少动作：" + id));
+
+    const catCount = {};
+    D.actions.forEach((a) => { catCount[a.category] = (catCount[a.category] || 0) + 1; });
+    assert.deepStrictEqual(J(catCount), { daily: 6, emotion: 5, relationship: 4, intimacy: 5 });
+
+    D.actions.forEach((raw) => {
+      const def = lib.actions.filter((a) => a.id === raw.id)[0];
+      assert.ok(def, "归一化后应有 " + raw.id);
+      assert.deepStrictEqual(J(Object.keys(def.considerations).sort()), J(G.Actions.DIMS.slice().sort()), raw.id + " 六维必须齐全");
+      let sum = 0;
+      G.Actions.DIMS.forEach((d) => {
+        assert.ok(Number.isFinite(def.considerations[d]) && def.considerations[d] >= 0, raw.id + " 权重非法：" + d);
+        sum += def.considerations[d];
+      });
+      assert.ok(Math.abs(sum - 1) < 1e-9, raw.id + " 六维权重和必须为 1，实际 " + sum);
+      assert.ok(Array.isArray(def.effects.onInitiate) && Array.isArray(def.effects.onAccepted) && Array.isArray(def.effects.onRejected));
+      assert.ok(def.cooldownTurns >= 0 && def.repeatPenalty >= 0 && def.repeatPenalty <= 1);
+      assert.ok(def.name && def.description && def.intent, raw.id + " 缺少名称/描述/意图");
+    });
+
+    const responseIds = lib.actions.filter((a) => a.interaction === "response").map((a) => a.id).sort();
+    assert.deepStrictEqual(J(responseIds), J(RESPONSE_ACTION_IDS.slice().sort()), "仅有四个接触/告白动作标记为需要玩家回应");
+    const byId = {};
+    lib.actions.forEach((a) => { byId[a.id] = a; });
+    ["apologize", "ask_personal", "show_concern", "listen_closely", "change_topic", "stay_silent"].forEach((id) => {
+      assert.ok(!byId[id].requirements.minAffection, id + " 不应把好感硬门槛写死");
+    });
+    INTIMATE_IDS.forEach((id) => {
+      assert.ok(byId[id].requirements.minAffection > 0 && byId[id].requirements.minTrust > 0, id + " 应有关系硬门槛");
+    });
+    assert.ok(byId.confess_feelings.requirements.minAffection > byId.tease_gently.requirements.minAffection, "动作门槛应递进");
+
+    const bad = G.Actions.validateLibrary([
+      {
+        id: "bad_one", name: "坏权重动作",
+        considerations: { relationship: 2, context: -1, personality: NaN, emotion: "bad", playerSignal: null, freshness: undefined },
+        requirements: { minAffection: "x", minTrust: 2000 },
+        cooldownTurns: -5, repeatPenalty: "x"
+      },
+      { id: "bad_one", name: "重复 ID" },
+      { name: "没有 ID" },
+      null
+    ]);
+    assert.ok(bad.issues.length >= 3, "非法定义应记录问题");
+    assert.strictEqual(bad.actions.length, 1, "重复 ID / 无 ID / 非对象应跳过");
+    const b = bad.actions[0];
+    assert.ok(G.Actions.DIMS.every((d) => Number.isFinite(b.considerations[d]) && b.considerations[d] >= 0));
+    const bsum = G.Actions.DIMS.reduce((n, d) => n + b.considerations[d], 0);
+    assert.ok(Math.abs(bsum - 1) < 1e-9, "非法权重应回退等权并归一，实际 " + bsum);
+    assert.strictEqual(b.cooldownTurns, 0, "负冷却应夹到 0");
+    assert.strictEqual(b.repeatPenalty, 0.24, "非法重复惩罚应使用安全默认值");
+    assert.ok(!("minAffection" in b.requirements), "非法数值条件应忽略");
+    assert.strictEqual(b.requirements.minTrust, 100, "数值条件应夹到 0..100");
+
+    const missingWeights = G.Actions.validateLibrary([{ id: "no_weights", name: "缺权重", considerations: {} }]);
+    assert.strictEqual(missingWeights.actions.length, 1);
+    const mwSum = G.Actions.DIMS.reduce((n, d) => n + missingWeights.actions[0].considerations[d], 0);
+    assert.ok(Math.abs(mwSum - 1) < 1e-9, "缺失全部权重应自动补等权并归一");
+  });
+
+  await test("T29 Utility 评分与硬筛选：在场/微信/无候选/固定随机/拒绝抑制/重复惩罚/信任解锁/性格差异", async () => {
+    const { env, G, D, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    assert.deepStrictEqual(J(G.State.presentIds()).sort(), ["colleague", "shopkeeper"]);
+
+    // 不在场：不返回任何候选
+    s.place = "company"; s.slotIndex = 0;
+    let evShop = G.Actions.evaluate(s, "shopkeeper", { turn: 0, rand: () => 0.5 });
+    assert.strictEqual(evShop.present, false);
+    assert.strictEqual(evShop.candidates.length, 0, "不在场角色不能有候选");
+    assert.ok(evShop.trace.every((r) => !r.ok && r.reasons.some((x) => x.includes("不在场"))));
+    s.place = "cafe"; s.slotIndex = 2;
+
+    // 手机私聊：不返回候选
+    const evPhone = G.Actions.evaluate(s, "colleague", { turn: 0, channel: "phone", rand: () => 0.5 });
+    assert.strictEqual(evPhone.mode, "phone");
+    assert.strictEqual(evPhone.candidates.length, 0, "phone 模式不能有动作候选");
+
+    // 固定随机源可复现、候选数量受限
+    s.charStats.colleague.affection = 30; s.charStats.colleague.trust = 30;
+    const evA = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
+    const evB = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
+    assert.ok(evA.candidates.length >= 1 && evA.candidates.length <= 4, "候选应为 1..4 个");
+    assert.deepStrictEqual(J(evA.candidates.map((c) => [c.id, c.score])), J(evB.candidates.map((c) => [c.id, c.score])), "固定随机源结果应一致");
+    assert.ok(evA.trace.length === 20, "trace 应包含全部动作");
+    assert.ok(evA.trace.every((r) => G.Actions.DIMS.every((d) => r.breakdown[d] >= 0 && r.breakdown[d] <= 1)), "六维分必须归一在 0..1");
+
+    // 无候选：动作库全部停用时返回空数组，不报错
+    const savedEnabled = D.actions.map((a) => a.enabled);
+    try {
+      D.actions.forEach((a) => { a.enabled = false; });
+      const evNone = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
+      assert.strictEqual(evNone.candidates.length, 0, "全部停用时应无候选");
+      assert.ok(evNone.trace.every((r) => r.reasons.includes("动作已停用")));
+    } finally {
+      D.actions.forEach((a, i) => { a.enabled = savedEnabled[i]; });
+    }
+
+    // 好感不是唯一解锁：信任不足时亲密动作硬筛失败，信任满足后可解锁
+    s.charStats.colleague.affection = 95; s.charStats.colleague.trust = 5;
+    let ev = G.Actions.evaluate(s, "colleague", { turn: 2, rand: () => 0.5 });
+    let row = traceOf(ev, "offer_hand");
+    assert.strictEqual(row.ok, false);
+    assert.ok(row.reasons.some((x) => x.includes("信任未达到")));
+    s.charStats.colleague.trust = 70;
+    ev = G.Actions.evaluate(s, "colleague", { turn: 2, rand: () => 0.5 });
+    row = traceOf(ev, "offer_hand");
+    assert.strictEqual(row.ok, true, "信任满足后应通过硬筛");
+
+    // 玩家明确拒绝 → 亲密动作被排除；普通动作仍可作为候选
+    const r1 = G.Actions.applyMeta(s, "colleague", {
+      version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "rejection", strength: 0.8 }]
+    }, metaReq(["offer_hand", "hug", "attempt_kiss", "listen_closely"], 3), { turn: 3, replySeq: 10 });
+    assert.ok(r1.signalsAdded.length === 1 && r1.signalsAdded[0].type === "rejection");
+    ev = G.Actions.evaluate(s, "colleague", { turn: 4, rand: () => 0.5 });
+    INTIMATE_IDS.forEach((id) => {
+      const ir = traceOf(ev, id);
+      assert.strictEqual(ir.ok, false, "拒绝后 " + id + " 不应通过硬筛");
+      assert.ok(ir.reasons.some((x) => x.includes("拒绝") || x.includes("距离")), id + " 应写明拒绝原因");
+    });
+    assert.ok(ev.candidates.every((c) => !INTIMATE_IDS.includes(c.id)), "拒绝后候选里不能有亲密动作");
+    assert.strictEqual(traceOf(ev, "apologize").ok, true, "拒绝不应把所有普通动作一并封死");
+
+    // 连续重复动作降分，但冷却过后恢复、不是永久禁止
+    const w2 = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    w2.s.charStats.colleague.affection = 80; w2.s.charStats.colleague.trust = 70;
+    w2.G.Actions.applyMeta(w2.s, "colleague", { version: 1, chosenActionId: "tease_gently", actionIntent: "调侃", playerSignals: [] },
+      metaReq(["tease_gently"], 1), { turn: 1, replySeq: 11 });
+    const ev2 = w2.G.Actions.evaluate(w2.s, "colleague", { turn: 2, rand: () => 0.5 });
+    const ev8 = w2.G.Actions.evaluate(w2.s, "colleague", { turn: 8, rand: () => 0.5 });
+    const row2 = traceOf(ev2, "tease_gently"), row8 = traceOf(ev8, "tease_gently");
+    assert.ok(row2.repeatPenalty > 0, "冷却期内应扣重复惩罚");
+    assert.strictEqual(row2.ok, true, "重复只是降分，不是硬封禁");
+    assert.strictEqual(row8.repeatPenalty, 0, "冷却过后重复惩罚应归零");
+    assert.ok(row2.finalScore < row8.finalScore, "重复后最终分应低于恢复后的分数");
+
+    // 性格倾向：同等关系/场景下，外向主动 vs 内向克制 的评分不同
+    const w3 = await setupActionWorld({ place: "home", slotIndex: 2 });
+    const outId = addActionChar(w3.env, {
+      name: "外向测试者", personality: "外向，热情，开朗，爱开玩笑，主动，直接", traits: { cautious: 0.05 },
+      schedule: { morning: null, noon: null, evening: "home" }
+    });
+    const resId = addActionChar(w3.env, {
+      name: "内向测试者", personality: "内向，话少，克制，谨慎，不主动，慢热",
+      schedule: { morning: null, noon: null, evening: "home" }
+    });
+    w3.s.charStats[outId].affection = 60; w3.s.charStats[outId].trust = 50;
+    w3.s.charStats[resId].affection = 60; w3.s.charStats[resId].trust = 50;
+    assert.strictEqual(w3.G.Actions.traitsFor(w3.s, outId).cautious, 0.05, "扩展 actionTraits 应可覆盖性格解析");
+    assert.strictEqual(w3.G.Actions.traitsFor(w3.s, resId).cautious > 0.5, true, "无显式倾向时按性格文本解析");
+    const evOut = w3.G.Actions.evaluate(w3.s, outId, { turn: 1, rand: () => 0.5 });
+    const evRes = w3.G.Actions.evaluate(w3.s, resId, { turn: 1, rand: () => 0.5 });
+    assert.ok(traceOf(evOut, "tease_gently").breakdown.personality > traceOf(evRes, "tease_gently").breakdown.personality, "外向角色更倾向调侃");
+    assert.ok(traceOf(evOut, "move_closer").breakdown.personality > traceOf(evRes, "move_closer").breakdown.personality, "外向角色更倾向靠近");
+    assert.ok(traceOf(evRes, "stay_silent").breakdown.personality > traceOf(evOut, "stay_silent").breakdown.personality, "克制角色更倾向沉默陪伴");
+    assert.ok(traceOf(evOut, "confess_feelings").finalScore > traceOf(evRes, "confess_feelings").finalScore, "同关系下外向者告白倾向更高");
+  });
+
+  await test("T30 请求注入：每 NPC 独立候选、微信无动作块、空候选不注入空块、玩家消息仍在最后", async () => {
+    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    s.charStats.colleague.affection = 90; s.charStats.colleague.trust = 80;
+    s.charStats.shopkeeper.affection = 0; s.charStats.shopkeeper.trust = 0;
+
+    const colCands = G.Actions.candidatesFor(s, "colleague", { turn: 1, rand: () => 0.5 });
+    const shopCands = G.Actions.candidatesFor(s, "shopkeeper", { turn: 1, rand: () => 0.5 });
+    const colReq = G.Model.buildRequest(s, G.State.charById("colleague"), null, "玩家刚说的测试话", { candidates: colCands, turn: 1 });
+    const shopReq = G.Model.buildRequest(s, G.State.charById("shopkeeper"), null, "玩家刚说的测试话", { candidates: shopCands, turn: 1 });
+    assert.ok(colCands.length > 0 && shopCands.length > 0);
+    assert.ok(JSON.stringify(colReq.actionCandidates.map((c) => c.id)) !== JSON.stringify(shopReq.actionCandidates.map((c) => c.id)) ||
+      JSON.stringify(colCands.map((c) => c.score)) !== JSON.stringify(shopCands.map((c) => c.score)), "不同关系/NPC 的候选或评分应不同");
+    assert.ok(!shopReq.actionCandidates.some((c) => INTIMATE_IDS.includes(c.id) && c.category === "intimacy"), "低关系店主不应得到需要关系的亲密候选");
+    assert.ok(!colReq.messages[1].content.includes("unknown_action"), "候选不跨角色/不塞整库");
+
+    const colText = colReq.messages[1].content;
+    assert.ok(colText.includes("【当前可考虑的行为（不是强制任务）】"), "非空候选应有候选区块");
+    colCands.forEach((c) => {
+      assert.ok(colText.includes("- " + c.id + "：" + c.name + "——"), "候选区块应包含 " + c.id);
+    });
+    assert.ok(colText.includes("[[SHIGUANG_META]]") && colText.includes("[[/SHIGUANG_META]]"), "大世界请求应包含元数据协议");
+    assert.ok(colText.indexOf("这一轮的节奏") < colText.indexOf("末尾行为元数据"), "原有节奏块顺序保持在前");
+    assert.ok(colText.indexOf("[[SHIGUANG_META]]") < colText.lastIndexOf("玩家刚说：「玩家刚说的测试话」"), "最终玩家消息必须保持最后");
+    assert.ok(colText.trim().endsWith("不要替玩家行动或说话。"), "请求仍以最终玩家消息结尾");
+
+    // 微信私聊：完全没有动作候选与元数据协议
+    const chat = G.Phone.createPrivate(s, "colleague").chat;
+    const phoneReq = G.Model.buildPhoneRequest(s, G.State.charById("colleague"), chat, "微信里问一句");
+    const phoneText = phoneReq.messages[1].content;
+    assert.ok(!phoneText.includes("【当前可考虑的行为"));
+    assert.ok(!phoneText.includes("SHIGUANG_META"));
+    assert.ok(!phoneReq.actionCandidates && phoneReq.actionTurn == null, "phone 请求不携带动作候选");
+
+    // 空候选：不出现空的候选区块，但仍保留简短元数据协议
+    const emptyReq = G.Model.buildRequest(s, G.State.charById("colleague"), null, "还是普通聊天", { candidates: [], turn: 1 });
+    assert.ok(!emptyReq.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "空候选不能出现空的候选区块");
+    assert.ok(emptyReq.messages[1].content.includes("[[SHIGUANG_META]]"), "空候选仍可识别玩家信号");
+  });
+
+  await test("T31 元数据：解析剥离/坏JSON/未知版本/非候选/invalid signals/流式隐藏/记忆干净/不信任模型改数值", async () => {
+    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    const goodRaw = "林岸把文件夹合上。\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
+      version: 1, chosenActionId: "listen_closely", actionIntent: "认真听", playerSignals: [{ type: "warmth", strength: 0.7 }]
+    }) + "\n[[/SHIGUANG_META]]";
+    const parsedGood = G.Model.parseWorldReply(goodRaw);
+    assert.strictEqual(parsedGood.text, "林岸把文件夹合上。");
+    assert.ok(parsedGood.meta && parsedGood.meta.version === 1 && parsedGood.meta.chosenActionId === "listen_closely");
+    assert.ok(parsedGood.raw.includes("[[SHIGUANG_META]]"), "raw 保留完整模型原文供调试");
+    assert.ok(!parsedGood.segments.some((x) => (x.text || "").includes("SHIGUANG_META")));
+
+    const parsedPlain = G.Model.parseWorldReply("没有元数据的普通正文。");
+    assert.strictEqual(parsedPlain.text, "没有元数据的普通正文。");
+    assert.strictEqual(parsedPlain.meta, null);
+
+    const parsedBad = G.Model.parseWorldReply("正文可以正常显示。\n[[SHIGUANG_META]]\n{not json\n[[/SHIGUANG_META]]");
+    assert.strictEqual(parsedBad.text, "正文可以正常显示。");
+    assert.strictEqual(parsedBad.meta, null);
+    assert.ok(parsedBad.metaError.includes("JSON"), "坏 JSON 应记录解析错误");
+
+    const parsedMid = G.Model.parseWorldReply("开头。\n[[SHIGUANG_META]]\n{\"version\":1,\"chosenActionId\":null,\"playerSignals\":[]}\n[[/SHIGUANG_META]]\n结尾。");
+    assert.strictEqual(parsedMid.text, "开头。\n\n结尾。");
+    assert.strictEqual(parsedMid.meta.version, 1);
+
+    const parsedStray = G.Model.parseWorldReply("正文突然出现 [[SHIGUANG_META]] 标记但没有闭合");
+    assert.ok(!parsedStray.text.includes("SHIGUANG_META"), "孤立标记也不能显示到正文里");
+    assert.ok(parsedStray.text.includes("正文突然出现"), "标记前正文应保留");
+    assert.strictEqual(parsedStray.meta, null);
+
+    // 流式可见文本：分片/完整块/孤立开头都不泄露
+    assert.strictEqual(G.Model.streamVisibleText("先说一半\n[[SHIG"), "先说一半");
+    assert.strictEqual(G.Model.streamVisibleText("先说一半\n[[SHIGUANG_META]]\n{\"version\":1}\n[[/SHIGUANG_META]]"), "先说一半");
+    assert.strictEqual(G.Model.streamVisibleText("正文"), "正文");
+
+    // validateMeta：合法/缺失/未知版本/未知动作/非候选/非法信号/越界/额外字段
+    const cands = ["listen_closely", "offer_hand"];
+    let v = G.Actions.validateMeta({ version: 1, chosenActionId: "listen_closely", actionIntent: " 听 ", playerSignals: [{ type: "warmth", strength: 0.6 }] }, cands);
+    assert.strictEqual(v.valid, true);
+    assert.strictEqual(v.chosenActionId, "listen_closely");
+    assert.strictEqual(v.actionIntent, "听");
+    assert.deepStrictEqual(J(v.playerSignals), [{ type: "warmth", strength: 0.6 }]);
+    v = G.Actions.validateMeta(null, cands);
+    assert.strictEqual(v.valid, false);
+    v = G.Actions.validateMeta({ version: 2, chosenActionId: "listen_closely", playerSignals: [{ type: "warmth", strength: 0.6 }] }, cands);
+    assert.strictEqual(v.valid, false);
+    assert.ok(v.errors.some((x) => x.includes("版本")));
+    assert.strictEqual(v.playerSignals.length, 0, "未知版本整段元数据应忽略");
+    v = G.Actions.validateMeta({ version: 1, chosenActionId: "unknown_action", playerSignals: [] }, cands);
+    assert.strictEqual(v.chosenActionId, null);
+    assert.ok(v.errors.some((x) => x.includes("白名单")));
+    v = G.Actions.validateMeta({ version: 1, chosenActionId: "offer_hand", active: true, day: 99, effects: { affection: 100 }, witnesses: ["shopkeeper"],
+      playerSignals: [
+        { type: "warmth", strength: 2 }, { type: "rejection", strength: -1 },
+        { type: "not_a_signal", strength: 0.5 }, { type: "initiative", strength: "0.9" },
+        { type: "distance", strength: NaN }, { type: "flirtation", strength: 0.4 }, { type: "flirtation", strength: 0.8 }
+      ]
+    }, cands);
+    assert.strictEqual(v.chosenActionId, "offer_hand");
+    assert.deepStrictEqual(J(v.playerSignals), [
+      { type: "warmth", strength: 1 }, { type: "flirtation", strength: 0.8 },
+      { type: "rejection", strength: 0 }
+    ], "强度应 clamp，未知类型/非数值丢弃，同类型取最高");
+    assert.ok(v.errors.some((x) => x.includes("未知信号")) && v.errors.some((x) => x.includes("有限数值")));
+
+    // 真实调用链：替换 Model.call 返回带元数据回复，模拟模式之外不增加任何模型调用
+    G.Scheduler.setChat(s, "private", "colleague");
+    let mode = "valid";
+    let lastReq = null;
+    let chosenPick = null;
+    const origCall = G.Model.call;
+    const origTurn = s.actionState.turn;
+    G.Model.call = async function (req) {
+      lastReq = req;
+      if (mode === "missing") return { ok: true, text: "只是普通的一句回应。", entry: { response: { reasoning: "" } } };
+      if (mode === "badjson") return { ok: true, text: "坏JSON的正文。\n[[SHIGUANG_META]]\n{oops\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
+      if (mode === "oldversion") return { ok: true, text: "旧版本正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 2, chosenActionId: "listen_closely", playerSignals: [{ type: "warmth", strength: 0.9 }] }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
+      const list = (req.actionCandidates || []).map((c) => c.id);
+      if (mode === "notcandidate") {
+        return { ok: true, text: "不在候选的动作正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 1, chosenActionId: "hack_effect", playerSignals: [{ type: "conflict", strength: 0.5 }] }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
+      }
+      if (mode === "extra") {
+        const pick = (req.actionCandidates || []).filter((c) => c.category !== "intimacy")[0];
+        chosenPick = pick ? pick.id : null;
+        return { ok: true, text: "额外字段正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({
+          version: 1, chosenActionId: chosenPick, actionIntent: "测试",
+          playerSignals: [{ type: "warmth", strength: 0.5 }],
+          effects: { affection: 100 }, witnesses: ["shopkeeper"], day: 99, slotIndex: 0, place: "home"
+        }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
+      }
+      const pick = (req.actionCandidates || []).filter((c) => c.category !== "intimacy")[0];
+      chosenPick = pick ? pick.id : null;
+      return {
+        ok: true,
+        text: "林岸看了你一眼。\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
+          version: 1, chosenActionId: chosenPick, actionIntent: "认真听",
+          playerSignals: [{ type: "warmth", strength: 0.8 }]
+        }) + "\n[[/SHIGUANG_META]]",
+        entry: { response: { reasoning: "" } }
+      };
+    };
+
+    try {
+      const statsBefore = J({ p: s.playerStats, c: s.charStats });
+      const posBefore = { day: s.day, slotIndex: s.slotIndex, place: s.place };
+      let res = await G.Scheduler.say(s, "你怎么看？");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.ok(lastReq && lastReq.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "Scheduler 实际请求应注入候选");
+      assert.ok(s.actionState.turn === origTurn + 1, "每次玩家发言动作回合 +1");
+      const rec1 = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
+      assert.strictEqual(rec1.text, "林岸看了你一眼。", "正文不包含元数据");
+      assert.ok(!rec1.raw.includes("SHIGUANG_META"), "记录 raw 也不保留元数据标记");
+      assert.deepStrictEqual(J(rec1.witnesses), ["colleague"], "动作元数据不改变 witnesses");
+      assert.strictEqual(s.actionState.recent.length, 1, "合法候选应记录一条动作");
+      assert.strictEqual(s.actionState.recent[0].charId, "colleague");
+      assert.strictEqual(s.actionState.recent[0].actionId, chosenPick);
+      assert.strictEqual(s.actionState.recent[0].status, "initiated");
+      assert.strictEqual(s.actionState.lastMeta.colleague.valid, true);
+      assert.strictEqual(s.actionState.playerSignals.colleague.length, 1);
+      assert.strictEqual(s.actionState.playerSignals.colleague[0].type, "warmth");
+      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBefore, "动作与元数据不能改任何数值");
+      assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place }, posBefore, "动作不推进时间/地点");
+      assert.ok(!JSON.stringify(s.log).includes("SHIGUANG_META"), "任何流水账记录都不能出现元数据标记");
+      assert.ok(!JSON.stringify(G.Memory.sceneTimeline(s, "colleague")).includes("SHIGUANG_META"), "角色记忆时间线不能出现元数据标记");
+
+      // 缺失元数据：正文照常写入，不记录动作，不影响后续
+      mode = "missing";
+      const recCountBefore = s.actionState.recent.length;
+      res = await G.Scheduler.say(s, "今天有点累。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      const recMissing = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
+      assert.strictEqual(recMissing.text, "只是普通的一句回应。");
+      assert.strictEqual(s.actionState.recent.length, recCountBefore, "缺失元数据不能猜动作");
+      assert.strictEqual(s.actionState.lastMeta.colleague.hasMeta, false);
+
+      // 非候选 actionId：只丢弃动作，不记录；玩家信号仍按 schema 校验保存
+      mode = "notcandidate";
+      res = await G.Scheduler.say(s, "随你便。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.strictEqual(s.actionState.recent.length, recCountBefore, "非候选动作不能被记录");
+      assert.strictEqual(s.actionState.lastMeta.colleague.chosenActionId, null);
+      assert.ok(s.actionState.lastMeta.colleague.error.includes("白名单"));
+
+      // 坏 JSON：正文正常显示，未写脏日志
+      mode = "badjson";
+      res = await G.Scheduler.say(s, "嗯。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      const recBad = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
+      assert.strictEqual(recBad.text, "坏JSON的正文。");
+      assert.ok(!JSON.stringify(s.log).includes("SHIGUANG_META"));
+
+      // 未知版本：整段元数据无效，不记录信号/动作
+      mode = "oldversion";
+      const sigBefore = J(signalListOf(s, "colleague"));
+      const recBeforeOld = s.actionState.recent.length;
+      res = await G.Scheduler.say(s, "继续。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.strictEqual(s.actionState.lastMeta.colleague.valid, false);
+      assert.ok(s.actionState.lastMeta.colleague.error.includes("版本"));
+      assert.deepStrictEqual(J(signalListOf(s, "colleague")), sigBefore, "未知版本不能写入信号");
+      assert.strictEqual(s.actionState.recent.length, recBeforeOld, "未知版本不能记录动作");
+
+      // 额外字段/数值修改：模型不可信，只接受白名单意图
+      mode = "extra";
+      const statsBeforeExtra = J({ p: s.playerStats, c: s.charStats });
+      res = await G.Scheduler.say(s, "再来。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBeforeExtra, "模型返回的 effects/witnesses/时间不能生效");
+      assert.ok(rec1.witnesses.indexOf("shopkeeper") < 0, "动作不能把未在受众里的角色塞进 witnesses");
+      assert.strictEqual(s.day, 1); assert.strictEqual(s.place, "cafe");
+
+      // Memory.replaceWorldReply 同样剥离元数据
+      const recForReplace = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague")[0];
+      const replaced = G.Memory.replaceWorldReply(s, recForReplace.seq, "colleague",
+        "改写后的正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 1, chosenActionId: null, playerSignals: [{ type: "initiative", strength: 0.5 }] }) + "\n[[/SHIGUANG_META]]", "");
+      assert.strictEqual(replaced.ok, true);
+      assert.strictEqual(recForReplace.text, "改写后的正文。");
+      assert.ok(!recForReplace.raw.includes("SHIGUANG_META"));
+      assert.ok(replaced.parsed.meta && replaced.parsed.meta.playerSignals[0].type === "initiative");
+    } finally {
+      G.Model.call = origCall;
+    }
+  });
+
+  await test("T32 玩家信号与状态：衰减/按角色隔离/同 replySeq 替换/历史上限/旧档 normalize/导出导入保留", async () => {
+    const { env, G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    G.Actions.applyMeta(s, "colleague", {
+      version: 1, chosenActionId: "listen_closely", actionIntent: "听",
+      playerSignals: [{ type: "warmth", strength: 0.8 }, { type: "initiative", strength: 0.5 }]
+    }, metaReq(["listen_closely"], 1), { turn: 1, replySeq: 1 });
+    assert.strictEqual(signalListOf(s, "colleague").length, 2);
+    assert.strictEqual(signalListOf(s, "shopkeeper").length, 0, "信号按角色隔离");
+
+    const d2 = G.Actions.decayedSignals(s, "colleague", 2).agg;
+    assert.ok(Math.abs(d2.warmth - 0.8) < 1e-9, "下一回合信号不衰减");
+    const d3 = G.Actions.decayedSignals(s, "colleague", 3).agg;
+    assert.ok(Math.abs(d3.warmth - 0.48) < 1e-9, "隔一回合开始按 0.6 衰减，实际 " + d3.warmth);
+    const d6 = G.Actions.decayedSignals(s, "colleague", 6).agg;
+    assert.ok(d6.warmth > 0 && d6.warmth < 0.2, "第 5 回合仍有很弱的衰减值");
+    const d7 = G.Actions.decayedSignals(s, "colleague", 7).agg;
+    assert.ok(!("warmth" in d7), "超过 TTL 的旧信号不再参与评分");
+    const shopEval = G.Actions.evaluate(s, "shopkeeper", { turn: 2, rand: () => 0.5 });
+    assert.ok(!("warmth" in shopEval.signals) && !("initiative" in shopEval.signals), "A 的玩家信号不能泄漏给 B");
+
+    // 同 replySeq 再写入（重新生成路径）应替换旧信号，不叠加
+    G.Actions.applyMeta(s, "colleague", {
+      version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "conflict", strength: 0.6 }]
+    }, metaReq([], 1), { turn: 1, replySeq: 1, replace: true });
+    assert.deepStrictEqual(J(signalListOf(s, "colleague").map((g) => g.type)), ["conflict"], "同 replySeq 的旧信号必须被替换");
+
+    // 每角色信号条数上限 8
+    for (let i = 0; i < 12; i++) {
+      G.Actions.applyMeta(s, "colleague", {
+        version: 1, chosenActionId: null, playerSignals: [{ type: "warmth", strength: (i + 1) / 12 }]
+      }, metaReq([], 2), { turn: 2, replySeq: 300 + i });
+    }
+    assert.ok(signalListOf(s, "colleague").length <= 8, "每角色信号最多保留 8 条");
+    assert.strictEqual(signalListOf(s, "colleague").length, 8);
+
+    // 历史动作上限 40；旧动作被裁掉
+    for (let i = 0; i < 45; i++) {
+      G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "listen_closely", actionIntent: "#" + i, playerSignals: [] },
+        metaReq(["listen_closely"], 3), { turn: 3, replySeq: 400 + i });
+    }
+    assert.strictEqual(s.actionState.recent.length, 40, "全局动作历史上限应为 40");
+    assert.strictEqual(s.actionState.recent[0].actionIntent, "#5", "应保留最近 40 条动作");
+    assert.strictEqual(s.actionState.recent[s.actionState.recent.length - 1].actionIntent, "#44");
+
+    // 导出 / 导入保留动作状态
+    const exported = G.State.exportObject();
+    assert.ok(exported.actionState && exported.actionState.recent.length === 40, "导出对象应包含 actionState");
+    assert.ok(exported.actionState.playerSignals.colleague && exported.actionState.playerSignals.colleague.length > 0);
+    G.State.importObject(exported);
+    const imported = G.State.get();
+    assert.strictEqual(imported.actionState.recent.length, 40, "导入后动作历史保留");
+    assert.strictEqual(imported.actionState.recent[39].actionIntent, "#44");
+    assert.ok(imported.actionState.playerSignals.colleague.length > 0, "导入后玩家信号保留");
+
+    // 旧档/坏字段：加载时补齐并收紧，不崩溃
+    const envOld = createEnv();
+    envOld.ls.setItem("textgame.save.v2", JSON.stringify({
+      version: 5,
+      actionState: {
+        turn: 10,
+        recent: [
+          { charId: "colleague", actionId: "listen_closely", status: "weird_status", turn: 9, replySeq: 1, actionIntent: "ok" },
+          { charId: "colleague", actionId: "hack_action", status: "initiated", turn: 9 },
+          { charId: "ghost_char", actionId: "listen_closely", status: "initiated", turn: 9 }
+        ],
+        playerSignals: {
+          colleague: [
+            { type: "warmth", strength: 5, turn: 9 },
+            { type: "unknown_signal", strength: 0.5, turn: 9 },
+            { type: "rejection", strength: 0.4, turn: 2 },
+            { type: "distance", strength: "bad", turn: 9 }
+          ],
+          ghost_char: [{ type: "warmth", strength: 0.8, turn: 9 }]
+        },
+        lastMeta: {
+          colleague: { turn: 9, hasMeta: true, valid: true, chosenActionId: "hack_action", error: "" },
+          ghost_char: { turn: 9, valid: true, chosenActionId: "listen_closely" }
+        }
+      }
+    }));
+    const oldS = await envOld.G.State.load();
+    assert.strictEqual(oldS.actionState.turn, 10);
+    assert.strictEqual(oldS.actionState.recent.length, 1, "未知动作/未知角色应被裁掉");
+    assert.strictEqual(oldS.actionState.recent[0].actionId, "listen_closely");
+    assert.strictEqual(oldS.actionState.recent[0].category, "daily");
+    assert.strictEqual(oldS.actionState.recent[0].status, "initiated", "未知状态应收紧为 initiated");
+    assert.strictEqual(oldS.actionState.playerSignals.colleague.length, 1, "未知/非法/过期信号应被裁掉");
+    assert.strictEqual(oldS.actionState.playerSignals.colleague[0].strength, 1, "超界强度应夹到 1");
+    assert.strictEqual(oldS.actionState.playerSignals.ghost_char, undefined, "未知角色的信号应丢弃");
+    assert.strictEqual(oldS.actionState.lastMeta.colleague.chosenActionId, null, "lastMeta 里未知动作应收紧为 null");
+    assert.strictEqual(oldS.actionState.lastMeta.ghost_char, undefined);
+
+    const envEmpty = createEnv();
+    envEmpty.ls.setItem("textgame.save.v2", JSON.stringify({ version: 5 }));
+    const emptyS = await envEmpty.G.State.load();
+    assert.deepStrictEqual(J(emptyS.actionState), J({ turn: 0, recent: [], playerSignals: {}, lastMeta: {} }), "没有 actionState 的旧档补默认空结构");
+  });
+
+  await test("T33 动作发起/回应与重生成：pending 不自动接受、接受/拒绝/未回应、同 replySeq 去重、不改数值/时间", async () => {
+    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    s.charStats.colleague.affection = 70; s.charStats.colleague.trust = 60;
+    const snapStats = J({ p: s.playerStats, c: s.charStats });
+    const snapPos = { day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns };
+
+    // 1) 发起亲密动作：只记 pending_response，不直接加好感
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "伸手", playerSignals: [] },
+      metaReq(["offer_hand"], 1), { turn: 1, replySeq: 1 });
+    assert.strictEqual(s.actionState.recent.length, 1);
+    assert.strictEqual(s.actionState.recent[0].status, "pending_response", "牵手必须先等玩家回应");
+    assert.strictEqual(s.actionState.recent[0].resolvedTurn, null);
+    assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), snapStats, "发起动作不能自动改好感/信任");
+    assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns }, snapPos, "动作不能推进时间/地点");
+
+    // 2) 重新生成同一 replySeq 的同动作：不重复计数
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "重新伸手", playerSignals: [] },
+      metaReq(["offer_hand"], 1), { turn: 1, replySeq: 1, replace: true });
+    assert.strictEqual(s.actionState.recent.length, 1, "同一 replySeq 重生成不能重复记录动作");
+    assert.strictEqual(s.actionState.recent[0].actionIntent, "重新伸手");
+
+    // 3) 重生成同一 replySeq 换成别的动作：旧动作被替换
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "listen_closely", actionIntent: "听", playerSignals: [] },
+      metaReq(["listen_closely"], 1), { turn: 1, replySeq: 1, replace: true });
+    assert.strictEqual(s.actionState.recent.length, 1, "重生成改动作应替换而非追加");
+    assert.strictEqual(s.actionState.recent[0].actionId, "listen_closely");
+    assert.strictEqual(s.actionState.recent[0].status, "initiated");
+
+    // 4) 待回应动作：无明确回应/转移话题 → cancelled，不能算接受
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "牵手", playerSignals: [] },
+      metaReq(["offer_hand"], 2), { turn: 2, replySeq: 2 });
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [] },
+      metaReq([], 3), { turn: 3, replySeq: 3 });
+    let pending = s.actionState.recent.filter((e) => e.replySeq === 2)[0];
+    assert.strictEqual(pending.status, "cancelled", "玩家没有明确回应必须记为 cancelled");
+    assert.strictEqual(pending.resolvedBy, "no_clear_response");
+
+    // 5) 玩家明确接受（warmth 足够强）→ accepted
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "hug", actionIntent: "拥抱", playerSignals: [] },
+      metaReq(["hug"], 4), { turn: 4, replySeq: 4 });
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "warmth", strength: 0.8 }] },
+      metaReq([], 5), { turn: 5, replySeq: 5 });
+    pending = s.actionState.recent.filter((e) => e.replySeq === 4)[0];
+    assert.strictEqual(pending.status, "accepted", "玩家明确温暖回应可记为 accepted");
+    assert.strictEqual(pending.resolvedBy, "player_signal_acceptance");
+
+    // 6) 玩家明确拒绝 → rejected，并且下一轮亲密动作被抑制
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "attempt_kiss", actionIntent: "亲吻", playerSignals: [] },
+      metaReq(["attempt_kiss"], 6), { turn: 6, replySeq: 6 });
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "rejection", strength: 0.8 }] },
+      metaReq([], 7), { turn: 7, replySeq: 7 });
+    pending = s.actionState.recent.filter((e) => e.replySeq === 6)[0];
+    assert.strictEqual(pending.status, "rejected", "玩家明确拒绝必须记为 rejected");
+    assert.strictEqual(pending.resolvedBy, "player_signal_rejection");
+    const evAfterReject = G.Actions.evaluate(s, "colleague", { turn: 8, rand: () => 0.5 });
+    assert.ok(evAfterReject.candidates.every((c) => !INTIMATE_IDS.includes(c.id)), "拒绝后的下一轮亲密动作应被排除");
+    assert.ok(traceOf(evAfterReject, "attempt_kiss").ok === false);
+
+    // 7) 非候选 actionId 不记录；数值/时间/场景轮数始终不变
+    const countBefore = s.actionState.recent.length;
+    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "hack_effect", actionIntent: "非法", playerSignals: [] },
+      metaReq(["listen_closely"], 8), { turn: 8, replySeq: 8 });
+    assert.strictEqual(s.actionState.recent.length, countBefore, "非候选 actionId 不能记录");
+    assert.ok(s.actionState.lastMeta.colleague.error.includes("白名单"));
+    assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), snapStats, "整个流程不能自动改数值");
+    assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns }, snapPos);
+  });
+
+  await test("T34 集成场景 A/D/E：慢热角色、重复亲密降分但非永久禁止、无候选仍正常自由对话", async () => {
+    // A：慢热角色与主动玩家
+    const A = await setupActionWorld({ place: "home", slotIndex: 2 });
+    const slowId = addActionChar(A.env, {
+      name: "慢热测试者", personality: "内向，慢热，话少，克制，谨慎，不主动",
+      schedule: { morning: null, noon: null, evening: "home" }
+    });
+    A.s.charStats[slowId].affection = 40; A.s.charStats[slowId].trust = 30;
+    const beforeSignals = A.G.Actions.evaluate(A.s, slowId, { turn: 1, rand: () => 0.5 });
+    const baseSignalDim = traceOf(beforeSignals, "share_memory").breakdown.playerSignal;
+    A.G.Actions.applyMeta(A.s, slowId, {
+      version: 1, chosenActionId: null, playerSignals: [
+        { type: "warmth", strength: 0.8 }, { type: "flirtation", strength: 0.7 }, { type: "initiative", strength: 0.6 }
+      ]
+    }, metaReq([], 1), { turn: 1, replySeq: 1 });
+    const afterSignals = A.G.Actions.evaluate(A.s, slowId, { turn: 2, rand: () => 0.5 });
+    assert.ok(traceOf(afterSignals, "share_memory").breakdown.playerSignal > baseSignalDim, "warmth/initiative 应进入下一轮玩家信号维度");
+    assert.ok(afterSignals.candidates.every((c) => !["hug", "attempt_kiss", "confess_feelings"].includes(c.id)), "慢热角色不会被主动玩家一步推到高亲密动作");
+    assert.strictEqual(traceOf(afterSignals, "confess_feelings").ok, false, "关系门槛未到不能告白");
+
+    // D：连续亲密情境重复动作降分但非永久禁止
+    const D = await setupActionWorld({ place: "home", slotIndex: 2 });
+    const dId = addActionChar(D.env, { name: "重复测试者", personality: "外向，主动，热情", schedule: { morning: null, noon: null, evening: "home" } });
+    D.s.charStats[dId].affection = 70; D.s.charStats[dId].trust = 60;
+    for (let i = 1; i <= 3; i++) {
+      D.G.Actions.applyMeta(D.s, dId, { version: 1, chosenActionId: "move_closer", actionIntent: "靠近", playerSignals: [] },
+        metaReq(["move_closer"], i), { turn: i, replySeq: 500 + i });
+    }
+    const d4 = D.G.Actions.evaluate(D.s, dId, { turn: 4, rand: () => 0.5 });
+    const d9 = D.G.Actions.evaluate(D.s, dId, { turn: 9, rand: () => 0.5 });
+    assert.ok(traceOf(d4, "move_closer").repeatPenalty > 0, "连续重复亲密动作应扣分");
+    assert.strictEqual(traceOf(d4, "move_closer").ok, true, "重复亲密动作不是永久禁止");
+    assert.strictEqual(traceOf(d9, "move_closer").repeatPenalty, 0, "经过足够回合后重复惩罚恢复为 0");
+
+    // E：无候选时仍正常对话，时间地点、发言、记忆与请求流程照常
+    const E = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    const savedEnabled = E.D.actions.map((a) => a.enabled);
+    const origCall = E.G.Model.call;
+    let reqSeen = null;
+    let fetchCount = 0;
+    E.G.Model.call = async function (req) { reqSeen = req; fetchCount += 1; return { ok: true, text: "没有动作也照常回话。", entry: { response: { reasoning: "" } } }; };
+    try {
+      E.D.actions.forEach((a) => { a.enabled = false; });
+      const posBefore = { day: E.s.day, slot: E.s.slotIndex, place: E.s.place };
+      E.G.Scheduler.setChat(E.s, "private", "colleague");
+      const res = await E.G.Scheduler.say(E.s, "今天怎么样？");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.strictEqual(res.spoke, 1);
+      assert.strictEqual(fetchCount, 1, "无候选时仍然只调用一次模型");
+      assert.ok(reqSeen && !reqSeen.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "无候选不出现候选区块");
+      assert.ok(reqSeen.messages[1].content.includes("[[SHIGUANG_META]]"), "仍保留元数据协议");
+      assert.ok(E.s.log.some((r) => r.kind === "say" && r.speaker === "player" && r.text === "今天怎么样？"));
+      const replies = E.s.log.filter((r) => r.kind === "say" && r.speaker === "colleague");
+      assert.ok(replies.length === 1 && replies[0].text === "没有动作也照常回话。", "没有动作也能正常写入记忆");
+      assert.deepStrictEqual({ day: E.s.day, slot: E.s.slotIndex, place: E.s.place }, posBefore, "无候选对话不改变时间地点");
+      assert.strictEqual(E.s.actionState.recent.length, 0, "无动作记录");
+      assert.strictEqual(E.s.actionState.turn, 1, "动作回合仍正常推进");
+    } finally {
+      E.G.Model.call = origCall;
+      E.D.actions.forEach((a, i) => { a.enabled = savedEnabled[i]; });
+    }
+  });
+
+  await test("T35 双 NPC 同场隔离（场景 F/G）+ 真实 fetch 路径：无额外调用、各自候选/信号/记忆/受众独立、流式/普通回复兼容", async () => {
+    const { env, G, s } = await setupActionWorld({ place: "home", slotIndex: 2 });
+    const aId = addActionChar(env, {
+      name: "甲角色", personality: "外向，热情，开朗，主动，直接", traits: { outgoing: 0.9, playful: 0.8, expressive: 0.8 },
+      schedule: { morning: null, noon: null, evening: "home" }
+    });
+    const bId = addActionChar(env, {
+      name: "乙角色", personality: "内向，慢热，话少，克制，谨慎，不主动", traits: { outgoing: 0.15, cautious: 0.8 },
+      schedule: { morning: null, noon: null, evening: "home" }
+    });
+    s.charStats[aId].affection = 80; s.charStats[aId].trust = 70;
+    s.charStats[bId].affection = 15; s.charStats[bId].trust = 10;
+    // 测试是在开场之后才导入角色的，手动恢复为群聊模式（真实现场由 defaultChat 负责）
+    G.Scheduler.setChat(s, "group");
+    const statsBefore = J({ p: s.playerStats, c: s.charStats });
+    const posBefore = { day: s.day, slotIndex: s.slotIndex, place: s.place };
+
+    const seen = [];
+    const origFetch = env.sandbox.fetch;
+    env.sandbox.fetch = async function (url, init) {
+      const body = JSON.parse((init && init.body) || "{}");
+      const msgs = body.messages || [];
+      const sys = (msgs[0] && msgs[0].content) || "";
+      const user = (msgs[msgs.length - 1] && msgs[msgs.length - 1].content) || "";
+      const candIds = [];
+      const re = /^- ([a-z_]+)：/gm;
+      let m;
+      while ((m = re.exec(user)) !== null) candIds.push(m[1]);
+      seen.push({ sys, user, candIds, body });
+      const isA = sys.includes("甲角色");
+      const pick = candIds.length ? candIds[0] : null;
+      const reply = (isA ? "甲角色朝你走近半步。" : "乙角色只是抬眼看你。") +
+        "\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
+          version: 1, chosenActionId: pick, actionIntent: "测试",
+          playerSignals: isA ? [{ type: "warmth", strength: 0.7 }] : [{ type: "distance", strength: 0.6 }]
+        }) + "\n[[/SHIGUANG_META]]";
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] })
+      };
+    };
+
+    try {
+      const res = await G.Scheduler.say(s, "你们都在啊。");
+      assert.strictEqual(res.ok, true, res.error || "");
+      assert.strictEqual(res.spoke, 2, "两个在场 NPC 都应回话");
+      assert.strictEqual(seen.length, 2, "动作系统不能引入额外模型调用（仍是 1 NPC 1 次）");
+      assert.strictEqual(s.calls.length, 2, "每次 NPC 回话只产生一条调用记录");
+      assert.ok(seen.every((x) => x.candIds.length > 0), "每个 NPC 请求都应带自己的候选动作");
+      assert.ok(seen.every((x) => x.user.includes("【当前可考虑的行为（不是强制任务）】")), "双方请求都有候选区块");
+      const aSeen = seen.filter((x) => x.sys.includes("甲角色"))[0];
+      const bSeen = seen.filter((x) => x.sys.includes("乙角色"))[0];
+      assert.ok(aSeen && bSeen, "应分别请求甲乙两个角色");
+      assert.notDeepStrictEqual(J(aSeen.candIds), J(bSeen.candIds), "双 NPC 的候选动作应按各自关系/性格独立生成");
+      assert.ok(aSeen.user.includes("玩家刚说：「你们都在啊。」") && bSeen.user.includes("玩家刚说：「你们都在啊。」"));
+
+      assert.ok(!s.log.some((r) => JSON.stringify(r).includes("SHIGUANG_META")), "双方回复的正文/记忆都不能含元数据");
+      const sayRecs = s.log.filter((r) => r.kind === "say" && r.speaker !== "player");
+      assert.strictEqual(sayRecs.length, 2);
+      sayRecs.forEach((r) => {
+        assert.deepStrictEqual(J(r.witnesses), [aId, bId], "群聊里每个人都在场，witnesses 不变");
+        assert.ok(!r.raw.includes("SHIGUANG_META"));
+      });
+      assert.ok(s.log.some((r) => r.kind === "say" && r.speaker === aId && r.text === "甲角色朝你走近半步。"));
+      assert.ok(s.log.some((r) => r.kind === "say" && r.speaker === bId && r.text === "乙角色只是抬眼看你。"));
+
+      const recA = s.actionState.recent.filter((e) => e.charId === aId);
+      const recB = s.actionState.recent.filter((e) => e.charId === bId);
+      assert.strictEqual(recA.length, 1, "甲只记录自己的动作");
+      assert.strictEqual(recB.length, 1, "乙只记录自己的动作");
+      assert.strictEqual(recA[0].actionId, aSeen.candIds[0]);
+      assert.strictEqual(recB[0].actionId, bSeen.candIds[0]);
+      const sigA = signalListOf(s, aId), sigB = signalListOf(s, bId);
+      assert.deepStrictEqual(J(sigA.map((g) => g.type)), ["warmth"], "甲收到 warmth");
+      assert.deepStrictEqual(J(sigB.map((g) => g.type)), ["distance"], "乙收到 distance");
+      assert.ok(!("distance" in G.Actions.decayedSignals(s, aId, 2).agg), "乙的信号不泄漏给甲");
+      assert.ok(!("warmth" in G.Actions.decayedSignals(s, bId, 2).agg), "甲的信号不泄漏给乙");
+      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBefore, "双 NPC 动作不自动改数值");
+      assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place }, posBefore);
+      assert.ok(s.calls.filter((c) => c.kind === "chat").every((c) => c.response.text.includes("[[SHIGUANG_META]]")), "calls 调试记录保留原始完整回复供排查");
+    } finally {
+      env.sandbox.fetch = origFetch;
+    }
+
+    // G 的补充：正常正文无 meta 不记录动作、不报错
+    const g = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    const origCall = g.G.Model.call;
+    g.G.Model.call = async function () { return { ok: true, text: "我正常回你一句。", entry: { response: { reasoning: "" } } }; };
+    try {
+      g.G.Scheduler.setChat(g.s, "private", "colleague");
+      const res = await g.G.Scheduler.say(g.s, "你好。");
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(g.s.actionState.recent.length, 0, "无元数据不记录动作");
+      assert.ok(g.s.log.some((r) => r.kind === "say" && r.text === "我正常回你一句。"));
+      assert.strictEqual(g.s.actionState.lastMeta.colleague.hasMeta, false);
+    } finally {
+      g.G.Model.call = origCall;
+    }
   });
 
   /* ---------- 汇总 ---------- */

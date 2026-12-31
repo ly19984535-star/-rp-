@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 动作系统（Action System）MVP（2026-12-31）
+
+- **定位**：轻量混合 Utility AI，不推倒现有调度器/事件/记忆/UI；不新增模型调用、不改好感/信任/flag/witnesses/时间/事件，不接微信私聊。JS 负责硬筛选、六维评分、候选白名单、元数据校验与状态持久化；模型只在同一次大世界回复末尾报告选择与玩家信号。
+- **动作库**：新增 `data/actions.js`，共 20 个动作：日常 6（`share_memory / ask_personal / listen_closely / tease_gently / change_topic / stay_silent`）、情绪 5（`compliment / show_concern / seek_comfort / apologize / express_displeasure`）、关系 4（`test_feelings / express_care / show_jealousy / suggest_next_date`）、亲密 5（`move_closer / offer_hand / hug / attempt_kiss / confess_feelings`）。每个动作有六维权重（和=1）、关系门槛、冷却/重复惩罚、情境/性格/情绪/信号偏好；`offer_hand/hug/attempt_kiss/confess_feelings` 的 `interaction:"response"`，其余 `none`；`effects` 为空骨架。
+- **核心逻辑**：新增 `js/actions.js`（`Game.Actions`）：硬筛选（在场、启用、关系门槛；亲密动作遇近期 `rejection/distance` 或该动作被拒绝直接排除；phone 无候选）、六维评分（`relationship/context/personality/emotion/playerSignal/freshness`）、候选（最多 4，`minCandidateScore=0.34`，`selectionJitter=0.05` 可注入 `rand` 复现）、元数据校验/结算、`normalizeState`、调试快照。信号 10 个固定枚举，每角色独立最多 8 条、5 回合 TTL、衰减系数 0.6。
+- **请求与协议**：`Model.buildRequest` 接受第五参 `{candidates,turn}`（缺省自动求候选），大世界「这一轮的节奏」后注入候选区块（仅非空）与 `【末尾行为元数据】` 协议（大世界始终注入），随后仍是 `post_history_instructions` 与最终玩家消息；返回 `actionCandidates/actionTurn`。`buildPhoneRequest` 不注入任何动作内容。`parseWorldReply` 返回 `{raw,text,segments,meta,metaError}`，剥离 `[[SHIGUANG_META]]...[[/SHIGUANG_META]]` 及孤立标记；坏 JSON/未知版本/无元数据不影响正文；`streamVisibleText` 流式隐藏未完成标记；mock 回复周期性附带合法 meta。
+- **记忆干净**：`Memory.appendWorldReply / replaceWorldReply` 只把剥离元数据后的正文写入 `text` 和 `raw`，返回 `parsed`；完整原文只保留在 `calls` 调试记录。动作不写流水账、不改 `witnesses`。
+- **调度/UI**：`Scheduler.say` 每次玩家发言 `actionState.turn+1`；每个实际回话 NPC 独立算候选并在成功后 `Actions.applyMeta`；`turns[].metaResult`。UI 直播用 `liveVisibleText` 隐藏元数据；重试/重新生成成功后结算，重新生成按新 `replySeq` 替换旧记录不重复结算。
+- **状态**：`state.actionState = { turn, recent, playerSignals, lastMeta }`，不升 `SAVE_VERSION=5`；`State.fresh/normalize/reset` 已接入（旧档补齐、坏字段裁剪、`reset` 保留配置/角色卡/世界书/头像）。
+- **亲密 pending**：接触类动作发起记 `pending_response` 不自动接受；下一回合同一角色按本轮玩家信号结算：`rejection/distance ≥0.4` → `rejected`；`warmth/initiative/flirtation ≥0.55` → `accepted`；否则 `cancelled`；`resolvedBy` 记录来源；第一版不改数值。
+- **调试**：`js/debug.js` 新增「动作系统（大世界动作池 · 调试）」区块：每角色候选、可展开 20 动作六维分/基础分/重复扣分/最终分/排除原因、最近元数据校验、最近动作与信号。
+- **文档**：新增 `docs/动作系统设计说明.md`；同步 `AGENTS.md`、`docs/开发说明书.md`、`docs/决策记录.md`、`README.md`、`docs/动作系统实施计划.md` 标注。
+- **测试**：`node tests/run-tests.js` 41 项全部通过（新增 T28–T35）；`node tests/browser-smoke.js` 89 项全部通过（新增 B14）；`python -m py_compile proxy.py` 通过。**真实大模型 API 尚未实测**，只用模拟模式/假接口/桩与 Edge 无头验证。
+
 ## 重开按钮改为“只回滚游戏内容”（2026-12-31 后续调整）
 
 - **问题**：原 `State.reset()` 直接用 `fresh()` 覆盖整份状态，连 `settings`（接口地址、模型名、密钥、采样参数、模拟/真实模式）、`charCards`（玩家改过/导入的角色卡及 `character_book` 世界书）和头像都一起重置。

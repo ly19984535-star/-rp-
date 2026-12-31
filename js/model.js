@@ -175,12 +175,53 @@ Game.Model = (function () {
     return lines.join("\n");
   }
 
-  function buildRequest(s, char, ev, playerText) {
+  /* ---- 动作系统：大世界请求注入（phone 不注入） ---- */
+
+  function actionCandidateBlock(candidates) {
+    if (!Array.isArray(candidates) || !candidates.length) return "";
+    var lines = [
+      "【当前可考虑的行为（不是强制任务）】",
+      "以下是根据当前关系、场景、你的性格与最近互动筛出的行为倾向，只供参考，不是必须完成的任务；不要为了填元数据硬选。"
+    ];
+    candidates.forEach(function (c) {
+      lines.push("- " + c.id + "：" + c.name + "——" + (c.description || "") + "（动机方向：" + (c.intent || "自然表达") + "）");
+    });
+    lines.push("如果没有合适的行为，正常自然回应即可，chosenActionId 填 null。若选择某个行为，必须把 chosenActionId 填成对应 id，并在正文里自然体现；不要替玩家决定接受、拒绝或行动。");
+    return lines.join("\n");
+  }
+
+  function actionMetaBlock() {
+    return [
+      "【末尾行为元数据（系统校验，不是台词）】",
+      "正文写完后，另起一行，只在最末尾输出这一段；正文中绝不能出现这些标记：",
+      "[[SHIGUANG_META]]",
+      '{"version":1,"chosenActionId":null,"actionIntent":"","playerSignals":[]}',
+      "[[/SHIGUANG_META]]",
+      "填写要求：",
+      "- chosenActionId：只能填本轮「当前可考虑的行为」列出的动作 id；没有合适动作或没有候选时填 null。",
+      "- actionIntent：用一句话概括动作意图；没有动作时填空字符串。",
+      "- playerSignals：只根据玩家刚才的明确言行，最多 3 个；type 只能从 warmth/flirtation/initiative/rejection/distance/vulnerability/jealousy/comfortSeeking/conflict/dateInterest 中选，strength 为 0 到 1 的数值；没有明确信号就填空数组。",
+      "- 元数据只表达动作意图和玩家信号；不要写好感或信任变化、状态修改、见证人、时间推进、函数名或其他字段；不要替玩家决定接受、拒绝或行动。",
+      "- 元数据不会展示给玩家，不要把它写进台词、动作或心理描写。"
+    ].join("\n");
+  }
+
+  function buildRequest(s, char, ev, playerText, actionOpts) {
     // 本场指令：只对参与者下发，而且只给"他自己那一份"
     var dir = (Game.Scheduler && Game.Scheduler.directiveFor)
       ? Game.Scheduler.directiveFor(s, char.id)
       : { participant: false, goal: "", mustNot: [] };
     var turn = Math.max(1, s.scene.turns);
+
+    var actionCandidates = [];
+    var actionTurn = 0;
+    if (Game.Actions) {
+      actionTurn = (actionOpts && actionOpts.turn != null)
+        ? Math.max(0, Number(actionOpts.turn) || 0)
+        : Math.max(0, Number((s.actionState && s.actionState.turn) || 0));
+      if (actionOpts && Array.isArray(actionOpts.candidates)) actionCandidates = actionOpts.candidates.slice();
+      else actionCandidates = Game.Actions.candidatesFor(s, char.id, { turn: actionTurn });
+    }
 
     var system = worldSystem(s, char);
 
@@ -230,6 +271,10 @@ Game.Model = (function () {
     else pace = "本场已经聊了 " + turn + " 轮。可以往前推一步，但仍然只写你自己的这一部分。";
     blocks.push(block("这一轮的节奏", pace));
 
+    var actionBlock = actionCandidateBlock(actionCandidates);
+    if (actionBlock) blocks.push(block("当前可考虑的行为", actionBlock));
+    blocks.push(block("末尾行为元数据", actionMetaBlock()));
+
     var postHistory = charField(char, "post_history_instructions", "");
     if (postHistory) blocks.push(block("角色补充指令", postHistory));
 
@@ -244,6 +289,10 @@ Game.Model = (function () {
       chatId: "scene",
       eventId: ev ? ev.id : null,
       directive: dir,
+      actionCandidates: actionCandidates.map(function (c) {
+        return { id: c.id, name: c.name, category: c.category };
+      }),
+      actionTurn: actionTurn,
       messages: [
         { role: "system", content: system },
         { role: "user", content: blocks.join("\n\n") }
@@ -308,15 +357,84 @@ Game.Model = (function () {
 
   /* ---- 回复解析 ---- */
 
-  // 大世界回复：自然文本，不要求任何标记，整段原文作为一条公开文本
-  // 返回 { raw, text, segments }；以后的正则 + 高级渲染可基于 raw 重新分段渲染
+  var META_OPEN = "[[SHIGUANG_META]]";
+  var META_CLOSE = "[[/SHIGUANG_META]]";
+
+  function normalizeNewlines(v) { return String(v == null ? "" : v).replace(/\r\n?/g, "\n"); }
+
+  function extractMetaFromRaw(fullRaw) {
+    var src = normalizeNewlines(fullRaw);
+    var metaRaw = "", found = false;
+    // 先摘出所有完整块，最后一个作为元数据；正文中的完整块都不显示
+    var complete = new RegExp("\\[\\[SHIGUANG_META\\]\\]([\\s\\S]*?)\\[\\[\\/SHIGUANG_META\\]\\]", "g");
+    var m;
+    while ((m = complete.exec(src)) !== null) {
+      metaRaw = m[1];
+      found = true;
+    }
+    var text = src.replace(complete, "");
+    // 未闭合标记 / 孤立标记：不留在可见正文里；只对后面内容尝试解析
+    var openIdx = text.lastIndexOf(META_OPEN);
+    if (openIdx >= 0) {
+      if (!found) {
+        metaRaw = text.slice(openIdx + META_OPEN.length);
+        found = true;
+      }
+      text = text.slice(0, openIdx);
+    }
+    if (text.indexOf(META_CLOSE) >= 0) text = text.replace(new RegExp("\\[\\[\\/SHIGUANG_META\\]\\]", "g"), "");
+    text = text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+
+    var meta = null, metaError = "";
+    if (found) {
+      var cleaned = String(metaRaw || "").trim();
+      if (cleaned.indexOf(META_CLOSE) >= 0) cleaned = cleaned.replace(META_CLOSE, "").trim();
+      if (!cleaned) {
+        metaError = "元数据为空";
+      } else {
+        try {
+          var obj = JSON.parse(cleaned);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) meta = obj;
+          else metaError = "元数据不是对象";
+        } catch (e) {
+          metaError = "元数据不是合法 JSON";
+        }
+      }
+    }
+    return { text: text, meta: meta, metaError: metaError };
+  }
+
+  // 大世界回复：正文 + 可选尾部元数据。元数据剥离后不进入 UI 正文；raw 保留完整模型返回供调试。
   function parseWorldReply(raw) {
-    var text = String(raw == null ? "" : raw).replace(/\r\n?/g, "\n").trim();
+    var full = normalizeNewlines(raw).trim();
+    var ex = extractMetaFromRaw(full);
     return {
-      raw: text,
-      text: text,
-      segments: [{ type: "text", text: text, visibility: "public" }]
+      raw: full,
+      text: ex.text,
+      segments: [{ type: "text", text: ex.text, visibility: "public" }],
+      meta: ex.meta,
+      metaError: ex.metaError || ""
     };
+  }
+
+  // 流式期间实时展示用：隐藏完整元数据块、未输出完的标记前缀以及标记后的内容
+  function streamVisibleText(raw) {
+    var s = normalizeNewlines(raw);
+    var complete = new RegExp("\\[\\[SHIGUANG_META\\]\\]([\\s\\S]*?)\\[\\[\\/SHIGUANG_META\\]\\]", "g");
+    s = s.replace(complete, "");
+    var closeIdx = s.indexOf(META_CLOSE);
+    if (closeIdx >= 0) s = s.slice(0, closeIdx);
+    var openIdx = s.indexOf(META_OPEN);
+    if (openIdx >= 0) s = s.slice(0, openIdx);
+    // 标记可能被流式分片截断在末尾
+    var tailStart = Math.max(0, s.length - META_OPEN.length + 1);
+    for (var i = s.length - 1; i >= tailStart; i--) {
+      if (s.charAt(i) === "[" && META_OPEN.indexOf(s.slice(i)) === 0) {
+        s = s.slice(0, i);
+        break;
+      }
+    }
+    return s.replace(/[ \t]+\n/g, "\n").replace(/\n{2,}$/, "").trimEnd();
   }
 
   // 微信私聊回复：多条连发按行拆开，最多 3 条；每条去掉行首的列表编号/圆点
@@ -628,7 +746,19 @@ Game.Model = (function () {
     if (req.mode === "world") {
       var wpool = MOCK_WORLD[req.to] || MOCK_WORLD._default;
       var wi = (s.seq + (req.eventId ? req.eventId.length : 0)) % wpool.length;
-      return wpool[wi];
+      var out = wpool[wi];
+      // 模拟模式偶尔附带一条合法元数据，便于界面/调试面板验证动作记录（正文不受影响）
+      var cands = Array.isArray(req.actionCandidates) ? req.actionCandidates : [];
+      if (cands.length && s.seq % 3 === 0) {
+        var chosen = cands[s.seq % cands.length];
+        out += "\n" + META_OPEN + "\n" + JSON.stringify({
+          version: 1,
+          chosenActionId: chosen.id,
+          actionIntent: chosen.name,
+          playerSignals: []
+        }) + "\n" + META_CLOSE;
+      }
+      return out;
     }
     var pool = MOCK[req.to] || MOCK._default;
     var idx = (s.seq + (req.eventId ? req.eventId.length : 0)) % pool.length;
@@ -853,6 +983,7 @@ Game.Model = (function () {
     scanLeaks: scanLeaks,
     normalizeEndpoint: normalizeEndpoint,
     parseWorldReply: parseWorldReply,
+    streamVisibleText: streamVisibleText,
     parsePhoneReply: parsePhoneReply,
     maxTokensFor: maxTokensFor,
     looksLikeReasoningModel: looksLikeReasoningModel,

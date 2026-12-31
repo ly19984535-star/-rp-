@@ -132,15 +132,23 @@ Game.UI = (function () {
     });
   }
 
+  // 大世界流式展示：元数据标记及其后的内容不显示给玩家；微信模式保持原样
+  function liveVisibleText(lv) {
+    if (!lv) return "";
+    if (lv.mode === "world" && Game.Model && Game.Model.streamVisibleText) return Game.Model.streamVisibleText(lv.content || "");
+    return lv.content || "";
+  }
+
   // 流式增量到达时只更新正在生成的块，不重建整个对话区
   function updateLiveDom() {
     if (!live) return;
     var drama = $("live-drama");
     var th = $("live-thought");
     var ct = $("live-content");
+    var vis = liveVisibleText(live);
     if (th) th.innerHTML = live.reasoning ? multiText(live.reasoning) : '<span class="think-wait">正在思考…</span>';
-    if (ct) ct.innerHTML = live.content ? multiText(live.content) : "";
-    if (drama) drama.style.display = (live.content && !live.reasoning) ? "none" : "";
+    if (ct) ct.innerHTML = vis ? multiText(vis) : "";
+    if (drama) drama.style.display = (vis && !live.reasoning) ? "none" : "";
     if (live.mode === "world") scrollBottom(); else scrollWxBottom();
   }
 
@@ -722,7 +730,7 @@ Game.UI = (function () {
         '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(live.charId)) + '</span>' +
         '<span class="m-time">正在想…</span></div>' +
         liveThoughtHTML(live) +
-        '<div class="body" id="live-content">' + (live.content ? multiText(live.content) : '') + '</div></div></div>';
+        '<div class="body" id="live-content">' + (function () { var v = liveVisibleText(live); return v ? multiText(v) : ''; })() + '</div></div></div>';
     }
 
     // 上一句还能重新生成：只替换文本，不碰结算
@@ -813,7 +821,7 @@ Game.UI = (function () {
       body += '<div class="chat-msg live-chat-msg">' +
         '<div class="meta">' + esc(Game.State.charName(live.charId)) + ' · 正在想…</div>' +
         '<div class="bubble">' + liveThoughtHTML(live) +
-        '<div class="live-content" id="live-content">' + (live.content ? multiText(live.content) : '') + '</div></div></div>';
+        '<div class="live-content" id="live-content">' + (function () { var v = liveVisibleText(live); return v ? multiText(v) : ''; })() + '</div></div></div>';
     }
     body += '</div>';
 
@@ -1051,11 +1059,19 @@ Game.UI = (function () {
           thinking: (res.entry && res.entry.response) ? res.entry.response.reasoning : ""
         });
         var rec = added.visible || added.inner;
+        var metaResult = null;
+        if (Game.Actions) {
+          metaResult = Game.Actions.applyMeta(s, lastReq.to, added.parsed ? added.parsed.meta : null, lastReq, {
+            replySeq: rec ? rec.seq : null,
+            turn: lastReq.actionTurn != null ? lastReq.actionTurn : Game.Actions.getState(s).turn
+          });
+        }
         lastTurn = {
           req: lastReq, seq: rec ? rec.seq : null,
           visibleSeq: added.visible ? added.visible.seq : null,
           innerSeq: added.inner ? added.inner.seq : null,
-          speaker: lastReq.to
+          speaker: lastReq.to,
+          metaResult: metaResult
         };
         Game.State.save();
         lastReq = null;
@@ -1091,7 +1107,19 @@ Game.UI = (function () {
         var r2 = Game.Memory.replaceWorldReply(s, seq, lastTurn.speaker, res.text,
           (res.entry && res.entry.response) ? res.entry.response.reasoning : "");
         if (!r2.ok) showError(r2.reason || "替换失败");
-        else hideError();
+        else {
+          // 重新生成：按同一 replySeq 替换旧动作/旧信号，再按新元数据重建，不能重复结算
+          if (Game.Actions && lastTurn.req) {
+            var metaResult = Game.Actions.applyMeta(s, lastTurn.speaker, r2.parsed ? r2.parsed.meta : null, lastTurn.req, {
+              replySeq: seq,
+              replace: true,
+              turn: lastTurn.req.actionTurn != null ? lastTurn.req.actionTurn : Game.Actions.getState(s).turn
+            });
+            lastTurn.metaResult = metaResult;
+            Game.State.save();
+          }
+          hideError();
+        }
       } else {
         showError(res.error);
       }

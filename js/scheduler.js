@@ -877,6 +877,13 @@ Game.Scheduler = (function () {
     if (mode === "private" && !witnesses.length) witnesses = [present[0].id];
 
     s.scene.turns += 1;
+    // 动作系统：每次玩家发言回合 +1；本轮候选只使用上一轮已保存的玩家信号
+    var actionTurn = 0;
+    if (Game.Actions) {
+      var as = Game.Actions.getState(s);
+      as.turn = Math.max(0, Number(as.turn) || 0) + 1;
+      actionTurn = as.turn;
+    }
     s.scene.said += text + "\n";
     var playerRec = Game.Memory.append(s, {
       kind: "say", speaker: "player", text: text, witnesses: witnesses
@@ -899,7 +906,11 @@ Game.Scheduler = (function () {
       var char = speakers[i];
       // 长期记忆超过 12 条时先把旧的压缩成摘要（按这个角色单独压，原始记录不删）
       await Game.Memory.ensureDigest(s, char.id);
-      var req = Game.Model.buildRequest(s, char, ev, text);
+      // 每个实际回话的角色独立算候选（关系/性格/历史/信号都按角色隔离，不跨角色复用）
+      var actionCtx = Game.Actions
+        ? { candidates: Game.Actions.candidatesFor(s, char.id, { turn: actionTurn }), turn: actionTurn }
+        : null;
+      var req = Game.Model.buildRequest(s, char, ev, text, actionCtx);
       // 受众（witnesses）由业务层在这里确定并随请求上下文保留；重试/生成都不得重新推导
       req.witnesses = witnesses.slice();
       if (onProgress) onProgress({ type: "start", char: char });
@@ -917,12 +928,21 @@ Game.Scheduler = (function () {
         thinking: (res.entry && res.entry.response) ? res.entry.response.reasoning : ""
       });
       var rec = added.visible || added.inner;
+      // 元数据在正文落库后统一校验/记录；只改 actionState，不改 witnesses、文案或时间
+      var metaResult = null;
+      if (Game.Actions) {
+        metaResult = Game.Actions.applyMeta(s, char.id, added.parsed ? added.parsed.meta : null, req, {
+          replySeq: rec ? rec.seq : null,
+          turn: actionTurn
+        });
+      }
       turns.push({
         req: req,
         seq: rec ? rec.seq : null,
         visibleSeq: added.visible ? added.visible.seq : null,
         innerSeq: added.inner ? added.inner.seq : null,
-        speaker: char.id
+        speaker: char.id,
+        metaResult: metaResult
       });
       spoke += 1;
       if (onProgress) onProgress({ type: "char", char: char, record: rec });

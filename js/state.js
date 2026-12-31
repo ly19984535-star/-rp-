@@ -114,6 +114,7 @@ Game.State = (function () {
       taskSeq: 0,      // 任务 id 递增计数
       calls: [],       // 每次模型调用的完整记录（最多 MAX_CALLS 条）
       memoryDigest: {},// 按角色压缩的长期记忆 { charId: { blocks: [...] } }
+      actionState: { turn: 0, recent: [], playerSignals: {}, lastMeta: {} }, // 动作系统最小持久化（随重开清空）
       seq: 0,
       seed: (Math.floor(Math.random() * 1000000) + 1), // 随机种子：同一个存档不变，新开一局换一个
       settings: {
@@ -390,6 +391,8 @@ Game.State = (function () {
     delete p.inviteOutcome;
     delete p.issued;
     if (p.settings) delete p.settings.phoneMaxReplies;
+    // 动作系统状态：旧档补空、坏字段裁剪（不升级存档版本）
+    if (window.Game && Game.Actions && Game.Actions.normalizeState) Game.Actions.normalizeState(p);
     // 本场摘要已停用：旧存档里可能残留草稿，直接清掉，不再弹窗也不参与剧情
     delete p.summaryDraft;
     return p;

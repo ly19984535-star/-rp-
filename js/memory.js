@@ -56,7 +56,8 @@ Game.Memory = (function () {
     opts = opts || {};
     var parsed = Game.Model.parseWorldReply(raw);
     var rec = append(s, {
-      kind: "say", speaker: charId, text: parsed.text || "……", raw: parsed.raw || parsed.text || "",
+      // 只写入剥离元数据后的正文；raw 也保持干净，元数据原文只留在 calls 调试记录里
+      kind: "say", speaker: charId, text: parsed.text || "……", raw: parsed.text || "",
       thinking: opts.thinking,
       witnesses: opts.witnesses || [], chatId: opts.chatId || "scene", eventId: opts.eventId || null
     });
@@ -71,7 +72,7 @@ Game.Memory = (function () {
     if (!rec) return { ok: false, reason: "找不到要替换的回复" };
     if (parsed.text || parsed.raw) {
       rec.text = parsed.text || "……";
-      rec.raw = parsed.raw || parsed.text || "";
+      rec.raw = parsed.text || "";
     }
     if (thinking !== undefined) {
       if (thinking) rec.thinking = String(thinking);

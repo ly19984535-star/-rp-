@@ -630,6 +630,76 @@ Game.Debug = (function () {
     }, function () { Game.UI.toast("读取恢复备份失败"); });
   }
 
+  /* ---------- 动作系统：候选、六维分、排除原因、最近动作/信号/元数据校验 ---------- */
+
+  function score2(v) { return (Math.round((Number(v) || 0) * 100) / 100).toFixed(2); }
+  function sectionActions(s) {
+    if (!Game.Actions) return "";
+    var snap = Game.Actions.debugSnapshot(s);
+    var html = ['<div class="sec"><h4>动作系统（大世界动作池 · 调试）</h4>',
+      '<div class="mini">模型只能在注入的候选白名单里选动作并回报玩家信号；动作只记在 actionState，不改数值、witnesses、时段。当前回合：' +
+      esc((s.actionState && s.actionState.turn) || 0) + '。没有候选时会正常自由对话。</div>'];
+
+    if (!snap.length) {
+      html.push('<div class="mini">（没有角色）</div></div>');
+      return html.join("");
+    }
+
+    snap.forEach(function (item) {
+      var ev = item.evaluation;
+      var cands = ev.candidates.length
+        ? ev.candidates.map(function (c) { return c.id + "(" + score2(c.score) + ")"; }).join("、")
+        : "（无候选，正常自由回应）";
+      html.push('<div class="directive"><div class="dh"><span class="name">' + esc(item.name) + '</span>' +
+        '<span class="mini">' + (ev.present ? "在场" : "不在场") + ' · 本轮候选：' + esc(cands) + '</span></div>');
+
+      // 各动作六维分 / 最终分 / 排除原因
+      html.push('<details class="dbg-act-det"><summary class="mini">展开全部 ' + ev.trace.length + ' 个动作的评分与排除原因</summary>');
+      html.push('<div class="mini">六维列：关系 / 情境 / 性格 / 情绪 / 玩家信号 / 新鲜度；最终分=加权基础分-重复惩罚（阈值 ' +
+        esc(Game.Actions.CONFIG.minCandidateScore) + '）。</div>');
+      ev.trace.slice().sort(function (a, b) { return (b.selected ? 1 : 0) - (a.selected ? 1 : 0) || b.finalScore - a.finalScore; }).forEach(function (row) {
+        var tag = row.selected ? "已选" : (row.ok ? "通过未选" : "排除");
+        var cls = row.selected ? "ok-mark" : (row.ok ? "mini" : "bad-mark");
+        var dims = Game.Actions.DIMS.map(function (d) { return score2(row.breakdown[d]); }).join(" / ");
+        html.push('<div class="ev-row"><span class="name">' + esc(row.id) + ' · ' + esc(row.name) + '</span>' +
+          ' <span class="' + cls + '">' + tag + '</span>' +
+          '<div class="why">六维：' + esc(dims) + '　基础 ' + score2(row.baseScore) +
+          '　重复 −' + score2(row.repeatPenalty) + '　最终 ' + score2(row.finalScore) +
+          (row.reasons.length ? '　原因：' + esc(row.reasons.join("；")) : '') + '</div></div>');
+      });
+      html.push('</details>');
+
+      // 最近元数据校验
+      var lm = item.recentMeta;
+      html.push('<div class="row"><span class="k">最近元数据</span><span class="v">' +
+        (lm ? (lm.hasMeta ? "有" : "无") + " · 版本/格式" + (lm.valid ? "通过" : "未通过") +
+          (lm.chosenActionId ? " · 动作 " + esc(lm.chosenActionId) : " · 未选动作") +
+          " · 信号 " + esc(lm.signalCount || 0) +
+          (lm.error ? " · " + esc(lm.error) : "") : "（本轮之前还没有）") + '</span></div>');
+
+      // 最近动作
+      var rec = item.recent || [];
+      html.push('<div class="row"><span class="k">最近动作</span><span class="v">' + (rec.length
+        ? rec.map(function (e) {
+          return esc(e.actionId) + "[" + esc(e.status) + (e.turn != null ? "·T" + esc(e.turn) : "") +
+            (e.resolvedBy ? "·" + esc(e.resolvedBy) : "") + "]";
+        }).join("；")
+        : "（还没有）") + '</span></div>');
+
+      // 最近玩家信号（展示已衰减后的强度与原始强度/年龄）
+      var sigs = ev.signalList || [];
+      html.push('<div class="row"><span class="k">最近信号</span><span class="v">' + (sigs.length
+        ? sigs.map(function (g) {
+          return esc(g.type) + "(" + score2(g.strength) + (g.age ? "·" + g.age + "回合前" : "") + ")";
+        }).join("、")
+        : "（无）") + '</span></div>');
+      html.push('</div>');
+    });
+
+    html.push('<div class="mini" style="margin-top:6px">亲密动作发起后只记为 pending_response，等玩家下一轮明确回应：接受 → accepted，拒绝/保持距离 → rejected，没有明确回应 → cancelled；第一版不自动改好感或信任。</div></div>');
+    return html.join("");
+  }
+
   function renderInto(el) {
     var s = Game.State.get();
     el.innerHTML = [
@@ -640,6 +710,7 @@ Game.Debug = (function () {
       sectionTasks(s),
       sectionPhone(s),
       sectionMemory(s),
+      sectionActions(s),
       sectionEvents(s),
       sectionValidate(),
       sectionStatLog(s),

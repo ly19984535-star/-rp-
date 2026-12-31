@@ -819,6 +819,89 @@ async function main() {
     await evalJs("(function(){ Game.Model.call = window.__origModelCall2; Game.Scheduler.setChat(Game.State.get(), 'group'); return true; })()");
     await sleep(200);
 
+    /* ---------- B14 动作系统：流式隐藏元数据、记录干净、状态入账、调试面板区块、微信无动作块 ---------- */
+    await evalJs(`(function(){
+      var s = Game.State.get();
+      s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+      s.charStats.colleague.affection = 80; s.charStats.colleague.trust = 70;
+      Game.Scheduler.startSceneAtPlace(s);
+      Game.Scheduler.setChat(s, "private", "colleague");
+      Game.UI.openChannel("world");
+      window.__origModelCall3 = Game.Model.call;
+      Game.Model.call = async function(req, opts){
+        window.__lastActionReq = req;
+        var cands = req.actionCandidates || [];
+        window.__lastActionPick = cands.length ? cands[0].id : null;
+        var metaJson = JSON.stringify({
+          version: 1, chosenActionId: window.__lastActionPick, actionIntent: "浏览器动作测试",
+          playerSignals: [{ type: "warmth", strength: 0.7 }]
+        });
+        var full = "浏览器动作正文第一段。" + "[[SHIGUANG_META]]" + metaJson + "[[/SHIGUANG_META]]";
+        if (opts && typeof opts.onDelta === "function") {
+          opts.onDelta({ type: "content", delta: "浏览器动作正文第一段。[[SHI" });
+          await new Promise(function(r){ setTimeout(r, 700); });
+          opts.onDelta({ type: "content", delta: "GUANG_META]]" + metaJson + "[[/SHIGUANG_META]]" });
+        }
+        return { ok: true, text: full, entry: { response: { reasoning: "" } } };
+      };
+      document.getElementById("say-input").value = "浏览器动作流式测试";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("!!document.getElementById('live-content') && document.getElementById('live-content').textContent.indexOf('浏览器动作正文第一段') >= 0", 3000, "大世界动作回复流式正文");
+    const actMid = JSON.parse(await evalJs(`(function(){
+      var live = document.getElementById('live-content');
+      var dlg = document.getElementById('dialog');
+      return JSON.stringify({ live: live ? live.textContent : "", dialog: dlg ? dlg.textContent : "" });
+    })()`));
+    ok("B14 动作元数据流式分片不显示在正文（标记前缀被实时隐藏）",
+      actMid.live.indexOf("浏览器动作正文第一段") >= 0 && actMid.live.indexOf("SHI") < 0 && actMid.dialog.indexOf("SHIGUANG") < 0,
+      JSON.stringify(actMid));
+    await waitFor("!document.querySelector('#dialog .inner-drama.live') && !document.getElementById('live-content') && document.getElementById('dialog').textContent.indexOf('浏览器动作正文第一段') >= 0", 4500, "动作回复落定");
+    const actAfter = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var rec = s.log.filter(function(r){ return r.kind === "say" && r.speaker === "colleague"; }).pop();
+      return JSON.stringify({
+        lastPick: window.__lastActionPick,
+        reqHasCandBlock: window.__lastActionReq && window.__lastActionReq.messages[1].content.indexOf("【当前可考虑的行为（不是强制任务）】") >= 0,
+        dialogText: document.getElementById("dialog").textContent,
+        recText: rec ? rec.text : "", recRaw: rec ? rec.raw : "", recWitnesses: rec ? rec.witnesses : [],
+        recent: s.actionState.recent, lastMeta: s.actionState.lastMeta.colleague || null,
+        signals: s.actionState.playerSignals.colleague || []
+      });
+    })()`));
+    const actRecorded = actAfter.recent.filter(function(e){ return e.charId === "colleague"; });
+    ok("B14 带元数据回复：正文/记忆无标记，元数据校验通过且动作与玩家信号入账",
+      actAfter.reqHasCandBlock === true &&
+      actAfter.dialogText.indexOf("SHIGUANG") < 0 && actAfter.dialogText.indexOf("[[") < 0 &&
+      actAfter.recText === "浏览器动作正文第一段。" && actAfter.recRaw === "浏览器动作正文第一段。" &&
+      actAfter.lastPick && actRecorded.length === 1 && actRecorded[0].actionId === actAfter.lastPick &&
+      actRecorded[0].status === (["offer_hand","hug","attempt_kiss","confess_feelings"].indexOf(actAfter.lastPick) >= 0 ? "pending_response" : "initiated") &&
+      actAfter.lastMeta && actAfter.lastMeta.valid === true && actAfter.lastMeta.chosenActionId === actAfter.lastPick &&
+      actAfter.signals.some(function(g){ return g.type === "warmth"; }) &&
+      JSON.stringify(actAfter.recWitnesses) === JSON.stringify(["colleague"]),
+      JSON.stringify(actAfter));
+
+    const phoneNoAction = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var chat = Game.Phone.privateChatFor(s, "colleague") || Game.Phone.createPrivate(s, "colleague").chat;
+      var req = Game.Model.buildPhoneRequest(s, Game.State.charById("colleague"), chat, "微信里问一句");
+      var txt = req.messages[1].content;
+      return JSON.stringify({ hasCandidates: txt.indexOf("当前可考虑的行为") >= 0, hasMeta: txt.indexOf("SHIGUANG_META") >= 0 });
+    })()`));
+    ok("B14 微信私聊请求不含动作候选与元数据协议", phoneNoAction.hasCandidates === false && phoneNoAction.hasMeta === false, JSON.stringify(phoneNoAction));
+
+    await evalJs("Game.UI.closeSheet(); document.getElementById('btn-debug').click(); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('动作系统（大世界动作池 · 调试）') >= 0", 4000, "调试面板动作系统区块");
+    const dbgAct = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B14 调试面板有动作系统区块：候选/六维/排除原因/最近动作/信号/元数据校验",
+      dbgAct.indexOf("动作系统（大世界动作池 · 调试）") >= 0 &&
+      dbgAct.indexOf("本轮候选") >= 0 && dbgAct.indexOf("六维：") >= 0 &&
+      dbgAct.indexOf("最近动作") >= 0 && dbgAct.indexOf("最近信号") >= 0 && dbgAct.indexOf("最近元数据") >= 0,
+      dbgAct.slice(dbgAct.indexOf("动作系统（大世界动作池 · 调试）"), dbgAct.indexOf("动作系统（大世界动作池 · 调试）") + 260));
+    await evalJs("Game.UI.closeSheet(); Game.Model.call = window.__origModelCall3; Game.Scheduler.setChat(Game.State.get(), 'group'); true");
+    await sleep(150);
+
     /* ---------- B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像 ---------- */
     await evalJs(`(function(){
       window.confirm = function(){ return true; };
