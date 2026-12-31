@@ -779,7 +779,7 @@ Game.Scheduler = (function () {
     return { ok: true };
   }
 
-  /* 结束本场：只结算这一场 → 出摘要草稿 → 还有下一场就接上，没有就推进时段 */
+  /* 结束本场：只结算这一场 → 还有下一场就接上，没有就推进时段 */
   function endScene(s) {
     var now = Date.now();
     if (now - (s.lastEndAt || 0) < 400) return { ok: false, reason: "刚结算过，缓一下再点" };
@@ -800,12 +800,6 @@ Game.Scheduler = (function () {
     var charStatsBefore = copyCharStats(s.charStats);
     var settled = settleActive(s);
 
-    // 摘要素材：这一场说过的话 + 事件留下的旁白（不含上一场的摘要，免得套娃）
-    // 每条都带着"当时谁听得到"（witnesses），下面会按听得到的人分组，各写各的、各记各的
-    var rawLines = Game.Memory.sceneEntries(s)
-      .filter(function (r) { return r.kind === "say" || r.kind === "narrator"; });
-    var groups = buildSummaryGroups(rawLines, meta.witnesses);
-
     s.lastSettle = {
       at: "第" + meta.day + "天" + meta.slotName + " · " + meta.placeName,
       event: evNow ? evNow.id : null,
@@ -813,17 +807,6 @@ Game.Scheduler = (function () {
       stats: diffStats(statsBefore, s.playerStats),
       charStats: diffCharStats(charStatsBefore, s.charStats),
       turns: meta.turns
-    };
-
-    s.summaryDraft = {
-      day: meta.day,
-      slot: meta.slot,
-      place: meta.place,
-      slotName: meta.slotName,
-      placeName: meta.placeName,
-      turns: meta.turns,
-      eventId: evNow ? evNow.id : null,
-      groups: groups
     };
 
     // 下一场：队列里还有就接着演；演完就推进时段（duration 会连跳两格）
@@ -839,188 +822,9 @@ Game.Scheduler = (function () {
       ok: true,
       settled: settled,
       lastSettle: s.lastSettle,
-      draft: s.summaryDraft,
       next: next ? { id: next.id, title: evTitle(next) } : null,
       advanced: advanced
     };
-  }
-
-  /* ---------- 本场摘要（按听得到的人分组：各写各的、各记各的） ---------- */
-
-  function clip(str, n) {
-    str = String(str || "").replace(/\s+/g, " ").trim();
-    return str.length > n ? str.slice(0, n) + "…" : str;
-  }
-
-  function audienceKey(ids) {
-    return (ids || []).slice().sort().join("|");
-  }
-
-  /* 把这一场的记录按 witnesses 分组：
-   *   witnesses 恰好相等的一组（全体在场一组、私下对同事一组、私下对店主一组……）
-   *   每组只用本组听得到的行去生成摘要，保存时也只记给本组的人
-   *   什么都没有时给一组空行（witnesses=当时在场的人），保留"没说话也能存摘要"的行为
-   */
-  function buildSummaryGroups(rawLines, presentIds) {
-    var map = {}, order = [];
-    (rawLines || []).forEach(function (r) {
-      var w = (r.witnesses || []).slice().sort();
-      var k = audienceKey(w);
-      if (!map[k]) {
-        map[k] = { key: k, witnesses: w.slice(), lines: [] };
-        order.push(k);
-      }
-      map[k].lines.push({
-        seq: r.seq,
-        kind: r.kind,
-        speaker: r.speaker || null,
-        who: r.kind === "say" ? Game.Memory.whoOf(r) : "",
-        text: r.text
-      });
-    });
-    var groups = order.map(function (k) { return map[k]; });
-    if (!groups.length) {
-      var w0 = (presentIds || []).slice().sort();
-      groups = [{ key: audienceKey(w0), witnesses: w0, lines: [] }];
-    }
-    // 能看到的人越多排越前：全体在场的排第一
-    groups.sort(function (a, b) {
-      if (b.witnesses.length !== a.witnesses.length) return b.witnesses.length - a.witnesses.length;
-      return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0);
-    });
-    groups.forEach(function (g) { g.text = ""; g.error = ""; g.local = false; });
-    return groups;
-  }
-
-  function groupWho(g) {
-    return (g.witnesses && g.witnesses.length)
-      ? g.witnesses.map(function (id) { return Game.State.charName(id); }).join("、")
-      : "只有你";
-  }
-
-  function localSummary(d, g) {
-    var lines = g.lines || [];
-    var said = lines.filter(function (l) { return l.kind === "say"; }).slice(-3);
-    var acts = lines.filter(function (l) { return l.kind === "narrator"; }).slice(-1);
-
-    if (!said.length && !acts.length) {
-      return "第" + d.day + "天" + d.slotName + "，在" + d.placeName + "待了一会儿，没说什么话。";
-    }
-
-    var parts = said.map(function (l) { return l.who + "说「" + clip(l.text, 24) + "」"; });
-    if (!parts.length && acts.length) parts.push(clip(acts[0].text, 40));
-    return "在" + d.placeName + "，" + parts.join("；") + "。";
-  }
-
-  function summaryPrompt(d, g) {
-    var body = (g.lines || []).map(function (l) {
-      return l.kind === "say" ? l.who + "：" + l.text : "（旁白）" + l.text;
-    }).join("\n");
-
-    return {
-      kind: "summary",
-      to: "__summary__",
-      toName: "本场摘要 · " + groupWho(g),
-      audience: (g.witnesses || []).slice(),
-      chatId: "scene",
-      eventId: d.eventId || null,
-      messages: [
-        {
-          role: "system",
-          content: [
-            "你在给一段对话写流水账摘要。",
-            "只写两样东西：谁说了什么（可以概括，不要逐字抄）、谁做了什么看得见的动作。",
-            "不写任何人的心理活动、猜测、评价，不写“他好像”“似乎在暗示”。",
-            "不用第二人称。两到三句，不超过 70 个字。"
-          ].join("\n")
-        },
-        {
-          role: "user",
-          content: "时间：" + d.day + "天" + d.slotName + "　地点：" + d.placeName +
-            "\n能看到这份摘要的人：" + groupWho(g) +
-            "\n\n只有这些人听得到的对话记录：\n" + (body || "（几乎没有说话）") +
-            "\n\n请写这段的摘要。"
-        }
-      ]
-    };
-  }
-
-  // 给草稿里每一组生成摘要（已有的会重新生成）
-  async function draftSummary(s) {
-    var d = s.summaryDraft;
-    if (!d) return { ok: false, error: "没有待生成的摘要" };
-    if (!Array.isArray(d.groups)) d.groups = buildSummaryGroups([], []);
-
-    for (var i = 0; i < d.groups.length; i++) {
-      var g = d.groups[i];
-      var hasSay = (g.lines || []).some(function (l) { return l.kind === "say"; });
-      g.error = "";
-      if (!hasSay || (s.settings && s.settings.mock)) {
-        g.text = localSummary(d, g);
-        g.local = true;
-      } else {
-        var res = await Game.Model.call(summaryPrompt(d, g));
-        if (res.ok) {
-          g.text = res.text;
-          g.local = false;
-        } else {
-          g.text = localSummary(d, g);
-          g.error = res.error || "生成失败";
-          g.local = true;
-        }
-      }
-    }
-    Game.State.save();
-    return { ok: true, groups: d.groups, text: d.groups.length === 1 ? d.groups[0].text : "", draft: d };
-  }
-
-  /* 保存摘要：texts 是按分组顺序的数组（每份都对应一组的 witnesses）。
-   * 只有听得到的人会拿到这条记录——witnesses 就是证据。 */
-  function saveSummary(s, texts) {
-    var d = s.summaryDraft;
-    if (!d) return { ok: false, reason: "没有待保存的摘要" };
-    var groups = Array.isArray(d.groups) ? d.groups : [];
-    if (!groups.length) return { ok: false, reason: "没有待保存的摘要" };
-
-    var arr;
-    if (typeof texts === "string") arr = [texts];
-    else if (Array.isArray(texts)) arr = texts.slice();
-    else arr = groups.map(function (g) { return g.text; });
-    arr = arr.map(function (t) { return String(t == null ? "" : t).trim(); });
-
-    for (var i = 0; i < groups.length; i++) {
-      if (!arr[i]) {
-        return { ok: false, reason: "每一份摘要都不能是空的（第 " + (i + 1) + " 份空着；不要的话可以整场丢弃）" };
-      }
-    }
-
-    var cur = { day: s.day, slotIndex: s.slotIndex, place: s.place };
-    s.day = d.day;
-    s.slotIndex = d.slot;
-    s.place = d.place;
-    var seqs = [];
-    for (var j = 0; j < groups.length; j++) {
-      var rec = Game.Memory.append(s, {
-        kind: "summary",
-        text: arr[j],
-        witnesses: groups[j].witnesses,
-        chatId: "scene",
-        eventId: d.eventId || null
-      });
-      seqs.push(rec.seq);
-    }
-    s.day = cur.day;
-    s.slotIndex = cur.slotIndex;
-    s.place = cur.place;
-
-    s.summaryDraft = null;
-    Game.State.save();
-    return { ok: true, seq: seqs[seqs.length - 1], seqs: seqs };
-  }
-
-  function discardSummary(s) {
-    s.summaryDraft = null;
-    Game.State.save();
   }
 
   /* ---------- 谁说话（由代码决定，不由模型决定） ---------- */
@@ -1350,9 +1154,6 @@ Game.Scheduler = (function () {
     mustNotFor: mustNotFor,
     participantsFor: participantsFor,
     primaryEvent: primaryEvent,
-    draftSummary: draftSummary,
-    saveSummary: saveSummary,
-    discardSummary: discardSummary,
     validate: validate,
     cmpText: cmpText,
     statName: statName

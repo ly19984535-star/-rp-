@@ -9,13 +9,13 @@
  * 不加载 ui/debug/main（它们要 DOM），只测规则与数据。
  *
  * 覆盖阶段一的验收：
- *   T1  晚上三人在场，私下跟同事说暗号 → 群聊 → 结束本场保存摘要 → 之后发给店主的
- *       任何请求（对话 / 给他的摘要 / 他的记忆压缩）里都搜不到暗号
+ *   T1  晚上三人在场，私下跟同事说暗号 → 群聊 → 结束本场（不再生成摘要） → 之后发给店主的
+ *       任何请求（对话 / 记忆压缩）里都搜不到暗号
  *   T2  “你刚听到的”只放本场、每句带时间地点；更早的进长期记忆
  *   T3  长期记忆超过 12 条：按角色压缩成摘要，原始记录不删
  *   T4  旧存档（localStorage v1）自动迁移成 v2，旧原文保留
  *   T5  保存失败会报错、重试后恢复
- *   T6  每次模型调用都记录完整请求和回复（含摘要/压缩），不含密钥，只留最近 30 条
+ *   T6  每次模型调用都记录完整请求和回复（对话/连接测试），不含密钥，只留最近 30 条
  *
  * 覆盖阶段三（界面重构：频道列表 + 微信私聊 + 任务/邀约）的验收：
  *   T7  微信私聊互相隔离：和同事的私聊只有同事记得（带来源标注），店主侧任何请求里都没有；反之亦然
@@ -68,14 +68,7 @@ function makeFetch() {
     const user = (body.messages && body.messages[body.messages.length - 1] && body.messages[body.messages.length - 1].content) || "";
     let reply;
 
-    if (/流水账摘要/.test(sys)) {
-      // 模拟“概括”：把素材里的前几行抄进摘要 —— 如果素材里有暗号，摘要里就会有暗号
-      const m = user.split("只有这些人听得到的对话记录：")[1] || user;
-      const lines = m.split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l && !l.startsWith("请写") && !l.startsWith("（"));
-      reply = "摘要：" + lines.slice(0, 3).map((l) => l.slice(0, 28)).join("；");
-    } else if (/整理他早先的记忆/.test(sys)) {
+    if (/整理他早先的记忆/.test(sys)) {
       const recs = user.split("只有这个角色知道）：\n")[1] || user;
       reply = "【压缩】" + recs.replace(/\s+/g, " ").slice(0, 80);
     } else {
@@ -168,7 +161,7 @@ async function main() {
   console.log("自动测试（阶段一 + 阶段三）\n");
 
   /* ---------- T1 主验收 ---------- */
-  await test("T1 验收：私下告诉同事暗号 → 群聊 → 结束本场保存摘要 → 之后发给店主的任何请求都搜不到暗号", async () => {
+  await test("T1 验收：私下告诉同事暗号 → 群聊 → 结束本场不再生成摘要 → 之后发给店主的任何请求都搜不到暗号", async () => {
     const env = createEnv();
     const { G, D } = env;
     D.events.length = 0;   // 本用例只测自由场，不跑剧情事件
@@ -194,37 +187,23 @@ async function main() {
     r = await G.Scheduler.say(s, "今晚先到这儿，明天见。");
     assert.strictEqual(r.ok, true, "群聊应成功：" + (r.error || ""));
 
-    // 3) 结束本场 → 摘要草稿按“听得到的人”分组
+    // 3) 结束本场 → 不再生成摘要草稿、不调模型、不写 summary 记录；原话直接留在流水账里
+    const callsBeforeEnd = s.calls.length;
     const endRes = G.Scheduler.endScene(s);
     assert.strictEqual(endRes.ok, true);
-    const d = s.summaryDraft;
-    assert.ok(d && Array.isArray(d.groups), "摘要草稿应有 groups");
-    assert.strictEqual(d.groups.length, 2, "应分成 2 组：全体在场 / 只有同事");
-    assert.deepStrictEqual(J(d.groups[0].witnesses).sort(), ["colleague", "shopkeeper"], "第一组是全体在场");
-    assert.deepStrictEqual(J(d.groups[1].witnesses), ["colleague"], "第二组是只有同事");
-
-    const gPublic = d.groups[0], gPrivate = d.groups[1];
-    assert.ok(!JSON.stringify(gPublic.lines).includes(SECRET), "全体在场那一组的素材里不能有暗号");
-    assert.ok(JSON.stringify(gPrivate.lines).includes(SECRET), "只有同事那一组的素材里应该有暗号");
-
-    // 4) 生成草稿：假模型会照抄素材 → 公开组不含暗号、私下组含暗号
-    const dr = await G.Scheduler.draftSummary(s);
-    assert.strictEqual(dr.ok, true);
-    assert.ok(!gPublic.text.includes(SECRET), "全体在场的摘要草稿里不能有暗号");
-    assert.ok(gPrivate.text.includes(SECRET), "只给同事的摘要草稿应包含暗号");
-
-    // 5) 保存摘要
-    const saved = G.Scheduler.saveSummary(s, d.groups.map((g) => g.text));
-    assert.strictEqual(saved.ok, true, "保存摘要应成功：" + (saved.reason || ""));
-    assert.strictEqual(s.summaryDraft, null);
-
+    assert.ok(!("draft" in endRes), "结束本场不应再返回摘要草稿");
+    assert.ok(!s.summaryDraft, "不应再生成 summaryDraft");
+    assert.strictEqual(s.calls.length, callsBeforeEnd, "结束本场本身不应新增模型调用");
     const sums = s.log.filter((x) => x.kind === "summary");
-    const pubRec = sums.filter((x) => x.witnesses.length === 2)[0];
-    const privRec = sums.filter((x) => x.witnesses.length === 1 && x.witnesses[0] === "colleague")[0];
-    assert.ok(pubRec, "应有一条记给全体在场的摘要记录");
-    assert.ok(privRec, "应有一条只记给同事的摘要记录");
-    assert.ok(!pubRec.text.includes(SECRET) && !pubRec.text.includes("蓝鲸"), "记给店主看得到的摘要里不能有暗号");
-    assert.ok(privRec.text.includes(SECRET), "只给同事的摘要里应该有暗号");
+    assert.strictEqual(sums.length, 0, "不应再写入本场摘要记录");
+
+    // 原话已经进记忆，并各自带着当时听得到的人
+    const secretRecs = s.log.filter((x) => x.kind === "say" && x.text.includes(SECRET));
+    assert.strictEqual(secretRecs.length, 1, "暗号原话应保留在流水账里");
+    assert.deepStrictEqual(J(secretRecs[0].witnesses), ["colleague"], "暗号只记给当时在场的同事");
+    const groupRecs = s.log.filter((x) => x.kind === "say" && x.text.includes("明天见"));
+    assert.ok(groupRecs.length === 1 && groupRecs[0].witnesses.includes("shopkeeper"), "群聊原话应记给全体在场的人");
+
     assert.ok(s.log.every((x) => typeof x.chatId === "string" && x.chatId.length > 0), "每条流水账都要带 chatId");
 
     // 6) 之后：转到第 2 天午 · 咖啡店（只有店主在场），再跟店主说话
@@ -251,7 +230,7 @@ async function main() {
     // ---- 断言：发给店主侧的任何调用都搜不到暗号 ----
     const toShop = s.calls.filter((c) => (c.audience || []).includes("shopkeeper"));
     assert.ok(toShop.some((c) => c.kind === "chat"), "应记录过发给店主的对话调用");
-    assert.ok(toShop.some((c) => c.kind === "summary"), "应记录过给店主看的摘要调用");
+    assert.ok(!toShop.some((c) => c.kind === "summary"), "不应再产生本场摘要调用");
     assert.ok(toShop.some((c) => c.kind === "memory"), "应记录过给店主的记忆压缩调用");
 
     for (const c of toShop) {
@@ -269,11 +248,10 @@ async function main() {
       const sys = (msgs[0] && msgs[0].content) || "";
       const usr = (msgs[msgs.length - 1] && msgs[msgs.length - 1].content) || "";
       if (sys.includes("你在扮演「店主·周」")) return true;
-      if (/流水账摘要/.test(sys) && usr.includes("店主·周")) return true;
       if (/整理他早先的记忆/.test(sys) && usr.includes("角色：店主·周")) return true;
       return false;
     });
-    assert.ok(shopBodies.length >= 3, "假接口应至少收到 3 次店主侧请求（实际 " + shopBodies.length + "）");
+    assert.ok(shopBodies.length >= 2, "假接口应至少收到 2 次店主侧请求（对话 / 记忆压缩），实际 " + shopBodies.length);
     shopBodies.forEach((x, i) => {
       assert.ok(!x.bodyText.includes(SECRET) && !x.bodyText.includes("蓝鲸"),
         "假接口收到的第 " + (i + 1) + " 个店主侧请求里出现了暗号");
@@ -465,9 +443,9 @@ async function main() {
     assert.ok(!("requests" in s), "旧 requests 字段应移除");
     assert.ok(s.memoryDigest && typeof s.memoryDigest === "object");
     assert.ok(Array.isArray(s.chats));
-    assert.ok(s.summaryDraft && Array.isArray(s.summaryDraft.groups) && s.summaryDraft.groups.length === 1, "旧单份草稿应包成一组");
-    assert.deepStrictEqual(J(s.summaryDraft.groups[0].witnesses), ["colleague"]);
-    assert.strictEqual(s.summaryDraft.groups[0].text, "旧草稿");
+    assert.ok(!s.summaryDraft, "旧草稿在迁移时应被清理，不再弹窗");
+    assert.ok(!("summaryDraft" in s), "废弃的 summaryDraft 字段应移除");
+    assert.strictEqual(s.log.filter((r) => r.kind === "summary").length, 1, "旧存档里已有的摘要记录应原样保留");
 
     await env.G.State.flush();
     assert.strictEqual(env.ls.getItem("textgame.save.v1"), oldRaw, "旧原文必须原样保留（不删不改）");
@@ -566,7 +544,7 @@ async function main() {
     assert.strictEqual(exp.settings.apiKey, "");
     assert.ok(!JSON.stringify(exp).includes("sk-test-KEY-9f3a-SECRET"));
 
-    // 摘要 / 压缩 / 连接测试的调用同样记录
+    // 连接测试的调用同样记录
     s.calls = [];
     s.day = 1; s.slotIndex = 2; s.place = "cafe";
     G.Scheduler.startSceneAtPlace(s);
@@ -575,12 +553,11 @@ async function main() {
     assert.strictEqual(r.ok, true);
     const e = G.Scheduler.endScene(s);
     assert.strictEqual(e.ok, true);
-    await G.Scheduler.draftSummary(s);
     await G.Model.ping();
     const kinds = s.calls.map((x) => x.kind);
     assert.ok(kinds.includes("chat"), "应有 chat 调用");
-    assert.ok(kinds.includes("summary"), "应有 summary 调用");
     assert.ok(kinds.includes("ping"), "应有 ping 调用");
+    assert.ok(!kinds.includes("summary"), "结束本场不应再产生 summary 调用");
     for (const x of s.calls) {
       assert.ok(x.request && Array.isArray(x.request.messages) && x.request.messages.length >= 2, "调用 #" + x.n + " 要有完整请求");
       assert.ok(x.response && typeof x.response === "object", "调用 #" + x.n + " 要有完整回复");
@@ -670,17 +647,13 @@ async function main() {
     assert.ok(ssp.includes("〔私聊（和店主·周）〕"), "店主的来源标注应是和店主自己的私聊");
     assert.ok(!ssp.includes(SA) && !ssp.includes("蓝鲸"), "店主的大世界请求里不能出现同事私聊的暗号");
 
-    // 结束本场 → 摘要按听得到的人分组 → 生成并保存
+    // 结束本场 → 不再生成摘要；本场公开对话的原话留在流水账里，私聊暗号不能混进来
     const endRes = G.Scheduler.endScene(s);
     assert.strictEqual(endRes.ok, true);
-    const d = s.summaryDraft;
-    assert.ok(d && Array.isArray(d.groups), "摘要草稿应有 groups");
-    // 本场所有人都在场，说的都是公开的话：素材里不应出现任何私聊暗号
-    assert.ok(!JSON.stringify(d.groups).includes(SA) && !JSON.stringify(d.groups).includes(SB), "本场摘要素材不能混进私聊内容");
-    const dr = await G.Scheduler.draftSummary(s);
-    assert.strictEqual(dr.ok, true, dr.reason || "");
-    const saved = G.Scheduler.saveSummary(s, d.groups.map((g) => g.text));
-    assert.strictEqual(saved.ok, true, saved.reason || "");
+    assert.ok(!s.summaryDraft, "不应再生成摘要草稿");
+    assert.strictEqual(s.log.filter((r) => r.kind === "summary").length, 0, "不应再写入本场摘要记录");
+    const sceneRecs = s.log.filter((r) => r.kind === "say" && r.chatId === "scene");
+    assert.ok(!JSON.stringify(sceneRecs).includes(SA) && !JSON.stringify(sceneRecs).includes(SB), "大世界原文不应混进私聊内容");
 
     // 给店主塞旧记录触发压缩（会调用模型）
     for (let i = 1; i <= 15; i++) {
@@ -693,7 +666,7 @@ async function main() {
     // 店主侧的任何调用（对话 / 摘要 / 压缩）都搜不到同事私聊的暗号
     const toShop = s.calls.filter((c) => (c.audience || []).includes("shopkeeper"));
     assert.ok(toShop.some((c) => c.kind === "chat"), "应记录过发给店主的对话调用");
-    assert.ok(toShop.some((c) => c.kind === "summary"), "应记录过给店主看的摘要调用");
+    assert.ok(!toShop.some((c) => c.kind === "summary"), "不应再产生本场摘要调用");
     assert.ok(toShop.some((c) => c.kind === "memory"), "应记录过给店主的记忆压缩调用");
     for (const c of toShop) {
       const txt = G.Model.payloadText(c);
@@ -704,11 +677,10 @@ async function main() {
       const sys = (msgs[0] && msgs[0].content) || "";
       const usr = (msgs[msgs.length - 1] && msgs[msgs.length - 1].content) || "";
       if (sys.includes("你在扮演「店主·周」")) return true;
-      if (/流水账摘要/.test(sys) && usr.includes("店主·周")) return true;
       if (/整理他早先的记忆/.test(sys) && usr.includes("角色：店主·周")) return true;
       return false;
     });
-    assert.ok(shopBodies.length >= 3, "假接口应收到过店主侧请求（对话 / 摘要 / 压缩），实际 " + shopBodies.length);
+    assert.ok(shopBodies.length >= 2, "假接口应收到过店主侧请求（对话 / 记忆压缩），实际 " + shopBodies.length);
     shopBodies.forEach((x, i) => {
       assert.ok(!x.bodyText.includes(SA) && !x.bodyText.includes("蓝鲸"), "假接口收到的第 " + (i + 1) + " 个店主侧请求里出现了同事私聊的暗号");
     });
@@ -1191,7 +1163,7 @@ async function main() {
       ],
       statLog: [], calls: [], memoryDigest: {}, chatsUnread: null,
       settings: { mock: true, endpoint: "", model: "", apiKey: "sk-old", maxTokens: 800, phoneMaxReplies: 2 },
-      lastEndAt: 0, lastSettle: null, lastSkip: null, summaryDraft: null, seq: 4, seed: 7
+      lastEndAt: 0, lastSettle: null, lastSkip: null, seq: 4, seed: 7
     };
     env.ls.setItem("textgame.save.v2", JSON.stringify(old));
     await env.G.State.load();
@@ -1631,8 +1603,8 @@ async function main() {
     await G.State.flush();
   });
 
-  /* ---------- T16 记忆时间顺序：统一时间线 / 本场记录 / 摘要排序 ---------- */
-  await test("T16 大世界本场记录包含旁白/台词/内心并按序号排列；微信时间线交错排序；摘要按覆盖范围排序", async () => {
+  /* ---------- T16 记忆时间顺序：统一时间线 / 本场记录 / 压缩摘要排序 ---------- */
+  await test("T16 大世界本场记录包含旁白/台词/内心并按序号排列；微信时间线交错排序；压缩摘要按覆盖范围排序", async () => {
     const env = createEnv();
     const { G, D } = env;
     D.events.length = 0;
@@ -2400,6 +2372,122 @@ async function main() {
     assert.doesNotThrow(function () {
       env2.G.Model.buildRequest(s2, env2.G.State.charById("colleague"), null, "你好");
     }, "构建请求不抛错");
+  });
+
+  await test("T27 重开只回滚游戏内容：保留模型配置、角色卡（含世界书）和头像；清空数值/记忆/聊天/任务等进度", async () => {
+    const env = createEnv();
+    const { G } = env;
+    await G.State.load();
+    const s = G.State.get();
+    realSettings(G, s);
+    s.settings.mock = false;
+    s.settings.model = "keep-this-model";
+    s.settings.apiKey = "sk-keep-this-key";
+    s.settings.temperature = 0.42;
+    s.settings.worldMaxTokens = 1234;
+    s.settings.stream = false;
+
+    // 改过内置角色卡：加人设、加世界书
+    const colCard = env.G.CCard.normalize(G.State.baseChar("colleague"));
+    colCard.data.name = "林岸·改";
+    colCard.data.description = "改过的角色人设";
+    colCard.data.character_book = { name: "旧楼世界书", entries: [{ keys: ["旧楼"], content: "雨夜的旧楼规则" }] };
+    const impBuiltin = G.State.importCharCard(colCard, { targetId: "colleague" });
+    assert.strictEqual(impBuiltin.ok, true, impBuiltin.reason || "");
+
+    // 导入新角色卡（同样带世界书）
+    const customCard = {
+      spec: "chara_card_v2", spec_version: "2.0",
+      data: {
+        name: "新客·阿澈", description: "导入角色的人设",
+        character_book: { name: "钟楼世界书", entries: [{ keys: ["钟声"], content: "午夜会响十三下" }] },
+        extensions: {}
+      }
+    };
+    const impCustom = G.State.importCharCard(customCard, {});
+    assert.strictEqual(impCustom.ok, true, impCustom.reason || "");
+    const customId = impCustom.id;
+
+    // 自定义头像
+    const avatar = "data:image/png;base64,AAAA";
+    assert.strictEqual(G.State.setCharAvatar("colleague", avatar).ok, true);
+    const colCardBefore = JSON.stringify(G.State.exportCharCard("colleague"));
+    const customCardBefore = JSON.stringify(G.State.exportCharCard(customId));
+    const charSeqBefore = s.charSeq;
+
+    // 弄脏这一局的进度、记忆、聊天、任务、压缩和调用记录
+    s.bootstrapped = true;
+    s.day = 4; s.slotIndex = 2; s.place = "cafe";
+    s.playerStats.stamina = 1;
+    s.charStats.colleague.affection = 99;
+    s.flags.oldFlag = true;
+    s.firedOnce.oldEvent = true;
+    s.firedAt.oldEvent = "D4E";
+    s.outcome.oldEvent = "done";
+    s.crossed.oldCross = true;
+    s.pendingCross.oldCross = "oldEvent";
+    s.actionUsed = true;
+    G.Memory.append(s, { kind: "say", speaker: "player", text: "旧局里的角色记忆", witnesses: ["colleague"] });
+    const chat = G.Phone.createPrivate(s, "colleague").chat;
+    G.Memory.append(s, { kind: "say", speaker: "player", text: "旧局微信聊天", witnesses: ["colleague"], chatId: chat.id });
+    s.tasks.push({ id: "oldTask", title: "旧任务", desc: "", from: "system", status: "open", createdAbs: 1, deadlineAbs: null, data: {} });
+    s.taskSeq = 1;
+    s.memoryDigest.colleague = { blocks: [{ id: "b1", fromSeq: 1, toSeq: 1, text: "旧压缩记忆" }] };
+    s.calls = [{ n: 1, kind: "chat", request: { messages: [] }, response: { ok: true, text: "旧调用" } }];
+    s.seq = 77;
+
+    const rst = G.State.reset();
+    assert.strictEqual(rst, G.State.get());
+
+    // 应该保留
+    assert.strictEqual(rst.settings.endpoint, "http://fake.local/v1", "接口地址应保留");
+    assert.strictEqual(rst.settings.model, "keep-this-model", "模型名应保留");
+    assert.strictEqual(rst.settings.apiKey, "sk-keep-this-key", "密钥应保留");
+    assert.strictEqual(rst.settings.mock, false, "模拟/真实模式应保留");
+    assert.strictEqual(rst.settings.temperature, 0.42, "采样参数应保留");
+    assert.strictEqual(rst.settings.worldMaxTokens, 1234, "回复长度参数应保留");
+    assert.strictEqual(rst.settings.stream, false, "流式开关应保留");
+    assert.strictEqual(JSON.stringify(G.State.exportCharCard("colleague")), colCardBefore, "改过的内置角色卡应原样保留");
+    assert.strictEqual(G.State.charById("colleague").data.character_book.entries[0].content, "雨夜的旧楼规则", "角色卡世界书应保留");
+    assert.strictEqual(JSON.stringify(G.State.exportCharCard(customId)), customCardBefore, "导入的角色卡应原样保留");
+    assert.strictEqual(G.State.charById(customId).data.character_book.entries[0].content, "午夜会响十三下", "导入角色的世界书应保留");
+    assert.strictEqual(rst.charAvatars.colleague, avatar, "自定义头像应保留");
+    assert.strictEqual(rst.charSeq, charSeqBefore, "角色 id 计数应保留，避免再导入时冲突");
+
+    // 应该回到开局
+    assert.strictEqual(rst.bootstrapped, false);
+    assert.strictEqual(rst.day, 1);
+    assert.strictEqual(rst.slotIndex, 0);
+    assert.strictEqual(rst.place, "home");
+    assert.deepStrictEqual(J(rst.playerStats), J(G.State.fresh().playerStats), "玩家状态回到初始值");
+    assert.strictEqual(rst.charStats.colleague.affection, G.State.fresh().charStats.colleague.affection, "角色好感回到初始值");
+    assert.ok(rst.charStats[customId], "导入角色重开后仍有默认角色数值");
+    assert.strictEqual(rst.flags.oldFlag, undefined);
+    assert.strictEqual(rst.firedOnce.oldEvent, undefined);
+    assert.strictEqual(rst.firedAt.oldEvent, undefined);
+    assert.strictEqual(rst.outcome.oldEvent, undefined);
+    assert.strictEqual(rst.crossed.oldCross, undefined);
+    assert.strictEqual(rst.pendingCross.oldCross, undefined);
+    assert.strictEqual(rst.actionUsed, false);
+    assert.strictEqual(rst.log.length, 0, "流水账与角色记忆应清空");
+    assert.strictEqual(rst.chats.length, 0, "微信聊天记录应清空");
+    assert.strictEqual(rst.chatSeq, 0);
+    assert.strictEqual(rst.tasks.length, 0, "任务应清空");
+    assert.strictEqual(rst.taskSeq, 0);
+    assert.deepStrictEqual(J(rst.memoryDigest), {}, "长期记忆压缩块应清空");
+    assert.strictEqual(rst.calls.length, 0, "调用记录应清空");
+    assert.strictEqual(rst.seq, 0);
+    assert.strictEqual(rst.scene.turns, 0);
+
+    await G.State.flush();
+    const env2 = createEnv();
+    env2.ls.setItem("textgame.save.v2", env.ls.getItem("textgame.save.v2"));
+    const s2 = await env2.G.State.load();
+    assert.strictEqual(s2.settings.apiKey, "sk-keep-this-key", "重开后的存档仍带着 API 配置");
+    assert.strictEqual(env2.G.State.charById("colleague").data.character_book.entries[0].content, "雨夜的旧楼规则", "重开后的存档仍带着角色卡世界书");
+    assert.strictEqual(env2.G.State.charById(customId).data.name, "新客·阿澈");
+    assert.strictEqual(s2.log.length, 0, "重开后存档里没有旧局记忆");
+    assert.strictEqual(s2.chats.length, 0, "重开后存档里没有旧聊天");
   });
 
   /* ---------- 汇总 ---------- */

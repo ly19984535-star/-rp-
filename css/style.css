@@ -338,7 +338,7 @@ body {
   font-style: normal;
 }
 
-/* 本场摘要：与旁白区分，像一张便签 */
+/* 旧版摘要：兼容旧存档记录，与旁白区分，像一张便签 */
 .msg.summary .who { color: #7fbf9a; }
 
 .msg.summary .body {

@@ -10,11 +10,12 @@
  * 它检查：
  *   B1 双击打开（file://）能正常启动；存档走 IndexedDB，没有报错
  *   B2 旧的 localStorage v1 存档自动迁移到 IndexedDB，旧原文保留、备份存在
- *   B3 大世界走一遍：晚上咖啡店 私下告诉同事 → 对在场所有人说 → 结束本场 → 摘要弹窗出现两份（分组）
- *      → 改一份 → 保存 → 流水账里有两条摘要、witnesses 各是各的
+ *   B3 大世界走一遍：晚上咖啡店 私下告诉同事 → 对在场所有人说 → 结束本场 → 不再弹摘要、不写摘要记录
+ *      → 原话直接留在流水账里，witnesses 各是各的
  *   B4 调试面板：模型调用有筛选 chips、可筛选、每条有完整请求体
  *   B5 保存失败横幅：写失败时出现、重试成功后消失
  *   B6 页面全程没有未捕获的运行时错误；测试事件默认关闭
+ *   B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像
  *   B7 新界面：上半地图热点+场景插画+场景信息；下半频道列表（大世界 + 每个角色一个微信私聊）
  *      → 私聊发消息（只有台词，对方必回）→ 未读红点打开清零 → 删窗口（记忆保留）→ 连记忆一起删
  *      → 调试面板微信私聊 / 任务（骨架）区块；全程不推时段不改数值
@@ -213,12 +214,12 @@ async function main() {
     }
     await evalJs("Game.State.flush()");
 
-    /* ---------- B3 界面走一遍：私下告诉同事 → 群聊 → 结束本场 → 分组摘要 → 保存 ---------- */
+    /* ---------- B3 界面走一遍：私下告诉同事 → 群聊 → 结束本场（不再生成/保存摘要） ---------- */
     await evalJs(`(function(){
       var s = Game.State.get();
       s.settings.mock = true;
       s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
-      s.log = []; s.seq = 0; s.calls = []; s.active = []; s.queue = []; s.summaryDraft = null;
+      s.log = []; s.seq = 0; s.calls = []; s.active = []; s.queue = [];
       Game.Scheduler.startSceneAtPlace(s);
       Game.UI.refreshAll();
       return true;
@@ -234,31 +235,19 @@ async function main() {
     await sleep(300);
 
     await evalJs(`document.getElementById('btn-end').click(); true`);
-    await waitFor("!document.getElementById('overlay').classList.contains('hidden') && document.getElementById('sheet-title').textContent === '本场摘要'", 8000, "摘要弹窗");
-    const sheetInfo = JSON.parse(await evalJs(`JSON.stringify({
-      taCount: document.querySelectorAll('#sheet-body textarea').length,
-      heads: Array.prototype.map.call(document.querySelectorAll('#sheet-body h4'), function(h){ return h.textContent; }),
-      html: document.getElementById('sheet-body').textContent
+    await sleep(500);
+    const afterEnd = JSON.parse(await evalJs(`JSON.stringify({
+      overlayHidden: document.getElementById('overlay').classList.contains('hidden'),
+      title: document.getElementById('sheet-title').textContent,
+      hasDraft: !!Game.State.get().summaryDraft,
+      sums: Game.State.get().log.filter(function(r){ return r.kind === 'summary'; }).length,
+      secret: Game.State.get().log.filter(function(r){ return r.kind === 'say' && r.text.indexOf('蓝鲸') >= 0; }).map(function(r){ return { w: r.witnesses, t: r.text }; }),
+      group: Game.State.get().log.filter(function(r){ return r.kind === 'say' && r.text.indexOf('明天见') >= 0; }).map(function(r){ return { w: r.witnesses, t: r.text }; })
     })`));
-    ok("B3 摘要弹窗按“谁能看到”出现两份", sheetInfo.taCount === 2, JSON.stringify(sheetInfo.heads));
-    const pubHead = sheetInfo.heads.some((h) => h.includes("店主·周") && h.includes("同事·林岸"));
-    const privHead = sheetInfo.heads.some((h) => h.includes("同事·林岸") && !h.includes("店主·周"));
-    ok("B3 一份是全体在场、一份是只有同事", pubHead && privHead, JSON.stringify(sheetInfo.heads));
-
-    // 公开组（第一份）里不能有暗号，只有同事那份有
-    const vals = JSON.parse(await evalJs(`JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#sheet-body textarea'), function(t){ return t.value; }))`));
-    ok("B3 全体在场那份摘要里没有暗号", !vals[0].includes("蓝鲸"), vals[0]);
-    ok("B3 只有同事那份摘要里有暗号", vals[1].includes("蓝鲸"), vals[1]);
-
-    // 手改公开那份，再保存
-    await evalJs(`(function(){ var t = document.querySelectorAll('#sheet-body textarea')[0]; t.value = t.value + '（手改）'; document.getElementById('sum-save').click(); return true; })()`);
-    await waitFor("document.getElementById('overlay').classList.contains('hidden')", 4000, "保存后弹窗关闭");
-    const sums = JSON.parse(await evalJs(`JSON.stringify(Game.State.get().log.filter(function(r){ return r.kind === 'summary'; }).map(function(r){ return { w: r.witnesses, t: r.text }; }))`));
-    ok("B3 保存后流水账里有两条摘要", sums.length === 2, JSON.stringify(sums));
-    const pub = sums.filter((x) => x.w.length === 2)[0];
-    const priv = sums.filter((x) => x.w.length === 1 && x.w[0] === "colleague")[0];
-    ok("B3 公开摘要已手改且没有暗号", !!pub && pub.t.includes("（手改）") && !pub.t.includes("蓝鲸"));
-    ok("B3 同事私下的摘要含暗号、只记给同事", !!priv && priv.t.includes("蓝鲸"));
+    ok("B3 结束本场不再弹出摘要窗口", afterEnd.overlayHidden === true && afterEnd.title !== "本场摘要", JSON.stringify(afterEnd));
+    ok("B3 结束本场不再生成草稿或写入摘要记录", afterEnd.hasDraft === false && afterEnd.sums === 0, JSON.stringify(afterEnd));
+    ok("B3 暗号原话只记给同事", afterEnd.secret.length === 1 && afterEnd.secret[0].w.length === 1 && afterEnd.secret[0].w[0] === "colleague" && afterEnd.secret[0].t.includes("蓝鲸"), JSON.stringify(afterEnd.secret));
+    ok("B3 公开原话记给全体在场且不含暗号", afterEnd.group.length === 1 && afterEnd.group[0].w.length === 2 && !afterEnd.group[0].t.includes("蓝鲸"), JSON.stringify(afterEnd.group));
 
     /* ---------- B4 调试面板 ---------- */
     await evalJs(`document.getElementById('btn-debug').click(); true`);
@@ -269,9 +258,9 @@ async function main() {
       hasPayload: Array.prototype.every.call(document.querySelectorAll('#sheet-body .call pre.payload'), function(p){ return p.textContent.indexOf('[system]') >= 0; }),
       text: document.getElementById('sheet-body').textContent
     })`));
-    ok("B4 调试面板有模型调用筛选（全部/角色/摘要/压缩/连接测试）", dbg1.filters.some((f) => f.startsWith("all:")) && dbg1.filters.some((f) => f.startsWith("colleague:")) && dbg1.filters.some((f) => f.startsWith("kind:summary")), JSON.stringify(dbg1.filters));
+    ok("B4 调试面板有模型调用筛选（全部/角色/旧版摘要/压缩/连接测试）", dbg1.filters.some((f) => f.startsWith("all:")) && dbg1.filters.some((f) => f.startsWith("colleague:")) && dbg1.filters.some((f) => f.startsWith("kind:summary")), JSON.stringify(dbg1.filters));
     ok("B4 每次调用都有完整请求体", dbg1.calls > 0 && dbg1.hasPayload === true, "calls=" + dbg1.calls);
-    ok("B4 调试面板能看到记忆视角/摘要分组等区块", dbg1.text.includes("记忆视角") && dbg1.text.includes("模型调用"));
+    ok("B4 调试面板能看到记忆视角/模型调用区块", dbg1.text.includes("记忆视角") && dbg1.text.includes("模型调用"));
 
     // 筛选：点同事
     await evalJs(`document.querySelector('#sheet-body [data-call-filter="colleague"]').click(); true`);
@@ -297,7 +286,7 @@ async function main() {
       s.log = []; s.seq = 0; s.calls = []; s.chats = []; s.chatSeq = 0; s.tasks = []; s.taskSeq = 0;
       s.playerStats = Game.State.fresh().playerStats;
       s.charStats = Game.State.fresh().charStats;
-      s.active = []; s.queue = []; s.summaryDraft = null; s.scene = { turns: 0, said: "", startSeq: 0 };
+      s.active = []; s.queue = []; s.scene = { turns: 0, said: "", startSeq: 0 };
       Game.UI.closeSheet();
       Game.UI.openChannel("world");
       return true;
@@ -829,6 +818,56 @@ async function main() {
     ok("B12 私聊重试成功后：玩家发言与角色回复都只记给林岸，周老板请求里没有泄漏", allPrivate && postRetry.leak === false, JSON.stringify(postRetry));
     await evalJs("(function(){ Game.Model.call = window.__origModelCall2; Game.Scheduler.setChat(Game.State.get(), 'group'); return true; })()");
     await sleep(200);
+
+    /* ---------- B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像 ---------- */
+    await evalJs(`(function(){
+      window.confirm = function(){ return true; };
+      var s = Game.State.get();
+      s.settings.mock = false;
+      s.settings.endpoint = "http://keep.local/v1";
+      s.settings.model = "keep-browser-model";
+      s.settings.apiKey = "sk-keep-browser-key";
+      s.settings.temperature = 0.33;
+      var card = Game.CCard.normalize(Game.State.baseChar("colleague"));
+      card.data.name = "林岸·重开保留";
+      card.data.character_book = { name: "浏览器世界书", entries: [{ keys: ["雨"], content: "重开后世界书仍在" }] };
+      Game.State.importCharCard(card, { targetId: "colleague" });
+      Game.State.setCharAvatar("colleague", "data:image/png;base64,AAAA");
+      s.day = 5; s.slotIndex = 1; s.place = "company"; s.bootstrapped = true;
+      s.playerStats.stamina = 3;
+      s.charStats.colleague.affection = 77;
+      Game.Memory.append(s, { kind: "say", speaker: "player", text: "旧局记忆-浏览器重开", witnesses: ["colleague"] });
+      var chat = Game.Phone.createPrivate(s, "colleague").chat;
+      Game.Memory.append(s, { kind: "say", speaker: "player", text: "旧局聊天-浏览器重开", witnesses: ["colleague"], chatId: chat.id });
+      s.tasks.push({ id: "b13t", title: "旧任务", desc: "", from: "system", status: "open", createdAbs: 1, deadlineAbs: null, data: {} });
+      s.memoryDigest.colleague = { blocks: [{ id: "b13b", fromSeq: 1, toSeq: 1, text: "旧压缩记忆" }] };
+      s.calls = [{ n: 1, kind: "chat", request: { messages: [] }, response: { ok: true, text: "旧调用" } }];
+      Game.UI.refreshAll();
+      return true;
+    })()`);
+    await evalJs("document.getElementById('btn-settings').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '模型配置'", 4000, "模型配置面板");
+    const resetHint = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B13 模型配置页说明重开会保留 API 配置、角色卡（含世界书）和头像", resetHint.includes("只回滚这一局") && resetHint.includes("角色卡（含世界书）") && resetHint.includes("保留"), resetHint.slice(0, 200));
+    await evalJs("document.getElementById('set-reset').click(); true");
+    await waitFor("document.getElementById('overlay').classList.contains('hidden') && document.getElementById('hud-day').textContent === '第1天'", 5000, "重开后回到开局");
+    const afterReset = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      return JSON.stringify({
+        endpoint: s.settings.endpoint, model: s.settings.model, key: s.settings.apiKey,
+        mock: s.settings.mock, temp: s.settings.temperature,
+        cardName: Game.State.charById("colleague").data.name,
+        book: Game.State.charById("colleague").data.character_book && Game.State.charById("colleague").data.character_book.entries[0].content,
+        avatar: Game.State.charAvatar("colleague"),
+        day: s.day, slot: s.slotIndex, place: s.place,
+        stamina: s.playerStats.stamina, defaultStamina: Game.State.fresh().playerStats.stamina,
+        affection: s.charStats.colleague.affection, defaultAffection: Game.State.fresh().charStats.colleague.affection,
+        log: s.log.length, logHasOld: s.log.some(function(r){ return (r.text || '').indexOf('旧局') >= 0; }), chats: s.chats.length, tasks: s.tasks.length,
+        digest: Object.keys(s.memoryDigest || {}).length, calls: s.calls.length
+      });
+    })()`));
+    ok("B13 重开后保留 API 配置、角色卡（含世界书）和头像", afterReset.endpoint === "http://keep.local/v1" && afterReset.model === "keep-browser-model" && afterReset.key === "sk-keep-browser-key" && afterReset.mock === false && afterReset.temp === 0.33 && afterReset.cardName === "林岸·重开保留" && afterReset.book === "重开后世界书仍在" && afterReset.avatar === "data:image/png;base64,AAAA", JSON.stringify(afterReset));
+    ok("B13 重开后日期/地点/人物状态/记忆/聊天/任务/压缩/调用全部回到开局", afterReset.day === 1 && afterReset.slot === 0 && afterReset.place === "home" && afterReset.stamina === afterReset.defaultStamina && afterReset.affection === afterReset.defaultAffection && afterReset.log <= 1 && afterReset.logHasOld === false && afterReset.chats === 0 && afterReset.tasks === 0 && afterReset.digest === 0 && afterReset.calls === 0, JSON.stringify(afterReset));
 
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);

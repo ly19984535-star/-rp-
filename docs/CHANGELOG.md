@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 重开按钮改为“只回滚游戏内容”（2026-12-31 后续调整）
+
+- **问题**：原 `State.reset()` 直接用 `fresh()` 覆盖整份状态，连 `settings`（接口地址、模型名、密钥、采样参数、模拟/真实模式）、`charCards`（玩家改过/导入的角色卡及 `character_book` 世界书）和头像都一起重置。
+- **改法**：`State.reset()` 先建新局，再保留旧的 `settings`、`charCards`、`charAvatars`、`charSeq` 并深拷贝；日期/时段/地点、玩家与角色数值、事件进度、流水账/角色记忆、聊天记录、任务、长期记忆压缩、调用记录、草稿与随机种子回到新局，`normalize` 为导入角色补齐默认数值。
+- **文案**：设置页「重新开始」与调试面板「重开」的提示/确认文案同步说明保留范围。
+- **测试与文档**：新增单元 T27、浏览器 B13；自动测试 33 项、浏览器冒烟 85 项全部通过；同步更新 `AGENTS.md`、`README.md`、`docs/开发说明书.md` 与三份稳定性报告的后续说明。
+
+## 停用「本场摘要」（2026-12-31 后续调整）
+
+- **判断依据**：本场原话已逐条写入 `state.log` 并带 `witnesses`，角色长期记忆由 `Memory.ensureDigest` 自动按角色压缩旧记录；本场摘要再调用一次模型复述同一场并写入 `kind:"summary"`，属于重复记录，且增加一次模型调用、额度消耗和玩家确认弹窗。
+- **移除生成与保存链路**：`Scheduler.endScene` 不再生成 `summaryDraft`/`draft`，`draftSummary/saveSummary/discardSummary` 从调度器移除；`UI.onEnd` 不再弹摘要框；`init/closeSheet/refreshAll` 与 `debug.js` 的草稿区块、`state.js` 的 `summaryDraft`/`draftFromV1` 一并清理。`State.normalize` 会删除旧存档残留的 `summaryDraft`。
+- **兼容旧存档**：既有 `kind:"summary"` 流水账及 v1 `__summary__` 旧调用记录继续保留，界面/调试筛选/长期记忆压缩照常读取，仅把显示文案标为「旧版摘要」，避免与当前流程混淆。
+- **测试与文档**：T1/T4/T6/T7、浏览器 B3 改为验证“结束本场不再产生摘要/不调模型，原话按 witnesses 留档”，B4 文案同步；自动测试 32 项、浏览器冒烟 82 项全部通过；`AGENTS.md`、`README.md`、`docs/开发说明书.md` 与三份稳定性报告已补充本调整说明。
+
 ## 稳定性审计与修复（2026-12-31）
 
 - **P1 私聊失败重试记忆泄漏**：`Scheduler.say` 为每个角色请求写入 `req.witnesses`，失败返回体带回原始 `witnesses`；`UI.onSay` 失败分支与 `UI.onRetry` 只复用业务层受众，不再调用 `State.presentIds()` 重新推导；没有有效原始受众时拒绝写入。公开/私聊正常路径不变，记忆过滤规则未改。

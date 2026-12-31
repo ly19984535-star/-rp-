@@ -8,7 +8,7 @@
  *   witnesses  这句话/这件事发生时，在场的人（角色 id）
  *   chatId     发生在哪个会话里："scene" = 大世界（地图当面场）；"c1"/"c2"… = 某个角色的微信私聊
  *   chatLabel  这个会话当时的来源（快照；聊天被删后，记忆里照样有来源可看）
- *   kind       scene 场景描写 / narrator 事件结果 / say 有人说话 / phone 系统提示 / summary 本场摘要
+ *   kind       scene 场景描写 / narrator 事件结果 / say 有人说话 / phone 系统提示 / summary 旧版摘要
  *
  * 阶段一把记忆分成三层（都从同一份流水账裁出来）：
  *   1) 本场听到的：当前这一场、他说得到的 say（含私下对他说的），每句带时间地点，不设条数上限

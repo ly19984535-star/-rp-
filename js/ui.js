@@ -286,9 +286,6 @@ Game.UI = (function () {
 
     render();
     showSaveError(Game.State.saveError());
-
-    // 上次没确认完的摘要：刷新页面后继续给你看，不会悄悄丢掉
-    if (Game.State.get().summaryDraft) openSummary();
   }
 
   /* 存档失败横幅：msg 为空就收起 */
@@ -713,7 +710,7 @@ Game.UI = (function () {
           '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
       }
       if (r.kind === "narrator") return '<div class="msg narrator"><div class="body">§ ' + renderBody(r, "world") + '</div></div>';
-      if (r.kind === "summary") return '<div class="msg summary"><div class="who">本场摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
+      if (r.kind === "summary") return '<div class="msg summary"><div class="who">旧版摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
       if (r.kind === "scene") return '<div class="msg event"><div class="body">' + esc(r.text) + '</div></div>';
       if (r.kind === "phone") return '<div class="msg sys"><div class="body">' + esc(r.text) + '</div></div>';
       return "";
@@ -919,21 +916,9 @@ Game.UI = (function () {
     }
     if (notes.length) toast(notes.join("　｜　"));
 
+    // 结算和推进时段已经完成；本场原话直接留在流水账里，由长期记忆按需自动压缩
     render();
     scrollBottom();
-
-    // 结算和推进时段已经完成；摘要只生成草稿，等你在弹窗里确认
-    busy = true;
-    render();
-    try {
-      await Game.Scheduler.draftSummary(s);
-    } catch (e) {
-      // 兜底文本由调度层负责，这里只保证不把界面卡住
-    }
-    busy = false;
-    render();
-    scrollBottom();
-    openSummary();
   }
 
   function settleText(list) {
@@ -1151,8 +1136,6 @@ Game.UI = (function () {
   }
 
   function closeSheet() {
-    // 摘要弹窗直接关 = 丢弃，避免留下一份"不知道算不算数"的草稿
-    if (currentSheet === "summary") Game.Scheduler.discardSummary(Game.State.get());
     els.overlay.classList.add("hidden");
     if (els.appShell) els.appShell.classList.remove("sheet-open");
     currentSheet = null;
@@ -1650,7 +1633,7 @@ Game.UI = (function () {
   /* ---------- 提示词记录：每次调用发给大模型的完整请求 ---------- */
 
   function promptKindLabel(kind) {
-    return { chat: "角色对话", summary: "本场摘要", memory: "长期记忆压缩", ping: "连接测试" }[kind] || kind;
+    return { chat: "角色对话", summary: "旧版摘要", memory: "长期记忆压缩", ping: "连接测试" }[kind] || kind;
   }
 
   function renderPromptsSheet(resetTop) {
@@ -1674,13 +1657,13 @@ Game.UI = (function () {
       var n = calls.filter(function (r) { return (r.audience || []).indexOf(c.id) >= 0; }).length;
       chips.push({ key: c.id, label: c.name, n: n });
     });
-    [["kind:summary", "本场摘要"], ["kind:memory", "记忆压缩"], ["kind:ping", "连接测试"]].forEach(function (pair) {
+    [["kind:summary", "旧版摘要"], ["kind:memory", "记忆压缩"], ["kind:ping", "连接测试"]].forEach(function (pair) {
       var kind = pair[0].slice(5);
       chips.push({ key: pair[0], label: pair[1], n: calls.filter(function (r) { return r.kind === kind; }).length });
     });
 
     var html = [
-      '<div class="hint-box">这里能看到每次调用大模型时发出去的<b>完整提示词原文</b>（system + user，一条不改），包括大世界对话、微信私聊、本场摘要、长期记忆压缩和连接测试；调用失败也会记下来。每次调用都带完整的请求和回复，最多保留最近 ' + (Game.State.MAX_CALLS || 30) + ' 条，新的在最上面。</div>',
+      '<div class="hint-box">这里能看到每次调用大模型时发出去的<b>完整提示词原文</b>（system + user，一条不改），包括大世界对话、微信私聊、长期记忆压缩和连接测试；旧存档的旧版摘要记录也会保留显示。调用失败也会记下来。每次调用都带完整的请求和回复，最多保留最近 ' + (Game.State.MAX_CALLS || 30) + ' 条，新的在最上面。</div>',
       '<div class="chips-row">' + chips.map(function (c) {
         return '<button type="button" class="chip' + (promptFilter === c.key ? " active" : "") + '" data-prompt-filter="' + esc(c.key) + '">' +
           esc(c.label) + ' ' + c.n + '</button>';
@@ -1932,7 +1915,7 @@ Game.UI = (function () {
       if (r.kind === "say") {
         body = esc(Game.State.charName(r.speaker)) + "：" + esc(r.text);
       } else if (r.kind === "summary") {
-        body = '<span class="mini">【本场摘要】</span>' + esc(r.text);
+        body = '<span class="mini">【旧版摘要】</span>' + esc(r.text);
       } else if (r.kind === "task") {
         body = '<span class="mini">【任务】</span>' + esc(r.text);
       } else {
@@ -1949,70 +1932,6 @@ Game.UI = (function () {
     Game.Debug.renderInto(els.sheetBody);
   }
 
-  /* ---------- 本场摘要：先给你看，改了再存（按听得到的人分组，各一份） ---------- */
-
-  function openSummary() {
-    var s = Game.State.get();
-    var d = s.summaryDraft;
-    if (!d) return;
-    currentSheet = "summary";
-
-    var groups = Array.isArray(d.groups) ? d.groups : [];
-    if (!groups.length) { openSheet("本场摘要", '<div class="empty">没有待确认的摘要。</div>'); return; }
-
-    var blocks = groups.map(function (g, i) {
-      var who = (g.witnesses || []).map(function (id) { return Game.State.charName(id); }).join("、") || "只有你";
-      var sayCount = (g.lines || []).filter(function (l) { return l.kind === "say"; }).length;
-      return '<div class="sec">' +
-        '<h4>谁能看到这份：' + esc(who) + '</h4>' +
-        (g.error ? '<div class="bad-mark mini" style="margin-bottom:6px">这一份生成失败：' + esc(g.error) + '（下面是按对话拼的兜底文本，可以直接改）</div>' : '') +
-        '<textarea id="sum-text-' + i + '" class="field" rows="3">' + esc(g.text || "") + '</textarea>' +
-        '<div class="mini" style="margin-top:6px">只用了这组听得到的素材：' + (g.lines || []).length + ' 行（其中对话 ' + sayCount + ' 句）' +
-        (g.local ? ' · 本地生成' : '') + '</div>' +
-        '</div>';
-    }).join("");
-
-    var html = [
-      '<div class="sec">',
-      '<h4>' + esc("第" + d.day + "天" + d.slotName + " · " + d.placeName + "　·　本场 " + d.turns + " 轮") + '</h4>',
-      '<div class="hint-box">这一场按"谁听得到"分成了 ' + groups.length + ' 份摘要，各记给各的人：' +
-      '在场的人只拿到在场那一份的摘要，私下说给某个人的话只进他那份，别人记不住也看不到。' +
-      '每份只写说出口的话和看得见的动作。改到满意再保存——保存后才写进流水账；点「丢弃」就什么都不留。</div>',
-      '</div>',
-      blocks,
-      '<div class="btn-row"><button id="sum-regen">全部重新生成</button><button id="sum-cancel">丢弃</button><button id="sum-save" class="primary">保存进流水账（' + groups.length + ' 份）</button></div>'
-    ].join("");
-
-    openSheet("本场摘要", html);
-
-    $("sum-save").onclick = function () {
-      var vals = groups.map(function (g, i) { return $("sum-text-" + i).value; });
-      var res = Game.Scheduler.saveSummary(Game.State.get(), vals);
-      if (!res.ok) { toast(res.reason); return; }
-      closeSheet();
-      toast("摘要已写入流水账（" + groups.length + " 份，各记给该记的人）");
-      render();
-      scrollBottom();
-    };
-
-    $("sum-cancel").onclick = function () {
-      Game.Scheduler.discardSummary(Game.State.get());
-      closeSheet();
-      render();
-    };
-
-    $("sum-regen").onclick = async function () {
-      if (busy) return;
-      busy = true;
-      $("sum-regen").disabled = true;
-      try {
-        await Game.Scheduler.draftSummary(Game.State.get());
-      } catch (e) {}
-      busy = false;
-      openSummary();
-    };
-  }
-
   /* ---------- 设置 ---------- */
 
   function openSettings() {
@@ -2024,8 +1943,8 @@ Game.UI = (function () {
     currentSheet = "settings";
     var html = [
       '<div class="sec"><h4>重新开始这一局</h4>',
-      '<div class="hint-box">想从第 1 天重新玩、或者要把旧存档换掉，就点下面这个。只清掉当前进度，接口地址、模型名、密钥都不会动。</div>',
-      '<div class="btn-row"><button id="set-reset">重新开始（清掉当前进度）</button></div></div>',
+      '<div class="hint-box">只回滚这一局的游戏内容：日期时段、地点、人物状态与数值、事件进度、流水账/角色记忆、微信聊天记录、任务、长期记忆压缩和调用记录都会回到开局。模型配置（接口地址、模型、密钥、采样参数、模拟/真实模式）、角色卡（含世界书）和自定义头像都会保留。</div>',
+      '<div class="btn-row"><button id="set-reset">重新开始（只回滚游戏内容）</button></div></div>',
 
       '<div class="sec"><h4>运行模式</h4><div class="btn-row">',
       '<button id="set-mock"' + (cfg.mock ? ' class="primary"' : '') + '>模拟（不联网）</button>',
@@ -2072,7 +1991,7 @@ Game.UI = (function () {
 
     openSheet("模型配置", html);
     $("set-reset").onclick = function () {
-      if (!confirm("确定重新开始吗？当前这一局的进度会被清掉（接口和密钥保留）。")) return;
+      if (!confirm("确定重新开始吗？这一局的进度、人物状态、角色记忆和聊天记录会回到开局；模型配置、角色卡（含世界书）和头像保留。")) return;
       applySettings(null);
       Game.State.reset();
       Game.Scheduler.boot(Game.State.get());
@@ -2188,7 +2107,6 @@ Game.UI = (function () {
     if (currentSheet === "debug") Game.Debug.renderInto(els.sheetBody);
     if (currentSheet === "log") openLog();
     if (currentSheet === "settings") openSettings();
-    if (currentSheet === "summary") openSummary();
     if (currentSheet === "tasks") openTasks();
     if (currentSheet === "characters") renderCharactersSheet(charEditId);
     if (currentSheet === "prompts") renderPromptsSheet();

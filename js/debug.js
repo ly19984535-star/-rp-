@@ -1,9 +1,9 @@
 /* 调试面板 —— 当前数值、每个事件为什么没触发、依赖检查、每次模型调用的完整内容
  *
  * 新增（阶段一）：
- *   - 模型调用：每次调用的完整请求 + 完整回复（含摘要 / 长期记忆压缩 / 连接测试），
+ *   - 模型调用：每次调用的完整请求 + 完整回复（含旧版摘要 / 长期记忆压缩 / 连接测试），
  *     可按角色或类型筛选，可一键复制（不含密钥）
- *   - 摘要草稿按"谁能看到"分组显示
+ *   - 本场摘要已停用；旧存档里已有的 summary 记录仍按原样显示
  *   - 记忆视角改成三个阶段一的口径：本场听到 / 长期原文 / 已压缩段数
  */
 window.Game = window.Game || {};
@@ -11,7 +11,7 @@ window.Game = window.Game || {};
 Game.Debug = (function () {
   "use strict";
 
-  var KIND_LABEL = { chat: "对话", summary: "本场摘要", memory: "记忆压缩", ping: "连接测试" };
+  var KIND_LABEL = { chat: "对话", summary: "旧版摘要", memory: "记忆压缩", ping: "连接测试" };
   var callFilter = "all";   // 模块级：面板重新渲染时记住上次的筛选
 
   function esc(str) {
@@ -314,23 +314,6 @@ Game.Debug = (function () {
         '</div>');
     }
 
-    // 摘要草稿：按"谁能看到"分组
-    if (s.summaryDraft) {
-      var dr = s.summaryDraft;
-      var groups = Array.isArray(dr.groups) ? dr.groups : [];
-      var gHtml = groups.map(function (g) {
-        var who = (g.witnesses || []).map(function (id) { return Game.State.charName(id); }).join("、") || "只有你";
-        return '<div class="ev-row"><span class="name">谁能看到：' + esc(who) + '</span>' +
-          ' <span class="mini">' + (g.lines || []).length + ' 行素材' + (g.local ? ' · 本地生成' : '') + '</span>' +
-          (g.error ? '<div class="bad-mark mini">生成失败：' + esc(g.error) + '（已用本地摘要兜底）</div>' : '') +
-          '<div class="why">' + esc(g.text || "（空）") + '</div></div>';
-      }).join("");
-      html.push('<div class="sec"><h4>摘要草稿（按听得到的人分组）</h4>' +
-        '<div class="row"><span class="k">状态</span><span class="v">待确认（还没写进流水账）</span></div>' +
-        '<div class="row"><span class="k">共几份</span><span class="v">' + groups.length + ' 份（各记给各的人）</span></div>' +
-        (gHtml || '<div class="mini">（空）</div>') + '</div>');
-    }
-
     return html.join("");
   }
 
@@ -545,7 +528,7 @@ Game.Debug = (function () {
       var n = calls.filter(function (r) { return (r.audience || []).indexOf(c.id) >= 0; }).length;
       chips.push({ key: c.id, label: c.name, n: n });
     });
-    [["kind:summary", "本场摘要"], ["kind:memory", "记忆压缩"], ["kind:ping", "连接测试"]].forEach(function (kv) {
+    [["kind:summary", "旧版摘要"], ["kind:memory", "记忆压缩"], ["kind:ping", "连接测试"]].forEach(function (kv) {
       var kind = kv[0].slice(5);
       var n = calls.filter(function (r) { return r.kind === kind; }).length;
       chips.push({ key: kv[0], label: kv[1], n: n });
@@ -605,7 +588,7 @@ Game.Debug = (function () {
 
     return [
       '<div class="sec"><h4>存档 / 重开（想从头玩就点「重开」）</h4>',
-      '<div class="mini">游戏每次动作都会自动存到这台机器的浏览器里（IndexedDB）。重开只清掉进度，右上角设置里的接口和密钥不会被动。</div>',
+      '<div class="mini">重开只回滚这一局的游戏内容（进度、人物状态、角色记忆、聊天记录、任务、压缩记忆与调用记录）；模型配置、角色卡（含世界书）和头像都会保留。</div>',
       '<div class="btn-row">',
       '<button id="dbg-export">导出存档</button>',
       '<button id="dbg-export-recovery">导出损坏存档备份</button>',
@@ -700,7 +683,7 @@ Game.Debug = (function () {
 
     var resetBtn = el.querySelector("#dbg-reset");
     if (resetBtn) resetBtn.onclick = function () {
-      if (!window.confirm("确定重开吗？当前进度会被清掉（可以先导出存档）。")) return;
+      if (!window.confirm("确定重开吗？这一局的进度、人物状态、角色记忆和聊天记录会回到开局；模型配置、角色卡（含世界书）和头像保留（可以先导出存档）。")) return;
       Game.State.reset();
       Game.Scheduler.boot(Game.State.get());
       Game.UI.refreshAll();

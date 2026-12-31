@@ -125,8 +125,7 @@ Game.State = (function () {
       },
       lastEndAt: 0,
       lastSettle: null,   // 上一次「结束本场」到底改了什么（调试面板用）
-      lastSkip: null,     // 上一次因 duration 跳过时段时记下的信息
-      summaryDraft: null  // 待确认的本场摘要草稿（按听得到的人分组），点「保存」才写进流水账
+      lastSkip: null       // 上一次因 duration 跳过时段时记下的信息
     };
   }
 
@@ -164,27 +163,6 @@ Game.State = (function () {
       },
       leaks: Array.isArray(r.leaks) ? r.leaks : [],
       ms: 0
-    };
-  }
-
-  // v1 的单份摘要草稿 → v2 的 groups 结构（只有一份，包成一组）
-  function draftFromV1(d) {
-    if (!d) return null;
-    if (Array.isArray(d.groups)) return d;
-    var w = Array.isArray(d.witnesses) ? d.witnesses.slice().sort() : [];
-    return {
-      day: d.day, slot: d.slot, place: d.place,
-      slotName: d.slotName, placeName: d.placeName,
-      turns: d.turns || 0,
-      eventId: null,
-      groups: [{
-        key: w.join("|"),
-        witnesses: w,
-        lines: Array.isArray(d.lines) ? d.lines.slice() : [],
-        text: d.text || "",
-        error: d.error || "",
-        local: false
-      }]
     };
   }
 
@@ -275,7 +253,6 @@ Game.State = (function () {
     p.calls = oldReq.map(callFromV1);
     if (p.calls.length > MAX_CALLS) p.calls = p.calls.slice(p.calls.length - MAX_CALLS);
     delete p.requests;
-    p.summaryDraft = p.summaryDraft ? draftFromV1(p.summaryDraft) : null;
     if (!p.memoryDigest || typeof p.memoryDigest !== "object") p.memoryDigest = {};
     if (!Array.isArray(p.chats)) p.chats = [];
     p.chats = cleanChats(p);
@@ -413,7 +390,8 @@ Game.State = (function () {
     delete p.inviteOutcome;
     delete p.issued;
     if (p.settings) delete p.settings.phoneMaxReplies;
-    if (p.summaryDraft) p.summaryDraft = draftFromV1(p.summaryDraft);
+    // 本场摘要已停用：旧存档里可能残留草稿，直接清掉，不再弹窗也不参与剧情
+    delete p.summaryDraft;
     return p;
   }
 
@@ -600,8 +578,24 @@ Game.State = (function () {
     return state;
   }
 
+  function clonePlain(v) {
+    return v == null ? v : JSON.parse(JSON.stringify(v));
+  }
+
+  /* 重开：只回滚这一局的游戏内容；模型配置、角色卡（含世界书）和头像保留 */
   function reset() {
-    state = fresh();
+    var old = state || {};
+    var base = fresh();
+
+    // 保留：API/模型配置、玩家改过/导入的角色卡（含 character_book 世界书）、自定义头像、角色 id 计数
+    if (old.settings && typeof old.settings === "object") base.settings = clonePlain(old.settings);
+    if (old.charCards && typeof old.charCards === "object") base.charCards = clonePlain(old.charCards);
+    if (old.charAvatars && typeof old.charAvatars === "object") base.charAvatars = clonePlain(old.charAvatars);
+    if (typeof old.charSeq === "number" && isFinite(old.charSeq)) base.charSeq = old.charSeq;
+
+    // 其余全部回到新局：日期/时段/地点、玩家与角色数值、事件进度、流水账/角色记忆、聊天记录、
+    // 任务、长期记忆压缩、模型调用记录、草稿与随机种子；normalize 给导入角色补齐默认数值
+    state = normalize(base);
     save();
     return state;
   }

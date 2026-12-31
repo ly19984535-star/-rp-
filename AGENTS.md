@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
 > 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`。
-> 最后核验：2026-12-31，自动测试 32 项、浏览器冒烟测试 85 项全部通过。
+> 最后核验：2026-12-31，自动测试 33 项、浏览器冒烟测试 85 项全部通过。
 
 ## 1. 项目一句话
 
@@ -11,7 +11,7 @@
 
 1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节。
 2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 32 项）
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 33 项）
    - `node tests\browser-smoke.js`（Edge 无头，当前 85 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖）
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
 4. 不确定的现有实现先读源码，不要凭本文件猜测细节。
@@ -31,6 +31,8 @@
   - **模型思维链「内心戏」流式显示**：请求默认 `stream:true`（设置 `stream` 开关），`Model.call(req, {onDelta})` 通过 SSE 实时回调 reasoning/content；`proxy.py` 对 `text/event-stream` 逐块 flush 转发。角色回复记录的 `thinking` 字段保存完整思维链，只展示给玩家，不进入任何记忆/提示词/摘要；微信多条回复只挂钩第一条。界面为爱心 +「内心戏」折叠块（可折叠、可复制），生成期间爱心脉动并实时显示思考与正文。玩家消息在 `Scheduler.say` / `Phone.chatSay` 落账后立即回调显示，随后才进入角色生成。
   - **推理模型额度**：`max_tokens = 分模式回复上限 + 思考预留 + 重试追加额度`；`reasoningReserve=0` 时模型名带 `reasoner/deepseek-r1/qwq/thinking/o1/o3/o4` 自动预留 3072；旧 `settings.maxTokens > 1200` 自动迁移为 `reasoningReserve`；重试按钮「增加额度重试」关闭思考并追加 3072。
   - **稳定性修复（2026-12-31）**：私聊请求失败重试复用业务层保存的原始 `witnesses`，不再由 UI 用 `presentIds()` 推导，避免其他在场 NPC 被写入知情者；损坏或未知版本存档读取失败时先备份原文到恢复键 `backup:recovery` / `textgame.save.recovery` 并提示，避免被新局静默覆盖；手改存档缺失 `witnesses` 时收紧为空数组；调试面板可导出损坏存档备份。详见 `docs/核心不变量审计报告.md`、`docs/稳定性修复记录.md`、`docs/稳定性测试报告.md`。
+  - **「重开 / 重新开始」只回滚游戏内容**：`State.reset()` 保留 `settings`（接口地址、模型、密钥、采样参数、模拟/真实模式）、`charCards`（含世界书 `character_book`）、`charAvatars` 和 `charSeq`；其余如日期/时段/地点、玩家与角色数值、事件进度、流水账/角色记忆、聊天记录、任务、长期记忆压缩、调用记录与草稿全部回到新局。设置页 `#set-reset` 与调试面板 `#dbg-reset` 共用此入口（T27 / B13 覆盖）。
+  - **已停用「本场摘要」**：结束本场只结算并推进，不再生成 `summaryDraft`、不再调用摘要模型、不再弹摘要确认框、不再写新的 `summary` 流水账；原话已在 `log` 中并带 `witnesses`，长期记忆由 `Memory.ensureDigest` 按角色自动压缩。旧存档已有的 `kind:"summary"` 记录继续保留并显示为「旧版摘要」；加载时清理残留的 `summaryDraft` 字段（`State.normalize`）。
   - 文档：`docs/开发说明书.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
   - 世界书关键词触发引擎（只有 `worldbook` 空槽位与 `character_book` 数据保存）；
@@ -63,18 +65,18 @@
 │  ├─ store.js           IndexedDB / localStorage 持久化
 │  ├─ ccard.js           酒馆角色卡规范化/宏/JSON/PNG tEXt/CRC32/Base64/UTF-8
 │  ├─ state.js           存档 v5、charCards、charAvatars、charStats、playerStats、迁移
-│  ├─ memory.js          流水账 append、appendWorldReply/replaceWorldReply、记忆视角、摘要、时间线
+│  ├─ memory.js          流水账 append、appendWorldReply/replaceWorldReply、记忆视角、长期压缩、旧版摘要兼容、时间线
 │  ├─ tasks.js           任务/邀约状态机
 │  ├─ phone.js           微信私聊频道、发消息、未读、删除窗口/记忆
 │  ├─ prompts.js         提示词槽位解析与动态注册
 │  ├─ render.js          渲染管线：规则注册、安全过滤、动作注册、默认纯文本
 │  ├─ model.js           提示词组装（世界/微信）、原生角色卡取用、回复解析、调用记录、接口请求
-│  ├─ scheduler.js       时段/场景/事件/对话推进/摘要/结算
+│  ├─ scheduler.js       时段/场景/事件/对话推进/结算（本场摘要已停用）
 │  ├─ ui.js              界面渲染、抽屉、角色面板（导入预览/导出/日程）、提示词面板、聊天输入
 │  ├─ debug.js           调试面板（数值、记忆视角、调用列表、存档等）
 │  └─ main.js            启动入口
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，32 项）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，33 项）
    └─ browser-smoke.js   Edge 无头浏览器冒烟测试（85 项）
 ```
 
