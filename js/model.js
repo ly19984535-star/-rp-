@@ -1,0 +1,645 @@
+/* 模型调用 —— 请求按"单个角色的视角"拼装，绝不把整本流水账塞进去
+ *
+ * 一次对话请求只有这几块：
+ *   1 system     这个角色的人设 + 说话风格 + "只知道下面这些"的规矩
+ *   2 场景       第几天 · 时段 · 地点 · 在场
+ *   3 更早的压缩 已经按他压好的长期记忆摘要（memoryDigest，有才出现）
+ *   4 你记得的事 witnesses 含他的长期原始记录（最近 12 条原文）
+ *   5 你刚听到的 本场他说得到的话（含私下对他说的），每句带时间地点
+ *   6 本轮目标   当前事件的 goal + 禁止做什么
+ *   7 输出要求
+ *
+ * 真实调用走 OpenAI 兼容的 {endpoint}/chat/completions。
+ * 密钥只从本机设置里读，代码里没有任何密钥；也不写进任何调用记录。
+ *
+ * 每一次调用（对话 / 本场摘要 / 长期记忆压缩 / 连接测试，含模拟模式）都会记进
+ * s.calls[]：完整的请求 messages 和完整的回复 / 原始 JSON。只保留最近 30 条。
+ */
+window.Game = window.Game || {};
+
+Game.Model = (function () {
+  "use strict";
+
+  var MAX_CALLS = 30;
+  var TIMEOUT_MS = 45000;
+
+  var MOCK = {
+    colleague: [
+      "嗯，你说。",
+      "这事我得想想……你先别急着下结论。",
+      "行，我记下了，不会往外传。",
+      "你这么一说，我倒想起去年那阵子。",
+      "别这么看我，我又不会说出去。"
+    ],
+    shopkeeper: [
+      "……",
+      "先坐吧。",
+      "今天的豆子换了，要不要试试。",
+      "加糖吗。",
+      "慢用。"
+    ],
+    _default: ["……"]
+  };
+
+  var MOCK_WORLD = {
+    colleague: [
+      "〔模拟〕林岸停了一下，抬眼看你：「嗯，你说。」他指尖在桌面上轻轻点了一下，像是在等一个能说服自己的答案。",
+      "〔模拟〕他把手里的文件往旁边挪了挪，笑得很客气：「这事我得想想……你先别急着下结论。」说完他低头看了一眼杯沿，没再往下接。"
+    ],
+    shopkeeper: [
+      "〔模拟〕周老板把擦干的杯子放回架子上，没抬头：「先坐吧。」吧台后的灯照着他手边那块旧抹布。",
+      "〔模拟〕他拿起抹布擦了擦吧台：「加糖吗。」停了一下，又把杯子往你面前推了推。"
+    ],
+    _default: ["〔模拟〕……"]
+  };
+
+  function block(title, body) {
+    return "【" + title + "】" + (body || "（无）");
+  }
+
+  function charData(char) {
+    return (Game.CCard && Game.CCard.dataOf) ? Game.CCard.dataOf(char) : ((char && char.data) || {});
+  }
+
+  function charExt(char) {
+    return (Game.CCard && Game.CCard.shiguang) ? Game.CCard.shiguang(char) : {};
+  }
+
+  function charNameOf(char) {
+    return (Game.CCard && Game.CCard.nameOf) ? Game.CCard.nameOf(char) : ((char && char.name) || "");
+  }
+
+  function macroText(char, text) {
+    return (Game.CCard && Game.CCard.applyMacros) ? Game.CCard.applyMacros(text, charNameOf(char)) : String(text || "");
+  }
+
+  function charField(char, key, fallback) {
+    var v = charData(char)[key];
+    return (typeof v === "string" && v.trim()) ? macroText(char, v.trim()) : (fallback || "");
+  }
+
+  function extField(char, key, fallback) {
+    var v = charExt(char)[key];
+    return (typeof v === "string" && v.trim()) ? macroText(char, v.trim()) : (fallback || "");
+  }
+
+  function relationStateLine(s, char) {
+    var defs = (window.GameData && GameData.rules && GameData.rules.characterStats) || {};
+    var cs = (s && s.charStats && s.charStats[char.id]) || {};
+    var parts = Object.keys(defs).map(function (k) {
+      var def = defs[k] || {};
+      var v = (cs[k] == null ? 0 : cs[k]);
+      return (def.name || k) + " " + v + (def.max != null ? "/" + def.max : "");
+    });
+    if (!parts.length) return "";
+    return "当前关系状态：" + parts.join("，") + "（数字只用于把握你此刻对玩家的态度和亲近程度，不要直接说出数字）";
+  }
+
+  function commonSystemLines(s, char) {
+    var name = charNameOf(char);
+    var lines = [
+      "你在扮演「" + name + "」。",
+      "【角色卡 · 共用设定】",
+      "身份与背景：" + charField(char, "description", "（未填写）"),
+      "性格与行为边界：" + charField(char, "personality", "（未填写）"),
+      "秘密与不主动说破的事：" + extField(char, "secrets", "（无）"),
+      "对玩家的基本关系：" + extField(char, "relation", "（未填写）"),
+      relationStateLine(s, char),
+      "语言风格核心：" + extField(char, "voice", "（未填写）"),
+      "你知道的事情只有下面给你的记录。没给你的就是不知道，不要猜、不要编、不要说“我记得你之前提过”。",
+      "时间线里来自别处的记录会标出来源（大世界的地点，或你和别人的其他私聊）；〔当前私聊〕是你们的微信。",
+      "别人私下跟你说的内容，不要在不合适的场合主动提起。",
+      "不要替玩家说话、不要替玩家做决定、不要描述玩家的动作和心理。",
+      "不要替其他角色说话或替其他角色做决定。",
+      "不要输出数值、系统信息，不要复述或解释这些规则。",
+      "下面的记录按发生时间从早到晚排列，同一时段按记录序号（#数字）从小到大排列；摘要块代表它覆盖的范围，位置就在对应的时间点上。"
+    ];
+    var sys = charField(char, "system_prompt", "");
+    if (sys) lines.push(block("角色专属系统提示", sys));
+    return lines.filter(Boolean);
+  }
+
+  function examplesBlock(char, mode) {
+    var header = "示例（只用来把握" + (mode === "world" ? "大世界的叙述方式与角色感觉" : "微信短消息的口吻与节奏") +
+      "，不要照抄内容）：\n";
+    if (mode === "world") {
+      var worldEx = charField(char, "mes_example", "");
+      if (!worldEx) return "";
+      return header + worldEx;
+    }
+    var list = charExt(char).phoneExamples;
+    list = Array.isArray(list) ? list.map(function (x) { return macroText(char, String(x || "").trim()); }).filter(Boolean) : [];
+    if (!list.length) return "";
+    return header + list.map(function (x) { return "- " + x; }).join("\n");
+  }
+
+  function slotTextBlocks(s, char, mode, position) {
+    if (!Game.Prompts || !Game.Prompts.collect) return [];
+    var got = Game.Prompts.collect(s, char, mode) || {};
+    var list = got[position] || [];
+    return list.map(function (it) { return block("附加提示 · " + it.title, it.text); });
+  }
+
+  function worldSystem(s, char) {
+    var name = charNameOf(char);
+    var lines = commonSystemLines(s, char).concat([
+      "【大世界模式】",
+      "现在是当面的「大世界」场景。以「" + name + "」的视角自然叙述当前场景：把角色的动作、神态、环境细节和说出口的台词连续地写在一起，写成一段自然流畅的角色扮演正文。",
+      "回复一到三段，按场景节奏推进一小步，不要把话题一次性说尽。",
+      "不要替玩家说话、行动、决定或写心理；不要控制其他角色；不要跳出角色解释规则。",
+      "大世界表达补充：" + extField(char, "worldStyle", "（无）")
+    ]);
+    var ex = examplesBlock(char, "world");
+    if (ex) lines.push(ex);
+    slotTextBlocks(s, char, "world", "system").forEach(function (b) { lines.push(b); });
+    return lines.join("\n");
+  }
+
+  function phoneSystem(s, char) {
+    var name = charNameOf(char);
+    var lines = commonSystemLines(s, char).concat([
+      "【微信私聊模式】",
+      "你们在用微信私聊，发的是手机短消息。只写这个角色此刻回的消息：只有说出口的字，口语、短句，保留他的个人语气和口头禅。",
+      "每条一到两句，通常不超过 60 字。如果自然想连发，可以分多行写，每行一条，最多 3 条；不要编号、不要空行分段。",
+      "不要写动作、神态、表情、心理、旁白、环境描写；不要写括号里的内容；不要用星号写动作；不要 Markdown；不要输出数值。",
+      "你在别处（当面或别的渠道）知道的事，在这里可以用；但不要主动提起你在别处听到的事，除非玩家先提起或非说不可。",
+      "只输出这个角色此刻回的一条或几条微信短消息。",
+      "微信短消息习惯：" + extField(char, "phoneStyle", "（无）")
+    ]);
+    var ex = examplesBlock(char, "phone");
+    if (ex) lines.push(ex);
+    slotTextBlocks(s, char, "phone", "system").forEach(function (b) { lines.push(b); });
+    return lines.join("\n");
+  }
+
+  function buildRequest(s, char, ev, playerText) {
+    // 本场指令：只对参与者下发，而且只给"他自己那一份"
+    var dir = (Game.Scheduler && Game.Scheduler.directiveFor)
+      ? Game.Scheduler.directiveFor(s, char.id)
+      : { participant: false, goal: "", mustNot: [] };
+    var turn = Math.max(1, s.scene.turns);
+
+    var system = worldSystem(s, char);
+
+    var blocks = [];
+    blocks.push(block("场景",
+      "第" + s.day + "天 · " + Game.State.slotLabel() + " · " + Game.State.placeName(s.place)));
+
+    blocks.push(block("在场", Game.State.presentChars().length
+      ? Game.State.presentChars().map(function (c) { return charNameOf(c) + (c.id === char.id ? "（你）" : ""); }).join("、")
+      : "只有玩家"));
+
+    var scenario = charField(char, "scenario", "");
+    if (scenario) blocks.push(block("角色场景补充", scenario));
+
+    slotTextBlocks(s, char, "world", "beforeMemory").forEach(function (b) { blocks.push(b); });
+
+    var earlier = Game.Memory.earlierTimeline(s, char.id);
+    blocks.push(block("更早的记忆（从早到晚；摘要按覆盖的记录范围排在里面）", earlier.length
+      ? earlier.join("\n")
+      : "（暂时没有更早的记忆）"));
+
+    var sceneLines = Game.Memory.sceneTimeline(s, char.id);
+    blocks.push(block("本场记录（从早到晚，按记录序号排列；包含旁白、事件结果、台词和只有你知道的内心）", sceneLines.length
+      ? sceneLines.join("\n")
+      : "（这一场还没有记录）"));
+
+    if (dir.participant && dir.goal) {
+      blocks.push(block("本场你想推进的事",
+        dir.goal + "\n（这是这一整场的方向，不是这一句就要说完的事；也不要把它直接讲出来。）"));
+    }
+    if (dir.participant && dir.mustNot.length) {
+      blocks.push(block("本场不要做", dir.mustNot.join("、")));
+    }
+
+    // 任务系统骨架留的口子：现在 promptBlock 返回空字符串，不会出现在请求里
+    var taskText = "";
+    try {
+      if (Game.Tasks && Game.Tasks.promptBlock) taskText = Game.Tasks.promptBlock(s, char.id) || "";
+    } catch (e) { taskText = ""; }
+    if (taskText) blocks.push(block("任务", taskText));
+
+    slotTextBlocks(s, char, "world", "beforeFinal").forEach(function (b) { blocks.push(b); });
+
+    var pace;
+    if (turn <= 1) pace = "这是本场第一次开口。只走一小步：打个招呼、问一句、或者干脆不接话，不要把事情谈完。";
+    else if (turn === 2) pace = "本场第二轮。可以透出一点态度，但还不要把目的说穿。";
+    else pace = "本场已经聊了 " + turn + " 轮。可以往前推一步，但仍然只写你自己的这一部分。";
+    blocks.push(block("这一轮的节奏", pace));
+
+    var postHistory = charField(char, "post_history_instructions", "");
+    if (postHistory) blocks.push(block("角色补充指令", postHistory));
+
+    blocks.push("玩家刚说：「" + playerText + "」。\n请以「" + charNameOf(char) + "」的口吻自然回应当前大世界场景：推进一点，但不要替玩家行动或说话。");
+
+    return {
+      kind: "chat",
+      mode: "world",
+      to: char.id,
+      toName: charNameOf(char),
+      audience: [char.id],
+      chatId: "scene",
+      eventId: ev ? ev.id : null,
+      directive: dir,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: blocks.join("\n\n") }
+      ]
+    };
+  }
+
+  /* ---- 微信私聊的请求
+   * 每个角色各自一部手机、一个微信；私聊只发短消息（只有台词），不写动作旁白。
+   * 长期记忆 + 本场知道的事 + 当前私聊最近 12 条合并成一条按时间排序的时间线；
+   * 他发过/听过的话都会记进流水账（witnesses 里有他），所以之后在大世界的请求里他也带着这些记忆。
+   */
+  function buildPhoneRequest(s, char, chat, playerText) {
+    var label = Game.Memory.chatLabelOf(s, chat.id) || "私聊";
+    var system = phoneSystem(s, char);
+
+    var blocks = [];
+    blocks.push(block("场景：微信私聊",
+      "你（" + charNameOf(char) + "）和玩家的手机微信，一对一。随时可以发，不消耗游戏里的时段。"));
+
+    var pScenario = charField(char, "scenario", "");
+    if (pScenario) blocks.push(block("角色场景补充", pScenario));
+
+    slotTextBlocks(s, char, "phone", "beforeMemory").forEach(function (b) { blocks.push(b); });
+
+    var timeline = Game.Memory.phoneTimeline(s, char.id, chat.id, 12);
+    blocks.push(block("记忆与当前私聊时间线（从早到晚，按时间 / 记录序号排列；〔当前私聊〕是你和玩家的微信，其他来源会标出来）", timeline.length
+      ? timeline.join("\n")
+      : "（暂时没有值得记住的事，这个聊天里也还没有消息）"));
+
+    var taskText = "";
+    try {
+      if (Game.Tasks && Game.Tasks.promptBlock) taskText = Game.Tasks.promptBlock(s, char.id) || "";
+    } catch (e) { taskText = ""; }
+    if (taskText) blocks.push(block("任务", taskText));
+
+    slotTextBlocks(s, char, "phone", "beforeFinal").forEach(function (b) { blocks.push(b); });
+
+    var pPost = charField(char, "post_history_instructions", "");
+    if (pPost) blocks.push(block("角色补充指令", pPost));
+
+    blocks.push("玩家刚发：「" + playerText + "」。\n请以「" + charNameOf(char) + "」的口吻，用微信短消息回复（只写台词；可分行连发，最多 3 条；不写动作、心理和旁白）。");
+
+    return {
+      kind: "chat",
+      mode: "phone",
+      channel: "phone",
+      to: char.id,
+      toName: charNameOf(char),
+      audience: [char.id],
+      chatId: chat.id,
+      chatType: "private",
+      chatLabel: label,
+      eventId: null,
+      directive: { eventId: null, title: "", participant: false, goal: "", mustNot: [], participants: [] },
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: blocks.join("\n\n") }
+      ]
+    };
+  }
+
+  /* ---- 回复解析 ---- */
+
+  // 大世界回复：自然文本，不要求任何标记，整段原文作为一条公开文本
+  // 返回 { raw, text, segments }；以后的正则 + 高级渲染可基于 raw 重新分段渲染
+  function parseWorldReply(raw) {
+    var text = String(raw == null ? "" : raw).replace(/\r\n?/g, "\n").trim();
+    return {
+      raw: text,
+      text: text,
+      segments: [{ type: "text", text: text, visibility: "public" }]
+    };
+  }
+
+  // 微信私聊回复：多条连发按行拆开，最多 3 条；每条去掉行首的列表编号/圆点
+  function parsePhoneReply(raw) {
+    var text = String(raw == null ? "" : raw).replace(/\r\n?/g, "\n").trim();
+    if (!text) return [];
+    var lines = text.split("\n").map(function (l) {
+      return l.replace(/^\s*(?:[-•·]\s*|\d+\s*[.、)）]\s*)/, "").trim();
+    }).filter(Boolean);
+    if (!lines.length) return [];
+    if (lines.length > 3) lines = [lines[0], lines[1], lines.slice(2).join(" ")];
+    return lines;
+  }
+
+  /* ---- 隔离自检 ----
+   * 拿发给某个角色的完整内容，去比对流水账里"他不在场"的记录。
+   * 命中的就是疑似泄漏：他在这次请求里，看到了本该看不到的东西。
+   *
+   * 有一种情况不算泄漏：同一句话他本来就从别处听得到（比如别人在群里
+   * 原样复述了一遍）。所以命中之后，还要看这句话是不是"他本来就能听到的"。
+   */
+  function scanLeaks(s, charId, payload) {
+    var audible = s.log.filter(function (r) {
+      return r.kind !== "phone" && r.text && r.witnesses.indexOf(charId) >= 0;
+    });
+
+    var hits = [];
+    s.log.forEach(function (r) {
+      if (r.kind === "scene" || r.kind === "phone") return;
+      if (!r.witnesses.length) return;
+      if (r.witnesses.indexOf(charId) >= 0) return;  // 他确实在场，不算泄漏
+
+      var t = (r.text || "").trim();
+      if (t.length < 6) return;
+      var probe = t.slice(0, Math.min(16, t.length));
+      if (payload.indexOf(probe) < 0) return;
+
+      var explainable = audible.some(function (v) { return v.text.indexOf(probe) >= 0; });
+      if (explainable) return;
+
+      hits.push({ seq: r.seq, kind: r.kind, text: t.slice(0, 48) });
+    });
+    return hits;
+  }
+
+  // 把一次调用的请求 messages 摊成纯文本（调试面板 / 自检 / 复制都用它）
+  function payloadText(entry) {
+    var msgs = (entry && entry.request && entry.request.messages) ||
+      (entry && entry.messages) || [];
+    return msgs.map(function (m) {
+      return "[" + m.role + "]\n" + m.content;
+    }).join("\n\n");
+  }
+
+  /* ---- 接口地址规整 ---- */
+
+  function normalizeEndpoint(raw) {
+    var e = String(raw || "").trim().replace(/\/+$/, "");
+    if (!e) return "";
+    // 允许只填域名，自动补 https
+    if (!/^https?:\/\//i.test(e)) e = "https://" + e;
+    // 允许把整条 chat/completions 贴进来
+    e = e.replace(/\/chat\/completions$/i, "");
+    return e;
+  }
+
+  function describeError(err) {
+    if (!err) return "未知错误";
+    if (err.name === "AbortError") {
+      return "请求超时（" + Math.round(TIMEOUT_MS / 1000) + " 秒没有响应）。可以点重试，或检查接口地址是否可达。";
+    }
+    var msg = err.message || String(err);
+    if (/Failed to fetch|fetch failed|NetworkError|Load failed|network error|ERR_CONNECTION|ERR_NAME/i.test(msg)) {
+      return "请求发不出去：" + msg +
+        "\n常见原因：接口地址写错；网络不通；或者浏览器把这个接口的跨域请求拦住了（很多接口不允许网页直连）。" +
+        "\n如果是跨域被拦，用文件夹里的 proxy.py 起一个本地转发，接口地址填 http://127.0.0.1:8787/v1 就行。";
+    }
+    return msg;
+  }
+
+  /* ---- 从响应里取正文 ----
+   * 各家返回格式不完全一样：
+   *   标准             choices[0].message.content = "文字"
+   *   多模态/新版      content = [{type:"text", text:"文字"}, ...]
+   *   老接口           choices[0].text
+   *   推理模型         正文为空，思维链在 message.reasoning 里（不能当台词用）
+   */
+  function extractText(choice) {
+    var out = { text: "", finish: "", hasReasoning: false, reasoning: "", shape: "无 choices" };
+    if (!choice) return out;
+
+    var msg = choice.message || {};
+    out.finish = choice.finish_reason || "";
+    var rz = msg.reasoning || msg.reasoning_content || "";
+    out.reasoning = typeof rz === "string" ? rz : (rz ? JSON.stringify(rz) : "");
+    out.hasReasoning = !!out.reasoning;
+    out.shape = "choices[0].message.content = " + (msg.content === undefined ? "（没有这个字段）" : JSON.stringify(msg.content).slice(0, 40));
+
+    var c = msg.content;
+    if (typeof c === "string") {
+      out.text = c.trim();
+    } else if (Array.isArray(c)) {
+      out.text = c.map(function (p) {
+        if (typeof p === "string") return p;
+        if (p && typeof p.text === "string") return p.text;
+        return "";
+      }).join("").trim();
+    }
+    if (!out.text && typeof choice.text === "string") out.text = choice.text.trim();
+    return out;
+  }
+
+  /* ---- 调用记录 ---- */
+
+  function cloneMessages(messages) {
+    return (messages || []).map(function (m) {
+      return { role: m.role, content: m.content };
+    });
+  }
+
+  function nextN(s) {
+    return (Array.isArray(s.calls) && s.calls.length) ? (s.calls[s.calls.length - 1].n + 1) : 1;
+  }
+
+  function newEntry(s, req) {
+    var to = req.to || "";
+    var cfg = s.settings || {};
+    var audience = Array.isArray(req.audience)
+      ? req.audience.slice()
+      : (/^__/.test(to) ? [] : [to]);
+    return {
+      n: nextN(s),
+      at: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+      atTs: Date.now(),
+      kind: req.kind || "chat",
+      mode: req.mode || (req.channel === "phone" ? "phone" : ((req.kind || "chat") === "chat" && req.chatId === "scene" ? "world" : "")),
+      to: to,
+      toName: req.toName || to,
+      audience: audience,
+      chatId: req.chatId != null ? req.chatId : "scene",
+      channel: req.channel || (req.chatId && req.chatId !== "scene" ? "phone" : "scene"),
+      chatType: req.chatType || null,
+      chatLabel: req.chatLabel || null,
+      eventId: req.eventId || null,
+      url: "",
+      model: "",
+      params: {},
+      // 请求：完整 messages 原文（绝不存 headers / Authorization / apiKey）
+      request: { messages: cloneMessages(req.messages) },
+      response: { ok: false, status: null, text: "", reasoning: "", finish_reason: "", raw: "", error: "" },
+      leaks: [],
+      ms: 0
+    };
+  }
+
+  function push(s, entry) {
+    if (!Array.isArray(s.calls)) s.calls = [];
+    s.calls.push(entry);
+    if (s.calls.length > MAX_CALLS) s.calls.splice(0, s.calls.length - MAX_CALLS);
+  }
+
+  /* ---- 调用 ---- */
+
+  function maxTokensFor(cfg, req) {
+    var globalMax = Number(cfg && cfg.maxTokens) > 0 ? Number(cfg.maxTokens) : 1200;
+    var defs = (window.GameData && GameData.rules && GameData.rules.reply) || {};
+    var mode = req && req.mode;
+    var modeMax = (mode && defs[mode] && Number(defs[mode].maxTokens) > 0) ? Number(defs[mode].maxTokens) : 0;
+    return modeMax > 0 ? Math.min(globalMax, modeMax) : globalMax;
+  }
+
+  function mockReply(req) {
+    var s = Game.State.get();
+    if (req.mode === "world") {
+      var wpool = MOCK_WORLD[req.to] || MOCK_WORLD._default;
+      var wi = (s.seq + (req.eventId ? req.eventId.length : 0)) % wpool.length;
+      return wpool[wi];
+    }
+    var pool = MOCK[req.to] || MOCK._default;
+    var idx = (s.seq + (req.eventId ? req.eventId.length : 0)) % pool.length;
+    return "〔模拟〕" + pool[idx];
+  }
+
+  async function call(req, opts) {
+    opts = opts || {};
+    var s = Game.State.get();
+    var cfg = s.settings;
+    var t0 = Date.now();
+    var entry = newEntry(s, req);
+
+    // 每条调用都会进 s.calls：对话失败要能重试，所以 failed 也记录（错误写在 response.error）
+    function done(result) {
+      entry.ms = Date.now() - t0;
+      if (result.ok && entry.kind === "chat" && Game.State.charById(entry.to)) {
+        entry.leaks = scanLeaks(s, entry.to, payloadText(entry));
+        result.leaks = entry.leaks;
+      }
+      push(s, entry);
+      result.entry = entry;
+      return result;
+    }
+
+    if (cfg.mock) {
+      await new Promise(function (r) { setTimeout(r, 120); });
+      entry.params = { max_tokens: maxTokensFor(cfg, req) };
+      entry.response = { ok: true, status: 0, text: mockReply(req), reasoning: "", finish_reason: "mock", raw: "", error: "" };
+      return done({ ok: true, text: entry.response.text, error: "" });
+    }
+
+    var base = normalizeEndpoint(cfg.endpoint);
+    if (!base) {
+      entry.response.error = "还没填接口地址。点右上角「设置」填接口地址、模型名和密钥。";
+      return done({ ok: false, error: entry.response.error });
+    }
+    if (!cfg.model) {
+      entry.response.error = "还没填模型名。点右上角「设置」填一下。";
+      return done({ ok: false, error: entry.response.error });
+    }
+
+    var url = base + "/chat/completions";
+    entry.url = url;
+    entry.model = cfg.model;
+
+    var payload = {
+      model: cfg.model,
+      messages: req.messages,
+      temperature: 0.9,
+      max_tokens: maxTokensFor(cfg, req)
+    };
+    // 推理模型会把额度花在思考上，正文就空了。noThink 时明确要求关掉思考
+    if (opts.noThink) payload.reasoning = { enabled: false };
+
+    entry.params = { temperature: payload.temperature, max_tokens: payload.max_tokens };
+    if (payload.reasoning) entry.params.reasoning = payload.reasoning;
+    if (opts.noThink) entry.noThink = true;
+
+    var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = setTimeout(function () { if (controller) controller.abort(); }, TIMEOUT_MS);
+
+    try {
+      var resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + (cfg.apiKey || "")
+        },
+        body: JSON.stringify(payload),
+        signal: controller ? controller.signal : undefined
+      });
+      clearTimeout(timer);
+
+      var raw = await resp.text();
+      var data = null;
+      try { data = JSON.parse(raw); } catch (e) { data = null; }
+      entry.response.raw = String(raw);   // 完整保存，不截断
+      entry.response.status = resp.status;
+
+      if (!resp.ok) {
+        var detail = (data && data.error)
+          ? (data.error.message || JSON.stringify(data.error))
+          : (raw || "").slice(0, 300);
+        entry.response.error = "HTTP " + resp.status + "：" + detail;
+        return done({ ok: false, error: entry.response.error, status: resp.status });
+      }
+
+      if (!data) {
+        entry.response.error = "接口返回的不是 JSON，开头是：" + String(raw).slice(0, 200);
+        return done({ ok: false, error: entry.response.error });
+      }
+
+      var got = extractText(data.choices && data.choices[0]);
+      entry.response.reasoning = got.reasoning || "";
+      entry.response.finish_reason = got.finish || "";
+      if (!got.text) {
+        var why = "接口没给出正文（" + got.shape + "；finish_reason: " + (got.finish || "未给") + "）";
+        if (got.hasReasoning) {
+          why += "\n这个回复把额度花在“思考”上了，正文被挤没了。";
+          entry.response.error = why + "\n直接点下面的「重试」就行——重试会自动关掉思考再发一次。";
+          entry.code = "REASONING_ATE_TOKENS";
+        } else {
+          entry.response.error = why + "\n可以：①去「设置」把「每次最多生成」调大；②换个模型（这个模型可能不擅长纯文字回复）。";
+          entry.code = "NO_CONTENT";
+        }
+        return done({ ok: false, error: entry.response.error, code: entry.code });
+      }
+
+      entry.response.ok = true;
+      entry.response.text = got.text;
+      return done({ ok: true, text: got.text, error: "" });
+    } catch (err) {
+      clearTimeout(timer);
+      entry.response.error = describeError(err);
+      return done({ ok: false, error: entry.response.error });
+    }
+  }
+
+  // 设置页的"测试连接"：也算一次模型调用，同样记录（kind: ping）
+  async function ping() {
+    var s = Game.State.get();
+    if (s.settings.mock) return { ok: true, text: "现在是模拟模式，不需要联网。切到「真实接口」再测。" };
+    var req = {
+      kind: "ping",
+      to: "__ping__",
+      toName: "连接测试",
+      audience: [],
+      chatId: null,
+      eventId: null,
+      messages: [
+        { role: "system", content: "你是接口连通性测试。只回四个字：连接正常。" },
+        { role: "user", content: "ping" }
+      ]
+    };
+    return call(req);
+  }
+
+  return {
+    MAX_CALLS: MAX_CALLS,
+    buildRequest: buildRequest,
+    buildPhoneRequest: buildPhoneRequest,
+    call: call,
+    ping: ping,
+    payloadText: payloadText,
+    scanLeaks: scanLeaks,
+    normalizeEndpoint: normalizeEndpoint,
+    parseWorldReply: parseWorldReply,
+    parsePhoneReply: parsePhoneReply,
+    maxTokensFor: maxTokensFor
+  };
+})();

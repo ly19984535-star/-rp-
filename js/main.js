@@ -1,0 +1,58 @@
+/* 装配 —— 按顺序把各模块接起来，本身不含规则
+ *
+ * 启动顺序（阶段一改成异步）：
+ *   1 await State.load()   打开存储（IndexedDB→localStorage 回退）＋自动迁移 v1 旧档
+ *   2 数据检查 + Scheduler.boot
+ *   3 UI.init ＋ 挂上“存档失败”提示
+ */
+(async function () {
+  "use strict";
+
+  try {
+    await Game.State.load();
+  } catch (e) {
+    console.error("读取存档失败（会从新的一局开始）：", e);
+  }
+
+  var s = Game.State.get();
+  var problems = Game.Scheduler.validate();
+  if (problems.total > 0) {
+    console.warn("数据检查发现问题（调试面板里也能看到）：", problems);
+  }
+
+  Game.Scheduler.boot(s);
+  Game.UI.init();
+
+  // 保存失败 → 界面上方出现红色横幅（含重试 / 导出）；恢复后自动收起
+  Game.State.onSaveError(function (msg) { Game.UI.showSaveError(msg); });
+  Game.UI.showSaveError(Game.State.saveError());
+
+  // 存储降级要提前说一声（每种情况只说一次，记在 localStorage 里）
+  function noticeOnce(key, msg) {
+    try {
+      if (window.localStorage.getItem(key)) return;
+      window.localStorage.setItem(key, "1");
+    } catch (e) { /* 记不住也没关系，下次再说一遍 */ }
+    setTimeout(function () { Game.UI.toast(msg); }, 500);
+  }
+  try {
+    var mode = Game.Store.mode();
+    if (mode === "localstorage") {
+      noticeOnce("textgame.notice.idbfallback.v2",
+        "这个浏览器不让本地文件用 IndexedDB，已退回旧的本地存储（容量约 5MB，建议偶尔去调试面板「导出存档」备份）。");
+    } else if (mode === "memory") {
+      noticeOnce("textgame.notice.nostore.v2",
+        "这个浏览器不允许本地存档，进度不会自动保存。可以在调试面板里手动导出。");
+    }
+  } catch (e) { /* 忽略 */ }
+
+  // 关页面/切标签前再催一次保存
+  window.addEventListener("pagehide", function () {
+    try { Game.State.save(); } catch (e) {}
+  });
+
+  // 让双击打开时也能看见有没有数据问题
+  window.addEventListener("error", function (e) {
+    console.error("运行时错误：", e.message);
+  });
+})();

@@ -1,0 +1,743 @@
+#!/usr/bin/env node
+/* 浏览器冒烟测试（可选）—— 用本机 Edge（Chromium）无头模式打开真正的 index.html，
+ * 在页面里跑阶段一的界面级验收。用法：
+ *
+ *     node tests/browser-smoke.js
+ *
+ * 需要本机装了 Edge：C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe
+ * （或设置环境变量 EDGE_PATH 指到别的 Chromium 内核浏览器）
+ *
+ * 它检查：
+ *   B1 双击打开（file://）能正常启动；存档走 IndexedDB，没有报错
+ *   B2 旧的 localStorage v1 存档自动迁移到 IndexedDB，旧原文保留、备份存在
+ *   B3 大世界走一遍：晚上咖啡店 私下告诉同事 → 对在场所有人说 → 结束本场 → 摘要弹窗出现两份（分组）
+ *      → 改一份 → 保存 → 流水账里有两条摘要、witnesses 各是各的
+ *   B4 调试面板：模型调用有筛选 chips、可筛选、每条有完整请求体
+ *   B5 保存失败横幅：写失败时出现、重试成功后消失
+ *   B6 页面全程没有未捕获的运行时错误；测试事件默认关闭
+ *   B7 新界面：上半地图热点+场景插画+场景信息；下半频道列表（大世界 + 每个角色一个微信私聊）
+ *      → 私聊发消息（只有台词，对方必回）→ 未读红点打开清零 → 删窗口（记忆保留）→ 连记忆一起删
+ *      → 调试面板微信私聊 / 任务（骨架）区块；全程不推时段不改数值
+ */
+"use strict";
+
+const { spawn } = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const http = require("http");
+
+const ROOT = path.join(__dirname, "..");
+const INDEX = path.join(ROOT, "index.html");
+const EDGE = process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const PORT = 9333;
+const url = "file:///" + INDEX.replace(/\\/g, "/");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function getJson(u) {
+  return new Promise((resolve, reject) => {
+    http.get(u, (res) => {
+      let d = "";
+      res.on("data", (c) => (d += c));
+      res.on("end", () => { try { resolve(JSON.parse(d)); } catch (e) { reject(e); } });
+    }).on("error", reject);
+  });
+}
+
+async function main() {
+  if (!fs.existsSync(EDGE)) throw new Error("找不到浏览器：" + EDGE + "（可以用环境变量 EDGE_PATH 指定）");
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "textgame-smoke-"));
+  const proc = spawn(EDGE, [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--window-size=390,844",
+    "--remote-debugging-port=" + PORT,
+    "--user-data-dir=" + profile,
+    "about:blank"
+  ], { stdio: "ignore" });
+
+  let ws = null;
+  const cleanup = () => { try { if (ws) ws.close(); } catch (e) {} try { proc.kill(); } catch (e) {} };
+  try {
+    // 等调试端口
+    let wsUrl = null;
+    for (let i = 0; i < 80 && !wsUrl; i++) {
+      try {
+        const list = await getJson("http://127.0.0.1:" + PORT + "/json/list");
+        const page = list.filter((t) => t.type === "page")[0];
+        if (page && page.webSocketDebuggerUrl) wsUrl = page.webSocketDebuggerUrl;
+      } catch (e) { /* 还没起来 */ }
+      if (!wsUrl) await sleep(250);
+    }
+    if (!wsUrl) throw new Error("Edge 调试端口没起来");
+
+    ws = new WebSocket(wsUrl);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("WS 连不上")); });
+
+    let seq = 0;
+    const pending = new Map();
+    const exceptions = [];
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && pending.has(msg.id)) {
+        const { res, rej } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) rej(new Error(JSON.stringify(msg.error)));
+        else res(msg.result);
+      } else if (msg.method === "Runtime.exceptionThrown") {
+        const d = msg.params.exceptionDetails;
+        exceptions.push((d.exception && d.exception.description) || d.text || "未知异常");
+      }
+    };
+    const send = (method, params) => new Promise((res, rej) => {
+      const id = ++seq;
+      pending.set(id, { res, rej });
+      ws.send(JSON.stringify({ id, method, params: params || {} }));
+    });
+    await send("Runtime.enable");
+    await send("Page.enable");
+
+    const evalJs = async (expression) => {
+      const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) {
+        throw new Error("页面抛错：" + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
+      }
+      return r.result.value;
+    };
+    const waitFor = async (expr, timeoutMs, label) => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < (timeoutMs || 8000)) {
+        try { if (await evalJs(expr)) return true; } catch (e) { /* 页面还在加载 */ }
+        await sleep(120);
+      }
+      throw new Error("等待超时：" + (label || expr));
+    };
+    const navigate = async (u) => {
+      await send("Page.navigate", { url: u });
+      await sleep(300);
+      await waitFor("document.readyState === 'complete' && window.Game && window.Game.UI && !!Game.State.get() && !!document.getElementById('hud-day') && document.getElementById('hud-day').textContent.length > 0", 10000, "页面启动");
+    };
+
+    const checks = [];
+    const ok = (name, cond, detail) => {
+      if (!cond) throw new Error(name + (detail ? "：" + detail : ""));
+      checks.push(name);
+      console.log("  ✔ " + name);
+    };
+
+    /* ---------- B1 启动与存储 ---------- */
+    await navigate(url + "?test=0");
+    const mode = await evalJs("Game.Store.mode()");
+    ok("B1 页面启动成功（file:// 双击路径）", true);
+    console.log("      · 存储模式 = " + mode + (await evalJs("Game.Store.fallbackReason()") ? "（原因：" + (await evalJs("Game.Store.fallbackReason()")) + "）" : ""));
+    ok("B1 没有未捕获异常（启动）", exceptions.length === 0, exceptions.join(" | "));
+    ok("B6 测试事件默认关闭", await evalJs("window.GameDataTest.on() === false && !GameData.events.some(function(e){ return /^t[3478]_/.test(e.id); })"));
+
+    await evalJs("Game.State.get().day = 1; Game.State.save(); Game.State.flush()");
+    ok("B1 存档写入成功（saveError 为空）", (await evalJs("Game.State.saveError()")) === "");
+    if (mode === "indexeddb") {
+      const inIdb = await evalJs(`(function(){
+        return new Promise(function(resolve){
+          var req = indexedDB.open("textgame", 1);
+          req.onsuccess = function(){
+            var db = req.result;
+            var g = db.transaction("saves","readonly").objectStore("saves").get("current");
+            g.onsuccess = function(){ db.close(); resolve(typeof g.result === "string" && JSON.parse(g.result).version === 5); };
+            g.onerror = function(){ db.close(); resolve("error"); };
+          };
+          req.onerror = function(){ resolve("open-error"); };
+        });
+      })()`);
+      ok("B1 存档真的进了 IndexedDB（version 5）", inIdb === true, String(inIdb));
+    }
+
+    /* ---------- B2 旧存档迁移 ---------- */
+    const v1 = {
+      version: 1, bootstrapped: true, day: 3, slotIndex: 1, place: "cafe",
+      stats: { stamina: 50, stress: 60, familiarity: 7 },
+      flags: {}, firedOnce: {}, firedAt: {}, outcome: {}, crossed: {}, pendingCross: {}, issued: {},
+      actionUsed: true, chat: { mode: "group", target: null },
+      active: [], queue: [], queueTrace: null, invites: [],
+      scene: { turns: 0, said: "", startSeq: 0 },
+      log: [{ seq: 1, day: 1, slot: "morning", place: "home", kind: "say", speaker: "player", text: "旧存档里的话", witnesses: ["colleague"], eventId: null }],
+      statLog: [],
+      requests: [{ n: 1, at: "10:00:00", to: "colleague", toName: "同事·林岸", eventId: null, messages: [{ role: "system", content: "旧s" }, { role: "user", content: "旧u" }], reply: "旧r", error: "", leaks: [], url: "", model: "" }],
+      seq: 1, seed: 42, settings: { mock: true, endpoint: "", model: "", apiKey: "", maxTokens: 1200 },
+      lastEndAt: 0, lastSettle: null, lastSkip: null
+    };
+    const v1raw = JSON.stringify(v1);
+    // 清掉新存档 + 放一份旧档，然后刷新页面
+    await evalJs(`(function(raw){
+      localStorage.clear();
+      localStorage.setItem("textgame.save.v1", raw);
+      return new Promise(function(resolve, reject){
+        var req = indexedDB.open("textgame", 1);
+        req.onupgradeneeded = function(){ var d = req.result; if (!d.objectStoreNames.contains("saves")) d.createObjectStore("saves"); };
+        req.onsuccess = function(){
+          var db = req.result;
+          var tx = db.transaction("saves","readwrite");
+          tx.objectStore("saves").clear();
+          tx.oncomplete = function(){
+            db.close();
+            setTimeout(function(){ location.reload(); resolve(true); }, 50);
+          };
+          tx.onerror = function(){ db.close(); reject(tx.error); };
+        };
+        req.onerror = function(){ reject(req.error); };
+      });
+    })(${JSON.stringify(v1raw)})`);
+    await sleep(400);
+    await waitFor("document.readyState === 'complete' && window.Game && Game.UI && !!Game.State.get() && document.getElementById('hud-day').textContent.indexOf('3') >= 0", 10000, "刷新后迁移完成");
+    const mig = await evalJs("JSON.stringify({ v: Game.State.get().version, day: Game.State.get().day, info: Game.State.loadInfo(), legacySame: localStorage.getItem('textgame.save.v1'), chatId: Game.State.get().log[0].chatId, calls: Game.State.get().calls.length, hasReq: ('requests' in Game.State.get()) })");
+    const m = JSON.parse(mig);
+    ok("B2 旧存档自动迁移成 v5（第 3 天保留，旧 stats 拆成两套数值）", m.v === 5 && m.day === 3 && m.chatId === "scene" && m.calls === 1 && m.hasReq === false, mig);
+    ok("B2 loadInfo 标记迁移过", m.info.migratedFromV1 === true, mig);
+    ok("B2 旧 localStorage 原文原样保留", m.legacySame === v1raw);
+    if (mode === "indexeddb") {
+      const backup = await evalJs(`(function(){
+        return new Promise(function(resolve){
+          var req = indexedDB.open("textgame", 1);
+          req.onsuccess = function(){
+            var db = req.result;
+            var g = db.transaction("saves","readonly").objectStore("saves").get("backup:v1");
+            g.onsuccess = function(){ db.close(); resolve(g.result === ${JSON.stringify(v1raw)}); };
+            g.onerror = function(){ db.close(); resolve(false); };
+          };
+        });
+      })()`);
+      ok("B2 IndexedDB 里另存了旧档备份 backup:v1", backup === true);
+    }
+    await evalJs("Game.State.flush()");
+
+    /* ---------- B3 界面走一遍：私下告诉同事 → 群聊 → 结束本场 → 分组摘要 → 保存 ---------- */
+    await evalJs(`(function(){
+      var s = Game.State.get();
+      s.settings.mock = true;
+      s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+      s.log = []; s.seq = 0; s.calls = []; s.active = []; s.queue = []; s.summaryDraft = null;
+      Game.Scheduler.startSceneAtPlace(s);
+      Game.UI.refreshAll();
+      return true;
+    })()`);
+    await waitFor("document.querySelector('#chat-modes [data-target=\"colleague\"]')", 4000, "私下同事按钮");
+    await evalJs(`document.querySelector('#chat-modes [data-target="colleague"]').click();`);
+    await evalJs(`(function(){ var i = document.getElementById('say-input'); i.value = '暗号是「蓝鲸不要回头」，只告诉你一个人。'; document.getElementById('btn-say').click(); return true; })()`);
+    await waitFor("document.getElementById('dialog').textContent.indexOf('〔模拟〕') >= 0", 6000, "同事回话");
+    await evalJs(`new Promise(function(r){ setTimeout(r, 150); })`);
+    await evalJs(`document.querySelector('#chat-modes [data-mode="group"]').click();`);
+    await evalJs(`(function(){ var i = document.getElementById('say-input'); i.value = '今晚先到这儿，明天见。'; document.getElementById('btn-say').click(); return true; })()`);
+    await waitFor("document.getElementById('btn-say').disabled === false", 8000, "群聊回话结束");
+    await sleep(300);
+
+    await evalJs(`document.getElementById('btn-end').click(); true`);
+    await waitFor("!document.getElementById('overlay').classList.contains('hidden') && document.getElementById('sheet-title').textContent === '本场摘要'", 8000, "摘要弹窗");
+    const sheetInfo = JSON.parse(await evalJs(`JSON.stringify({
+      taCount: document.querySelectorAll('#sheet-body textarea').length,
+      heads: Array.prototype.map.call(document.querySelectorAll('#sheet-body h4'), function(h){ return h.textContent; }),
+      html: document.getElementById('sheet-body').textContent
+    })`));
+    ok("B3 摘要弹窗按“谁能看到”出现两份", sheetInfo.taCount === 2, JSON.stringify(sheetInfo.heads));
+    const pubHead = sheetInfo.heads.some((h) => h.includes("店主·周") && h.includes("同事·林岸"));
+    const privHead = sheetInfo.heads.some((h) => h.includes("同事·林岸") && !h.includes("店主·周"));
+    ok("B3 一份是全体在场、一份是只有同事", pubHead && privHead, JSON.stringify(sheetInfo.heads));
+
+    // 公开组（第一份）里不能有暗号，只有同事那份有
+    const vals = JSON.parse(await evalJs(`JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#sheet-body textarea'), function(t){ return t.value; }))`));
+    ok("B3 全体在场那份摘要里没有暗号", !vals[0].includes("蓝鲸"), vals[0]);
+    ok("B3 只有同事那份摘要里有暗号", vals[1].includes("蓝鲸"), vals[1]);
+
+    // 手改公开那份，再保存
+    await evalJs(`(function(){ var t = document.querySelectorAll('#sheet-body textarea')[0]; t.value = t.value + '（手改）'; document.getElementById('sum-save').click(); return true; })()`);
+    await waitFor("document.getElementById('overlay').classList.contains('hidden')", 4000, "保存后弹窗关闭");
+    const sums = JSON.parse(await evalJs(`JSON.stringify(Game.State.get().log.filter(function(r){ return r.kind === 'summary'; }).map(function(r){ return { w: r.witnesses, t: r.text }; }))`));
+    ok("B3 保存后流水账里有两条摘要", sums.length === 2, JSON.stringify(sums));
+    const pub = sums.filter((x) => x.w.length === 2)[0];
+    const priv = sums.filter((x) => x.w.length === 1 && x.w[0] === "colleague")[0];
+    ok("B3 公开摘要已手改且没有暗号", !!pub && pub.t.includes("（手改）") && !pub.t.includes("蓝鲸"));
+    ok("B3 同事私下的摘要含暗号、只记给同事", !!priv && priv.t.includes("蓝鲸"));
+
+    /* ---------- B4 调试面板 ---------- */
+    await evalJs(`document.getElementById('btn-debug').click(); true`);
+    await waitFor("document.querySelectorAll('#sheet-body [data-call-filter]').length >= 4", 4000, "调试面板模型调用筛选");
+    const dbg1 = JSON.parse(await evalJs(`JSON.stringify({
+      filters: Array.prototype.map.call(document.querySelectorAll('#sheet-body [data-call-filter]'), function(b){ return b.getAttribute('data-call-filter') + ':' + b.textContent; }),
+      calls: document.querySelectorAll('#sheet-body .call').length,
+      hasPayload: Array.prototype.every.call(document.querySelectorAll('#sheet-body .call pre.payload'), function(p){ return p.textContent.indexOf('[system]') >= 0; }),
+      text: document.getElementById('sheet-body').textContent
+    })`));
+    ok("B4 调试面板有模型调用筛选（全部/角色/摘要/压缩/连接测试）", dbg1.filters.some((f) => f.startsWith("all:")) && dbg1.filters.some((f) => f.startsWith("colleague:")) && dbg1.filters.some((f) => f.startsWith("kind:summary")), JSON.stringify(dbg1.filters));
+    ok("B4 每次调用都有完整请求体", dbg1.calls > 0 && dbg1.hasPayload === true, "calls=" + dbg1.calls);
+    ok("B4 调试面板能看到记忆视角/摘要分组等区块", dbg1.text.includes("记忆视角") && dbg1.text.includes("模型调用"));
+
+    // 筛选：点同事
+    await evalJs(`document.querySelector('#sheet-body [data-call-filter="colleague"]').click(); true`);
+    await sleep(200);
+    const filtered = JSON.parse(await evalJs(`JSON.stringify({
+      count: document.querySelectorAll('#sheet-body .call').length,
+      allToCol: Array.prototype.every.call(document.querySelectorAll('#sheet-body .call .call-head'), function(h){ return h.textContent.indexOf('→ 同事·林岸') >= 0; }),
+      filters: document.querySelectorAll('#sheet-body [data-call-filter]').length
+    })`));
+    ok("B4 按同事筛选后只剩发给同事的调用", filtered.count > 0 && filtered.allToCol === true && filtered.filters >= 4, JSON.stringify(filtered));
+    // 复制文本不含密钥（mock 模式，没有密钥；主要验证函数能出文本）
+    const copyText = await evalJs(`Game.Debug.callText(Game.State.get().calls[Game.State.get().calls.length - 1])`);
+    ok("B4 单条调用可拼出可复制文本（请求+回复）", typeof copyText === "string" && copyText.includes("【请求】") && copyText.includes("【回复】"), copyText.slice(0, 60));
+    await evalJs(`document.querySelector('#sheet-body [data-call-filter="all"]').click(); true`);
+    await sleep(150);
+
+    /* ---------- B7 新界面：地图+场景图 / 频道列表 / 微信私聊 ---------- */
+    await evalJs(`(function(){
+      window.confirm = function(){ return true; };
+      var s = Game.State.get();
+      s.settings.mock = true;
+      s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+      s.log = []; s.seq = 0; s.calls = []; s.chats = []; s.chatSeq = 0; s.tasks = []; s.taskSeq = 0;
+      s.playerStats = Game.State.fresh().playerStats;
+      s.charStats = Game.State.fresh().charStats;
+      s.active = []; s.queue = []; s.summaryDraft = null; s.scene = { turns: 0, said: "", startSeq: 0 };
+      Game.UI.closeSheet();
+      Game.UI.openChannel("world");
+      return true;
+    })()`);
+    const layout = JSON.parse(await evalJs(`JSON.stringify({
+      chans: Array.prototype.map.call(document.querySelectorAll('#channel-list .chan'), function(c){ return { k: c.getAttribute('data-chan'), t: c.textContent }; }),
+      hotspots: document.querySelectorAll('#map-box .hotspot').length,
+      here: !!document.querySelector('#map-box .hotspot.here[data-go="cafe"]'),
+      art: !!document.querySelector('#scene-art svg'),
+      sceneText: document.getElementById('scene-info').textContent,
+      worldOk: !!document.getElementById('say-input') && !!document.getElementById('dialog')
+    })`));
+    ok("B7 频道列表 = 大世界 + 每个角色一个微信私聊", layout.chans.length === 3 && layout.chans[0].k === "world" && layout.chans[1].k === "p:colleague" && layout.chans[2].k === "p:shopkeeper", JSON.stringify(layout.chans.map((c) => c.k)));
+    ok("B7 上半有街区地图热点（当前地点高亮）和场景插画", layout.hotspots === 3 && layout.here === true && layout.art === true, JSON.stringify({ h: layout.hotspots, here: layout.here, art: layout.art }));
+    ok("B7 右上是当前场景信息（含结束本场），默认显示大世界对话区", layout.sceneText.includes("咖啡店") && layout.sceneText.includes("结束本场") && layout.worldOk === true, layout.sceneText.slice(0, 80));
+
+    // B8 真实布局：不能只看元素在不在 DOM，还要看它有没有被挤出屏幕（旧 #stage 竖向布局曾把场景面板挤没、底部输入框挤出屏幕）
+    const geo = JSON.parse(await evalJs(`(function(){
+      function r(sel){ var e = document.querySelector(sel); if (!e) return null; var b = e.getBoundingClientRect(); var cs = getComputedStyle(e); return { x: b.x, y: b.y, w: b.width, h: b.height, right: b.right, bottom: b.bottom, vis: cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0 }; }
+      return JSON.stringify({ vw: innerWidth, vh: innerHeight, map: r('.map-panel'), scene: r('.scene-panel'), endBtn: r('#btn-end'), foot: r('.chat-foot'), input: r('#say-input'), send: r('#btn-say'), panel: r('#chat-panel'), scroll: r('.chat-scroll') });
+    })()`));
+    ok("B8 布局：地图与场景图并排、场景面板在视口内可见", !!geo.map && !!geo.scene && geo.map.vis && geo.scene.vis && geo.map.x + geo.map.w <= geo.scene.x + 1 && geo.scene.right <= geo.vw + 1 && geo.scene.w >= 120, JSON.stringify(geo));
+    ok("B8 布局：「结束本场」按钮在视口内、可见可点", !!geo.endBtn && geo.endBtn.vis && geo.endBtn.x >= 0 && geo.endBtn.right <= geo.vw + 1 && geo.endBtn.y >= 0 && geo.endBtn.bottom <= geo.vh + 1, JSON.stringify(geo.endBtn));
+    ok("B8 布局：对话区底部输入框和发送按钮在视口内、没被裁掉", !!geo.foot && !!geo.input && !!geo.send && geo.foot.bottom <= geo.vh + 1 && geo.input.vis && geo.send.vis && geo.input.right <= geo.vw + 1 && geo.send.right <= geo.vw + 1 && geo.input.y >= 0 && geo.send.y >= 0 && geo.scroll.y + geo.scroll.h <= geo.foot.y + 1, JSON.stringify({ foot: geo.foot, input: geo.input, send: geo.send, scroll: geo.scroll, vh: geo.vh }));
+    ok("B8 布局：顶栏抽屉按钮（☰）可见可点", await evalJs(`(function(){ var e = document.getElementById('btn-drawer'); if (!e) return false; var b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.x >= 0 && b.y >= 0 && b.right <= innerWidth + 1 && b.bottom <= innerHeight + 1; })()`));
+    // 宽屏（电脑浏览器）下再量一遍 + 验证抽屉式卡片：点 ☰ 抽屉滑出、主卡片右移变小并带圆角、点频道收起
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+    const wideExpr = `(function(){
+      function r(sel){ var e = document.querySelector(sel); if (!e) return null; var b = e.getBoundingClientRect(); var cs = getComputedStyle(e); return { x: b.x, y: b.y, w: b.width, h: b.height, right: b.right, bottom: b.bottom, vis: cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0 }; }
+      var app = document.getElementById('app');
+      return JSON.stringify({ vw: innerWidth, vh: innerHeight, map: r('.map-panel'), scene: r('.scene-panel'), endBtn: r('#btn-end'), panel: r('#chat-panel'), input: r('#say-input'), send: r('#btn-say'), stage: r('#stage'), app: r('#app'), drawer: r('#chan-drawer'), chan: r('#channel-list .chan[data-chan="world"]'), radius: getComputedStyle(app).borderTopLeftRadius, cls: document.getElementById('app-shell').className, backdropOp: getComputedStyle(document.getElementById('drawer-backdrop')).opacity });
+    })()`;
+    const geoWide = JSON.parse(await evalJs(wideExpr));
+    ok("B8 宽屏：场景图在地图右边并排可见，「结束本场」在屏幕内", geoWide.map.x + geoWide.map.w <= geoWide.scene.x + 1 && geoWide.scene.w >= 500 && geoWide.scene.right <= geoWide.vw + 1 && geoWide.endBtn.right <= geoWide.vw + 1 && geoWide.endBtn.bottom <= geoWide.stage.y + geoWide.stage.h + 1 && geoWide.stage.h <= 320, JSON.stringify(geoWide));
+    ok("B8 宽屏：关闭时对话区占满整宽，输入框和发送按钮在屏幕内", geoWide.panel.w >= 900 && geoWide.panel.right <= geoWide.vw + 1 && geoWide.input.y > 0 && geoWide.input.bottom <= geoWide.vh && geoWide.send.right <= geoWide.vw, JSON.stringify(geoWide));
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await sleep(450);
+    const drawerGeo = JSON.parse(await evalJs(wideExpr));
+    ok("B8 抽屉：点 ☰ 后频道抽屉滑出、遮罩出现、主卡片缩成圆角卡片且按钮不被裁掉", drawerGeo.cls.indexOf("drawer-open") >= 0 && drawerGeo.drawer.w >= 280 && drawerGeo.drawer.x <= 1 && drawerGeo.drawer.vis && drawerGeo.chan.vis && drawerGeo.chan.x >= 0 && parseFloat(drawerGeo.backdropOp) > 0.3 && drawerGeo.app.w < geoWide.app.w - 20 && drawerGeo.app.right <= drawerGeo.vw + 1 && drawerGeo.radius === "24px", JSON.stringify({ cls: drawerGeo.cls, drawer: drawerGeo.drawer, chan: drawerGeo.chan, app0: geoWide.app, app: drawerGeo.app, radius: drawerGeo.radius, backdropOp: drawerGeo.backdropOp }));
+    await evalJs("document.getElementById('drawer-close').click(); true");
+    await sleep(450);
+    const closedExpr = `(function(){
+      var app = document.getElementById('app'); var d = document.getElementById('chan-drawer');
+      var top = document.elementFromPoint(60, Math.round(innerHeight / 2));
+      return JSON.stringify({ cls: document.getElementById('app-shell').className, appX: app.getBoundingClientRect().x, radius: getComputedStyle(app).borderTopLeftRadius, open: Game.UI.drawerOpen(), drawerZ: getComputedStyle(d).zIndex, appZ: getComputedStyle(app).zIndex, hitInApp: !!(top && app.contains(top)), hitInDrawer: !!(top && d.contains(top)) });
+    })()`;
+    const closedGeo = JSON.parse(await evalJs(closedExpr));
+    ok("B8 抽屉：点右上角 × 后抽屉收起、退回主卡片下面（点页面左侧命中的是主卡片不是抽屉）、主卡片回原位", closedGeo.cls.indexOf("drawer-open") < 0 && closedGeo.open === false && Math.abs(closedGeo.appX - geoWide.app.x) <= 2 && closedGeo.radius === "0px" && closedGeo.hitInApp === true && closedGeo.hitInDrawer === false && Number(closedGeo.drawerZ) < Number(closedGeo.appZ), JSON.stringify({ cls: closedGeo.cls, appX0: geoWide.app.x, appX: closedGeo.appX, radius: closedGeo.radius, drawerZ: closedGeo.drawerZ, appZ: closedGeo.appZ, hitInApp: closedGeo.hitInApp, hitInDrawer: closedGeo.hitInDrawer }));
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await sleep(450);
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="world"]').click(); true`);
+    await sleep(450);
+    const closedGeo2 = JSON.parse(await evalJs(closedExpr));
+    ok("B8 抽屉：点频道后抽屉也会收起、主卡片回到原位", closedGeo2.cls.indexOf("drawer-open") < 0 && closedGeo2.open === false && Math.abs(closedGeo2.appX - geoWide.app.x) <= 2 && closedGeo2.radius === "0px" && closedGeo2.hitInDrawer === false, JSON.stringify(closedGeo2));
+    await evalJs("document.getElementById('btn-settings').click(); true");
+    await sleep(450);
+    const sheetGeo = JSON.parse(await evalJs(`(function(){
+      var s = document.querySelector('#overlay .sheet'); var b = s.getBoundingClientRect(); var cs = getComputedStyle(s); var app = document.getElementById('app').getBoundingClientRect();
+      return JSON.stringify({ vw: innerWidth, vh: innerHeight, x: b.x, y: b.y, w: b.width, h: b.height, right: b.right, radius: cs.borderTopLeftRadius, shellCls: document.getElementById('app-shell').className, overlayHidden: document.getElementById('overlay').classList.contains('hidden'), appW: app.width, appX: app.x });
+    })()`));
+    ok("B8 弹层也是右侧抽屉卡片：贴右、上下留边、左侧圆角，主卡片缩成卡片衬在后面", !sheetGeo.overlayHidden && Math.abs(sheetGeo.right - sheetGeo.vw) <= 2 && sheetGeo.h <= sheetGeo.vh - 19 && sheetGeo.h >= sheetGeo.vh - 40 && sheetGeo.x > 200 && sheetGeo.w <= 470 && sheetGeo.radius === "24px" && sheetGeo.shellCls.indexOf("sheet-open") >= 0 && sheetGeo.appW < geoWide.app.w - 20, JSON.stringify(sheetGeo));
+    await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+    ok("B8 弹层关闭后主卡片恢复原样", (await evalJs("document.getElementById('app-shell').classList.contains('sheet-open')")) === false && (await evalJs("document.getElementById('overlay').classList.contains('hidden')")) === true);
+    await send("Emulation.clearDeviceMetricsOverride");
+    await sleep(250);
+    // 手机窄屏：参考图的层叠卡片效果 —— 抽屉占左侧约 80vw，主卡片右移只露出右边一条并带圆角
+    const phoneBefore = JSON.parse(await evalJs(`(function(){ var b = document.getElementById('app').getBoundingClientRect(); return JSON.stringify({ vw: innerWidth, x: b.x, w: b.width }); })()`));
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await sleep(450);
+    const phoneDrawer = JSON.parse(await evalJs(`(function(){ var a = document.getElementById('app').getBoundingClientRect(); var d = document.getElementById('chan-drawer').getBoundingClientRect(); var cs = getComputedStyle(document.getElementById('app')); return JSON.stringify({ vw: innerWidth, x: a.x, w: a.width, right: a.right, drawerW: d.width, radius: cs.borderTopLeftRadius, open: Game.UI.drawerOpen() }); })()`));
+    ok("B8 窄屏：抽屉打开后主卡片右移露出圆角边（层叠卡片效果）", phoneDrawer.open === true && phoneDrawer.drawerW >= phoneDrawer.vw * 0.6 && phoneDrawer.x >= phoneBefore.x + phoneDrawer.vw * 0.5 && phoneDrawer.right > phoneDrawer.vw && phoneDrawer.radius === "24px", JSON.stringify({ before: phoneBefore, after: phoneDrawer }));
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="world"]').click(); true`);
+    await sleep(450);
+    ok("B8 窄屏：点频道后抽屉收起、主卡片滑回原位", (await evalJs("Game.UI.drawerOpen() === false")) && (await evalJs(`Math.abs(document.getElementById('app').getBoundingClientRect().x - ${phoneBefore.x}) <= 2`)));
+
+    /* ---------- B9 玩家数值 / 角色数值分开：档案面板、顶栏、频道列表 ---------- */
+    const hudStats = await evalJs("document.getElementById('hud-stats').textContent");
+    ok("B9 顶栏只显示玩家数值（体力/压力），不再显示熟悉度", hudStats.includes("体力") && hudStats.includes("压力") && !hudStats.includes("熟悉度") && !hudStats.includes("好感"), hudStats);
+    const bondList = JSON.parse(await evalJs(`JSON.stringify(Array.prototype.map.call(document.querySelectorAll('#channel-list .chan[data-chan^="p:"] .chan-bond'), function(e){ return e.textContent; }))`));
+    ok("B9 频道列表每个角色各自显示好感和信任", bondList.length === 2 && bondList.every((t) => t.includes("好感") && t.includes("信任")), JSON.stringify(bondList));
+
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await waitFor("!!document.getElementById('drawer-profile')", 4000, "抽屉底部档案按钮");
+    await sleep(450);
+    await evalJs("document.getElementById('drawer-profile').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '我的档案'", 4000, "我的档案面板");
+    const profileInfo = JSON.parse(await evalJs(`JSON.stringify({
+      txt: document.getElementById('sheet-body').textContent,
+      pkeys: Array.prototype.map.call(document.querySelectorAll('#sheet-body [data-pkey]'), function(e){ return e.getAttribute('data-pkey'); }),
+      bonds: document.querySelectorAll('#sheet-body .pf-char').length
+    })`));
+    ok("B9「我的档案」列出玩家数值（身高/体重/穿着）和每个角色独立的好感/信任", profileInfo.txt.includes("玩家数值") && profileInfo.txt.includes("角色数值") && profileInfo.txt.includes("身高") && profileInfo.txt.includes("体重") && profileInfo.txt.includes("穿着") && profileInfo.pkeys.indexOf("height") >= 0 && profileInfo.pkeys.indexOf("weight") >= 0 && profileInfo.pkeys.indexOf("outfit") >= 0 && profileInfo.bonds === 2 && profileInfo.txt.includes("好感") && profileInfo.txt.includes("信任"), JSON.stringify(profileInfo.pkeys));
+    // 改身高体重穿着并保存
+    await evalJs(`(function(){
+      var h = document.querySelector('[data-pkey="height"]'); h.value = '180';
+      var w = document.querySelector('[data-pkey="weight"]'); w.value = '66';
+      var o = document.querySelector('[data-pkey="outfit"]'); o.value = '黑色外套、深色长裤';
+      document.getElementById('pf-save').click();
+      return true;
+    })()`);
+    await waitFor("Game.State.get().playerStats.height === 180 && Game.State.get().playerStats.weight === 66", 4000, "玩家数值保存");
+    const savedProfile = JSON.parse(await evalJs(`JSON.stringify({
+      player: Game.State.get().playerStats,
+      chars: Game.State.get().charStats,
+      heightInput: document.querySelector('#sheet-body [data-pkey="height"]') ? document.querySelector('#sheet-body [data-pkey="height"]').value : '',
+      outfitInput: document.querySelector('#sheet-body [data-pkey="outfit"]') ? document.querySelector('#sheet-body [data-pkey="outfit"]').value : ''
+    })`));
+    ok("B9 修改身高/体重/穿着能保存，且不会动到角色数值", savedProfile.player.height === 180 && savedProfile.player.weight === 66 && savedProfile.player.outfit.includes("黑色外套") && savedProfile.heightInput === "180" && savedProfile.outfitInput.includes("黑色外套") && savedProfile.chars.colleague.affection === 0 && savedProfile.chars.shopkeeper.trust === 0, JSON.stringify({ h: savedProfile.player.height, w: savedProfile.player.weight, outfit: savedProfile.player.outfit, hi: savedProfile.heightInput, oi: savedProfile.outfitInput, chars: savedProfile.chars }));
+    await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+
+    // 角色数值只加给同事：档案里只有同事变化，店主仍为 0；只改同事好感也不影响玩家的体力/身高
+    const bondAfter = JSON.parse(await evalJs(`(function(){
+      Game.State.applyCharStats({ colleague: { affection: 4, trust: 2 } }, '冒烟测试');
+      Game.State.applyStats({ stamina: -3 }, '冒烟测试');
+      Game.UI.refreshAll();
+      return JSON.stringify({ chars: Game.State.get().charStats, player: Game.State.get().playerStats, list: Array.prototype.map.call(document.querySelectorAll('#channel-list .chan[data-chan^="p:"] .chan-bond'), function(e){ return e.textContent; }) });
+    })()`));
+    ok("B9 角色好感/信任各自独立：只给同事加，店主保持 0；频道列表同步显示", bondAfter.chars.colleague.affection === 4 && bondAfter.chars.colleague.trust === 2 && bondAfter.chars.shopkeeper.affection === 0 && bondAfter.chars.shopkeeper.trust === 0 && bondAfter.list[0].includes("好感 4") && bondAfter.list[0].includes("信任 2") && bondAfter.list[1].includes("好感 0") && bondAfter.list[1].includes("信任 0") && bondAfter.player.height === 180 && bondAfter.player.stamina === 77, JSON.stringify({ c: bondAfter.chars, p: { h: bondAfter.player.height, s: bondAfter.player.stamina }, list: bondAfter.list }));
+
+    const beforePhone = JSON.parse(await evalJs(`JSON.stringify({ playerStats: Game.State.get().playerStats, charStats: Game.State.get().charStats, day: Game.State.get().day, slot: Game.State.get().slotIndex, place: Game.State.get().place, actionUsed: Game.State.get().actionUsed, turns: Game.State.get().scene.turns })`));
+
+    // 切到和同事的微信私聊（还没聊过 → 自动建私聊窗口）
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="p:colleague"]').click(); true`);
+    await waitFor("!!document.getElementById('chat-input') && !!document.getElementById('chat-msgs')", 4000, "微信私聊面板");
+    const wxHead = await evalJs("document.querySelector('#chat-panel .chead').textContent");
+    ok("B7 点同事频道进入微信私聊：标题写明微信私聊/手机短消息", wxHead.includes("同事·林岸") && wxHead.includes("微信私聊") && wxHead.includes("手机短消息"), wxHead);
+    ok("B7 打开私聊时自动建好这个角色的私聊窗口", (await evalJs("Game.State.get().chats.length")) === 1 && (await evalJs("Game.State.get().chats[0].members[0]")) === "colleague");
+
+    // 发一条微信（模拟模式）：自己一条 + 对方必回一条
+    await evalJs(`(function(){ var i = document.getElementById('chat-input'); i.value = '在吗？下班后想去店里坐坐。'; document.getElementById('chat-send').click(); return true; })()`);
+    await waitFor("document.querySelectorAll('#chat-msgs .chat-msg').length >= 2 && document.getElementById('chat-send').disabled === false", 8000, "微信对方回复");
+    const privMsgs = JSON.parse(await evalJs(`JSON.stringify({
+      bubbles: Array.prototype.map.call(document.querySelectorAll('#chat-msgs .chat-msg .bubble'), function(b){ return b.textContent; }),
+      metas: Array.prototype.map.call(document.querySelectorAll('#chat-msgs .chat-msg .meta'), function(b){ return b.textContent; }),
+      sample: Game.State.get().log.filter(function(r){ return r.kind === 'say' && r.chatId !== 'scene'; }).map(function(r){ return { chatId: r.chatId, w: r.witnesses, kind: r.kind }; })
+    })`));
+    ok("B7 微信私聊显示两条气泡：自己发的 + 对方回的一条", privMsgs.bubbles.length === 2 && privMsgs.bubbles[0].includes("下班后想去店里坐坐") && privMsgs.bubbles[1].includes("〔模拟〕"), JSON.stringify(privMsgs.bubbles));
+    ok("B7 每条气泡都带游戏内时间，流水账里带 chatId 和 witnesses（只有同事）", privMsgs.metas[0].includes("第1天") && privMsgs.metas[0].includes("晚") && privMsgs.metas[1].includes("同事·林岸") && privMsgs.sample.length === 2 && privMsgs.sample.every((x) => x.chatId === "c1" && x.w.length === 1 && x.w[0] === "colleague"), JSON.stringify(privMsgs.metas));
+
+    // 切回大世界：当面场景还在
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="world"]').click(); true`);
+    await waitFor("!!document.getElementById('say-input') && !!document.getElementById('dialog')", 4000, "切回大世界");
+    ok("B7 切回大世界频道：仍然是当面 RP 的对话区", (await evalJs("document.querySelector('#chat-panel .chead').textContent")).includes("大世界"));
+
+    // 未读红点：同事在私聊里发来一条新消息（玩家不在这个频道）→ 红点出现 → 点进去清零
+    await evalJs(`(function(){
+      var s = Game.State.get();
+      var chat = s.chats.filter(function(c){ return c.id === "c1"; })[0];
+      Game.Memory.append(s, { kind: "say", speaker: "colleague", text: "好呀，我等你。", witnesses: ["colleague"], chatId: chat.id, chatLabel: Game.Phone.chatLabel(s, chat) });
+      Game.UI.refreshAll();
+      return true;
+    })()`);
+    const badge = JSON.parse(await evalJs(`JSON.stringify({ n: document.querySelector('#channel-list .chan[data-chan="p:colleague"] .chan-unread') ? document.querySelector('#channel-list .chan[data-chan="p:colleague"] .chan-unread').textContent : "", total: Game.Phone.unreadTotal(Game.State.get()) })`));
+    ok("B7 不在该频道时来新消息，频道列表出现未读红点", badge.n === "1" && badge.total >= 1, JSON.stringify(badge));
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="p:colleague"]').click(); true`);
+    await waitFor("!!document.getElementById('chat-msgs')", 4000, "打开带红点的私聊");
+    ok("B7 点进私聊后未读红点消失，并看到新消息", (await evalJs("!document.querySelector('#channel-list .chan[data-chan=\"p:colleague\"] .chan-unread')")) === true && (await evalJs("document.getElementById('chat-msgs').textContent")).includes("我等你"));
+
+    // 聊天设置：删除窗口（记忆保留）
+    await evalJs(`document.getElementById('ch-menu').click(); true`);
+    await waitFor("!!document.getElementById('ch-del-window') && !!document.getElementById('ch-del-memory')", 4000, "聊天设置面板");
+    ok("B7 聊天设置里有「删除窗口（记忆保留）」和「连记忆一起删」", (await evalJs("document.getElementById('sheet-body').textContent")).includes("连记忆一起删"));
+    await evalJs(`document.getElementById('ch-del-window').click(); true`);
+    await waitFor("!!document.getElementById('say-input') && Game.UI.currentChannel() === 'world'", 4000, "删窗口后回到大世界");
+    const afterWinDel = JSON.parse(await evalJs(`JSON.stringify({ chats: Game.State.get().chats.length, hasLog: Game.State.get().log.some(function(r){ return r.chatId === 'c1'; }) })`));
+    ok("B7 删除窗口：私聊窗口没了，但流水账和记忆保留", afterWinDel.chats === 0 && afterWinDel.hasLog === true, JSON.stringify(afterWinDel));
+
+    // 换到店主的微信私聊：发一句，然后「连记忆一起删」（两次确认被替身自动点确定）
+    await evalJs(`document.querySelector('#channel-list .chan[data-chan="p:shopkeeper"]').click(); true`);
+    await waitFor("!!document.getElementById('chat-input') && document.getElementById('chat-msgs').textContent.indexOf('还没聊过') >= 0", 4000, "店主微信频道");
+    await evalJs(`(function(){ var i = document.getElementById('chat-input'); i.value = '这句话只能留在店里。'; document.getElementById('chat-send').click(); return true; })()`);
+    await waitFor("document.querySelectorAll('#chat-msgs .chat-msg').length >= 2 && document.getElementById('chat-send').disabled === false", 8000, "店主微信回复");
+    const shopChatId = await evalJs("Game.State.get().chats.filter(function(c){ return c.members[0] === 'shopkeeper'; })[0].id");
+    await evalJs(`document.getElementById('ch-menu').click(); true`);
+    await waitFor("!!document.getElementById('ch-del-memory')", 4000, "连记忆删除按钮");
+    await evalJs(`document.getElementById('ch-del-memory').click(); true`);
+    await waitFor("!!document.getElementById('say-input') && Game.State.get().chats.length === 0", 4000, "连记忆删除完成");
+    const afterMemDel = JSON.parse(await evalJs(`JSON.stringify({
+      chats: Game.State.get().chats.length,
+      leak: Game.State.get().log.some(function(r){ return r.chatId === ${JSON.stringify(shopChatId)} || String(r.text || '').indexOf('这句话只能留在店里') >= 0; }),
+      otherKept: Game.State.get().log.some(function(r){ return r.chatId === 'c1' && String(r.text || '').indexOf('下班后想去店里坐坐') >= 0; }),
+      chanStill: !!document.querySelector('#channel-list .chan[data-chan="p:shopkeeper"]')
+    })`));
+    ok("B7 「连记忆一起删」后流水账里也搜不到那段内容，别的聊天记忆与频道仍在", afterMemDel.chats === 0 && afterMemDel.leak === false && afterMemDel.otherKept === true && afterMemDel.chanStill === true, JSON.stringify(afterMemDel));
+
+    const afterPhone = JSON.parse(await evalJs(`JSON.stringify({ playerStats: Game.State.get().playerStats, charStats: Game.State.get().charStats, day: Game.State.get().day, slot: Game.State.get().slotIndex, place: Game.State.get().place, actionUsed: Game.State.get().actionUsed, turns: Game.State.get().scene.turns })`));
+    ok("B7 微信私聊全程不推时段、不改地点、不改数值（玩家/角色两套都不动）、不算场景轮数", JSON.stringify(beforePhone) === JSON.stringify(afterPhone), JSON.stringify(afterPhone));
+
+    // 调试面板：微信私聊区块 + 任务（骨架）区块
+    await evalJs(`Game.UI.closeSheet(); document.getElementById('btn-debug').click(); true`);
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('微信私聊（') >= 0", 4000, "调试面板微信私聊区块");
+    const dbgTxt = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B7 调试面板有「微信私聊」区块（窗口/未读/各角色可见）", dbgTxt.includes("未读合计"));
+    ok("B7 调试面板有「任务 / 邀约」区块", dbgTxt.includes("任务 / 邀约（") && dbgTxt.includes("待回应"));
+    await evalJs(`Game.UI.closeSheet(); true`);
+
+    // 顶栏「任务」面板：空列表提示 → 塞一条任务 → 出现 接受/拒绝/先不回 → 点接受 → 状态变已接受
+    await evalJs(`document.getElementById('btn-task').click(); true`);
+    await waitFor("document.getElementById('sheet-title').textContent === '任务'", 4000, "任务面板");
+    const emptyBody = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B7 顶栏任务按钮能打开任务面板（空列表有提示）", emptyBody.includes("还没有任务"), emptyBody.slice(0, 120));
+    await evalJs(`(function(){
+      Game.Tasks.add(Game.State.get(), { title: '界面上试一条任务', desc: 'smoke', from: 'colleague' });
+      Game.UI.refreshAll();
+      return true;
+    })()`);
+    const tpanel = JSON.parse(await evalJs(`JSON.stringify({
+      btnText: document.getElementById('btn-task').textContent,
+      acts: Array.prototype.map.call(document.querySelectorAll('#sheet-body [data-task-act]'), function(b){ return b.getAttribute('data-task-act'); }),
+      body: document.getElementById('sheet-body').textContent
+    })`));
+    ok("B7 有待回应任务时：顶栏按钮显示「任务（1）」，任务面板有 接受 / 拒绝 / 先不回", tpanel.btnText === "任务（1）" && tpanel.acts.join(",") === "accept,decline,later" && tpanel.body.includes("待回应（1）"), JSON.stringify(tpanel.acts) + " / " + tpanel.btnText);
+    await evalJs(`document.querySelector('#sheet-body [data-task-act="accept"]').click(); true`);
+    await waitFor("Game.Tasks.list(Game.State.get())[0].status === 'accepted' && document.getElementById('sheet-body').textContent.indexOf('已接受（1）') >= 0", 4000, "点接受后任务变为已接受");
+    const tAfter = JSON.parse(await evalJs(`JSON.stringify({
+      st: Game.Tasks.list(Game.State.get())[0].status,
+      btnText: document.getElementById('btn-task').textContent,
+      acts: document.querySelectorAll('#sheet-body [data-task-act]').length,
+      body: document.getElementById('sheet-body').textContent
+    })`));
+    ok("B7 点「接受」后任务变已接受、按钮恢复成「任务」（不再待回应），流水账里有接受记录", tAfter.st === "accepted" && tAfter.btnText === "任务" && tAfter.acts === 0 && tAfter.body.includes("已接受（1）") && (await evalJs("Game.State.get().log.some(function(r){ return r.kind === 'task' && r.text.indexOf('你接受了') >= 0; })")) === true, JSON.stringify({ st: tAfter.st, btn: tAfter.btnText, acts: tAfter.acts }));
+    await evalJs(`(function(){ var s = Game.State.get(); var t = s.tasks[s.tasks.length - 1]; Game.Tasks.remove(s, t.id); Game.UI.closeSheet(); return true; })()`);
+
+    /* ---------- B10 角色卡 / 头像 / 记忆 与 提示词记录入口 ---------- */
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await sleep(450);
+    const toolGeo = JSON.parse(await evalJs(`(function(){
+      function r(id){ var e=document.getElementById(id); if(!e) return null; var b=e.getBoundingClientRect(); return { x:b.x, y:b.y, w:b.width, h:b.height, right:b.right, bottom:b.bottom }; }
+      return JSON.stringify({ vw: innerWidth, vh: innerHeight, chars: r('btn-characters'), prompts: r('btn-prompts'), textChars: document.getElementById('btn-characters').textContent, textPrompts: document.getElementById('btn-prompts').textContent });
+    })()`));
+    ok("B10 频道抽屉里有「角色卡 · 头像 · 记忆」和「提示词记录」两个可见入口", !!toolGeo.chars && !!toolGeo.prompts && toolGeo.chars.w > 40 && toolGeo.prompts.w > 40 && toolGeo.chars.right <= toolGeo.vw + 1 && toolGeo.prompts.right <= toolGeo.vw + 1 && toolGeo.chars.bottom <= toolGeo.vh + 1 && toolGeo.prompts.bottom <= toolGeo.vh + 1, JSON.stringify(toolGeo));
+
+    await evalJs("document.getElementById('btn-characters').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent.indexOf('角色卡') >= 0", 4000, "角色面板");
+    const charPanel = JSON.parse(await evalJs(`(function(){
+      var b = document.getElementById('sheet-body');
+      return JSON.stringify({
+        title: document.getElementById('sheet-title').textContent,
+        txt: b.textContent,
+        picks: b.querySelectorAll('[data-char-pick]').length,
+        name: document.getElementById('ce-name') ? document.getElementById('ce-name').value : '',
+        hasDescription: !!document.getElementById('ce-description'),
+        hasPersonality: !!document.getElementById('ce-personality'),
+        hasScenario: !!document.getElementById('ce-scenario'),
+        hasSystemPrompt: !!document.getElementById('ce-system-prompt'),
+        hasPostHistory: !!document.getElementById('ce-post-history'),
+        hasFirstMes: !!document.getElementById('ce-first-mes'),
+        hasAltGreetings: !!document.getElementById('ce-alt-greetings'),
+        hasRelation: !!document.getElementById('ce-relation'),
+        hasVoice: !!document.getElementById('ce-voice'),
+        hasWorldStyle: !!document.getElementById('ce-worldstyle'),
+        hasPhoneStyle: !!document.getElementById('ce-phonestyle'),
+        hasExamples: !!document.getElementById('ce-mes-example') && !!document.getElementById('ce-phone-examples'),
+        hasSchedule: !!document.getElementById('ce-schedule-morning') && !!document.getElementById('ce-schedule-noon') && !!document.getElementById('ce-schedule-evening'),
+        hasImport: !!document.getElementById('ce-import-btn') && !!document.getElementById('ce-import-file'),
+        hasExport: !!document.getElementById('ce-export-json') && !!document.getElementById('ce-export-png'),
+        renderApi: typeof Game.Render.render === 'function' && Array.isArray(GameData.renderRules),
+        hasAvatarBtn: !!document.getElementById('ce-avatar-btn')
+      });
+    })()`));
+    ok("B10「角色卡 · 头像 · 记忆」面板能打开：有角色切换、酒馆字段、扩展字段、日程、头像、导入导出和记忆区块", charPanel.title.includes("角色卡") && charPanel.picks === 2 && charPanel.name === "同事·林岸" && charPanel.hasDescription && charPanel.hasPersonality && charPanel.hasScenario && charPanel.hasSystemPrompt && charPanel.hasPostHistory && charPanel.hasFirstMes && charPanel.hasAltGreetings && charPanel.hasRelation && charPanel.hasVoice && charPanel.hasWorldStyle && charPanel.hasPhoneStyle && charPanel.hasExamples && charPanel.hasSchedule && charPanel.hasImport && charPanel.hasExport && charPanel.renderApi && charPanel.hasAvatarBtn && charPanel.txt.includes("角色记忆") && charPanel.txt.includes("压缩摘要") && charPanel.txt.includes("长期原文") && charPanel.txt.includes("本场听到"), JSON.stringify({ title: charPanel.title, picks: charPanel.picks, name: charPanel.name }));
+
+    // 改角色卡并保存
+    await evalJs(`(function(){
+      document.getElementById('ce-name').value = '同事·林岸·改';
+      document.getElementById('ce-description').value = '冒烟测试专用人设：嘴硬心软。';
+      document.getElementById('ce-worldstyle').value = '大世界专用动作描写。';
+      document.getElementById('ce-phonestyle').value = '微信专用短句习惯。';
+      document.getElementById('ce-mes-example').value = '世界示例甲';
+      document.getElementById('ce-phone-examples').value = '微信示例甲';
+      document.getElementById('ce-voice').value = '短句，偶尔叹气。';
+      document.getElementById('ce-priority').value = '5';
+      document.getElementById('ce-save').click();
+      return true;
+    })()`);
+    await waitFor("Game.State.charName('colleague') === '同事·林岸·改'", 4000, "角色卡保存");
+    const cardSaved = JSON.parse(await evalJs(`(function(){
+      var eff = Game.State.charById('colleague');
+      var ext = eff.data.extensions.shiguang;
+      return JSON.stringify({
+        eff: { name: eff.data.name, spec: eff.spec, description: eff.data.description, mes_example: eff.data.mes_example,
+          worldStyle: ext.worldStyle, phoneStyle: ext.phoneStyle, phoneExamples: ext.phoneExamples, voice: ext.voice, speakPriority: ext.speakPriority },
+        baseName: Game.State.baseChar('colleague').name,
+        chanText: document.querySelector('#channel-list .chan[data-chan="p:colleague"] .chan-name').textContent,
+        sheetTxt: document.getElementById('sheet-body').textContent
+      });
+    })()`));
+    ok("B10 保存角色卡后：酒馆字段与扩展字段生效，频道列表同步改名，默认数据不被覆盖", cardSaved.eff.spec === "chara_card_v2" && cardSaved.eff.name === "同事·林岸·改" && cardSaved.eff.description.includes("冒烟测试专用人设") && cardSaved.eff.worldStyle.includes("大世界专用") && cardSaved.eff.phoneStyle.includes("微信专用") && cardSaved.eff.mes_example === "世界示例甲" && cardSaved.eff.phoneExamples[0] === "微信示例甲" && cardSaved.eff.voice.includes("短句") && cardSaved.eff.speakPriority === 5 && cardSaved.baseName === "同事·林岸" && cardSaved.chanText === "同事·林岸·改" && cardSaved.sheetTxt.includes("当前编辑"), JSON.stringify({ name: cardSaved.eff.name, pri: cardSaved.eff.speakPriority, base: cardSaved.baseName, chan: cardSaved.chanText }));
+
+    // 头像：设置后频道列表/面板都显示自定义头像图片；恢复默认后回到文字头像
+    await evalJs(`(function(){
+      Game.State.setCharAvatar('colleague', 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==');
+      Game.UI.refreshAll();
+      return true;
+    })()`);
+    await sleep(200);
+    const avSet = JSON.parse(await evalJs(`JSON.stringify({
+      chanImg: !!document.querySelector('#channel-list .chan[data-chan="p:colleague"] .avatar img'),
+      sheetImg: !!document.querySelector('#sheet-body .ce-av img'),
+      shopImg: !!document.querySelector('#channel-list .chan[data-chan="p:shopkeeper"] .avatar img')
+    })`));
+    ok("B10 角色头像可换成图片，只影响该角色，面板与频道列表同步显示", avSet.chanImg && avSet.sheetImg && !avSet.shopImg, JSON.stringify(avSet));
+    await evalJs("document.getElementById('ce-avatar-reset').click(); true");
+    await waitFor("!Game.State.charAvatar('colleague')", 4000, "恢复默认头像");
+    const avReset = JSON.parse(await evalJs(`JSON.stringify({
+      chanImg: !!document.querySelector('#channel-list .chan[data-chan="p:colleague"] .avatar img'),
+      sheetImg: !!document.querySelector('#sheet-body .ce-av img')
+    })`));
+    ok("B10 恢复默认头像后回到文字头像", !avReset.chanImg && !avReset.sheetImg, JSON.stringify(avReset));
+
+    // 角色记忆：加一条只有同事知道的记忆 → 编辑 → 从该角色记忆移除
+    await evalJs(`(function(){
+      document.getElementById('mem-add-text').value = '只有同事知道的测试记忆';
+      document.getElementById('mem-add-btn').click();
+      return true;
+    })()`);
+    await waitFor("Game.State.get().log.some(function(r){ return r.text === '只有同事知道的测试记忆'; })", 4000, "添加角色记忆");
+    const memAdded = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var rec = s.log.filter(function(r){ return r.text === '只有同事知道的测试记忆'; })[0];
+      var vc = Game.Memory.viewFor(s, 'colleague');
+      var vs = Game.Memory.viewFor(s, 'shopkeeper');
+      var hasC = vc.memories.concat(vc.heard).some(function(r){ return r.seq === rec.seq; });
+      var hasS = vs.memories.concat(vs.heard).some(function(r){ return r.seq === rec.seq; });
+      return JSON.stringify({ seq: rec.seq, hasC: hasC, hasS: hasS, w: rec.witnesses, ta: document.querySelector('#sheet-body [data-mem-text="' + rec.seq + '"]') ? document.querySelector('#sheet-body [data-mem-text="' + rec.seq + '"]').value : '' });
+    })()`));
+    ok("B10 加一条角色记忆：只有该角色能看到，面板里出现可编辑文本框", memAdded.hasC && !memAdded.hasS && memAdded.w.length === 1 && memAdded.w[0] === "colleague" && memAdded.ta === "只有同事知道的测试记忆", JSON.stringify(memAdded));
+    await evalJs(`(function(){
+      var seq = ${memAdded.seq};
+      var ta = document.querySelector('#sheet-body [data-mem-text="' + seq + '"]');
+      ta.value = '改过的测试记忆';
+      document.querySelector('#sheet-body [data-mem-save="' + seq + '"]').click();
+      return true;
+    })()`);
+    await waitFor("Game.State.get().log.some(function(r){ return r.text === '改过的测试记忆'; })", 4000, "保存角色记忆");
+    const memEdited = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var rec = s.log.filter(function(r){ return r.seq === ${memAdded.seq}; })[0];
+      var vc = Game.Memory.viewFor(s, 'colleague');
+      return JSON.stringify({ text: rec.text, hasC: vc.memories.concat(vc.heard).some(function(r){ return r.seq === rec.seq && r.text === '改过的测试记忆'; }), ta: document.querySelector('#sheet-body [data-mem-text="${memAdded.seq}"]') ? document.querySelector('#sheet-body [data-mem-text="${memAdded.seq}"]').value : '' });
+    })()`));
+    ok("B10 编辑角色记忆后原文更新，面板显示新内容", memEdited.text === "改过的测试记忆" && memEdited.hasC && memEdited.ta === "改过的测试记忆", JSON.stringify(memEdited));
+    await evalJs(`document.querySelector('#sheet-body [data-mem-remove="${memAdded.seq}"]').click(); true`);
+    await sleep(300);
+    const memRemovedInfo = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var rec = s.log.filter(function(r){ return r.seq === ${memAdded.seq}; })[0] || {};
+      var v = Game.Memory.viewFor(s, 'colleague');
+      var still = v.memories.concat(v.heard).some(function(r){ return r.seq === ${memAdded.seq}; });
+      return JSON.stringify({ still: still, w: rec.witnesses, txt: rec.text, sheetOpen: !document.getElementById('overlay').classList.contains('hidden'), title: document.getElementById('sheet-title').textContent });
+    })()`));
+    ok("B10「从此角色记忆移除」后该角色看不到这条记忆（流水账原文仍在）", memRemovedInfo.still === false && Array.isArray(memRemovedInfo.w) && memRemovedInfo.w.indexOf("colleague") < 0 && memRemovedInfo.txt === "改过的测试记忆", JSON.stringify(memRemovedInfo));
+    await evalJs("document.getElementById('ce-reset').click(); true");
+    await waitFor("Game.State.charName('colleague') === '同事·林岸'", 4000, "恢复默认角色卡");
+    ok("B10 恢复默认角色卡后名字回到默认值", (await evalJs("document.getElementById('ce-name').value")) === "同事·林岸");
+
+    // 导入预览：选一份 JSON 角色卡，应出现预览与「覆盖当前 / 新建 / 取消」，取消后不污染存档
+    await evalJs(`(function(){
+      var input = document.getElementById('ce-import-file');
+      var card = { spec: 'chara_card_v2', spec_version: '2.0', data: { name: '冒烟导入', description: '导入用描述', personality: '', scenario: '', first_mes: '', mes_example: '', system_prompt: '', post_history_instructions: '', alternate_greetings: [], tags: [], extensions: { shiguang: { secrets: '扩展秘密' } } } };
+      var dt = new DataTransfer();
+      dt.items.add(new File([JSON.stringify(card)], 'smoke-card.json', { type: 'application/json' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+    await waitFor("!!document.getElementById('ce-import-preview')", 4000, "导入预览");
+    const previewText = await evalJs("document.getElementById('ce-import-preview').textContent");
+    ok("B10 导入酒馆 JSON 角色卡出现预览（名字/字段/覆盖当前或新建/取消）", previewText.includes("冒烟导入") && previewText.includes("覆盖当前角色") && previewText.includes("新建角色") && previewText.includes("取消导入"));
+    await evalJs("document.getElementById('ce-import-cancel').click(); true");
+    await waitFor("!document.getElementById('ce-import-preview')", 4000, "取消导入");
+    ok("B10 取消导入后角色数不变", (await evalJs("Game.State.allChars().length")) === 2);
+
+    // 渲染管线：默认无规则时转义纯文本；注册规则后安全渲染，清理后恢复
+    const renderSmoke = await evalJs(`(function(){
+      Game.Render.clearRules();
+      var plain = Game.Render.render('<b>甲</b>\\n乙', {});
+      Game.Render.registerRule({ id: 'smoke', priority: 1, pattern: /「([^」]+)」/g, render: function (text) { return text.replace(/「([^」]+)」/g, '<span class="dg">「$1」</span><script>alert(1)</script>'); } });
+      var rich = Game.Render.render('他说：「你好。」', {});
+      Game.Render.clearRules();
+      return JSON.stringify({ plain: plain, rich: rich, back: Game.Render.render('<b>x</b>', {}) });
+    })()`);
+    const rs = JSON.parse(renderSmoke);
+    ok("B10 渲染管线：默认纯文本转义保留换行，规则输出被安全过滤，清理后恢复默认", rs.plain === "&lt;b&gt;甲&lt;/b&gt;<br>乙" && rs.rich.includes('class="dg"') && rs.rich.includes("「你好。」") && !/script|alert/i.test(rs.rich) && rs.back === "&lt;b&gt;x&lt;/b&gt;", renderSmoke);
+    await evalJs("Game.UI.closeSheet(); true");
+
+    // 提示词记录：打开就能看到每次调用发给大模型的完整提示词
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await sleep(450);
+    await evalJs("document.getElementById('btn-prompts').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '提示词 · 完整请求'", 4000, "提示词记录面板");
+    const promptPanel = JSON.parse(await evalJs(`(function(){
+      var b = document.getElementById('sheet-body');
+      var fulls = Array.prototype.map.call(b.querySelectorAll('pre.prompt-full'), function(p){ return p.textContent; });
+      return JSON.stringify({
+        fulls: fulls,
+        calls: (Game.State.get().calls || []).length,
+        chips: b.querySelectorAll('[data-prompt-filter]').length,
+        chipTxt: b.querySelector('.chips-row') ? b.querySelector('.chips-row').textContent : '',
+        modeTags: b.querySelectorAll('.mini').length,
+        copy: b.querySelectorAll('[data-prompt-copy]').length,
+        txt: b.textContent
+      });
+    })()`));
+    ok("B10「提示词记录」入口打开后直接显示完整提示词，并有按大世界/微信/角色/类型筛选", promptPanel.calls > 0 && promptPanel.fulls.length === promptPanel.calls && promptPanel.fulls.some((t) => t.includes("[system]") && t.includes("你在扮演")) && promptPanel.fulls.some((t) => t.includes("[user]")) && promptPanel.chips >= 7 && promptPanel.chipTxt.includes("大世界") && promptPanel.chipTxt.includes("微信") && promptPanel.copy === promptPanel.calls && promptPanel.txt.includes("完整提示词"), JSON.stringify({ calls: promptPanel.calls, fulls: promptPanel.fulls.length, chips: promptPanel.chips, chipTxt: promptPanel.chipTxt, copy: promptPanel.copy }));
+    await evalJs(`document.querySelector('#sheet-body [data-prompt-filter="colleague"]').click(); true`);
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('这个筛选下没有调用记录') < 0", 4000, "按角色筛选提示词");
+    const promptFiltered = JSON.parse(await evalJs(`(function(){
+      var b = document.getElementById('sheet-body');
+      return JSON.stringify({ active: b.querySelector('.chip.active') ? b.querySelector('.chip.active').textContent : '', n: b.querySelectorAll('pre.prompt-full').length });
+    })()`));
+    ok("B10 提示词记录可以按角色/类型筛选", promptFiltered.active.includes("同事·林岸") && promptFiltered.n > 0, JSON.stringify(promptFiltered));
+    await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+
+    /* ---------- B5 保存失败横幅 ---------- */
+    await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);
+    await evalJs("(function(){ Game.State.get().day = 6; Game.State.save(); return Game.State.flush(); })()");
+    await waitFor("!document.getElementById('save-error').classList.contains('hidden')", 4000, "保存失败横幅");
+    const errTxt = await evalJs("document.getElementById('save-error-text').textContent");
+    ok("B5 保存失败时顶部出现红色横幅并写明原因", errTxt.includes("模拟写不进去"), errTxt);
+    await evalJs(`(function(){ Game.Store.write = window.__origWrite; document.getElementById('save-error-retry').click(); return true; })()`);
+    await waitFor("document.getElementById('save-error').classList.contains('hidden')", 5000, "重试后横幅收起");
+    ok("B5 点重试写成功后横幅自动消失", (await evalJs("Game.State.saveError()")) === "");
+
+    ok("B6 全程没有未捕获的运行时错误", exceptions.length === 0, exceptions.join(" | "));
+    await evalJs("Game.State.flush()");
+
+    console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
+    cleanup();
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}
+    process.exit(0);
+  } catch (e) {
+    console.error("\n✘ 冒烟测试失败：" + (e && e.message || e));
+    cleanup();
+    process.exit(1);
+  }
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>拾光 · 文字 RP</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- 频道抽屉（左侧）：大世界 + 每个角色的微信私聊 -->
+    <aside id="chan-drawer" class="drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-title">频道</div>
+          <div class="drawer-sub">大世界 · 微信私聊</div>
+        </div>
+        <button id="drawer-close" class="drawer-close" aria-label="收起">×</button>
+      </div>
+      <div id="channel-list" class="channel-list"></div>
+      <div class="drawer-tools">
+        <button id="btn-characters" class="drawer-tool" type="button">角色卡 · 头像 · 记忆</button>
+        <button id="btn-prompts" class="drawer-tool" type="button">提示词记录</button>
+      </div>
+      <button id="drawer-profile" class="drawer-foot drawer-foot-btn" type="button" aria-label="打开我的档案">
+        <span class="avatar av-player drawer-foot-av">你</span>
+        <div class="drawer-foot-main">
+          <div id="drawer-foot-name" class="drawer-foot-name"></div>
+          <div id="drawer-foot-sub" class="drawer-foot-sub"></div>
+        </div>
+        <span class="drawer-foot-arrow">档案 ›</span>
+      </button>
+    </aside>
+    <div id="drawer-backdrop" class="drawer-backdrop"></div>
+
+    <!-- 主界面：一张独立的卡片，抽屉打开时右移并缩小 -->
+    <div id="app" class="page-card">
+    <div id="save-error" class="save-error hidden">
+      <span id="save-error-text"></span>
+      <button id="save-error-retry">重试保存</button>
+      <button id="save-error-export">导出存档</button>
+    </div>
+
+    <header id="topbar">
+      <button id="btn-drawer" class="menu-btn" aria-label="打开频道列表">☰<span id="drawer-unread" class="menu-badge hidden"></span></button>
+      <div class="brand">
+        <span class="logo">拾</span>
+        <div class="brand-text">
+          <div class="brand-name">拾光 · 文字 RP</div>
+          <div class="brand-sub">第一章 · 七天</div>
+        </div>
+      </div>
+      <div class="tb-meta">
+        <span id="hud-day"></span>
+        <span class="dot">·</span>
+        <span id="hud-slot"></span>
+        <span class="dot">·</span>
+        <span id="hud-place"></span>
+        <span id="tb-clock" class="tb-clock"></span>
+      </div>
+      <div id="hud-stats" class="hud-stats"></div>
+      <div class="tb-actions">
+        <span id="hud-mode" class="mode-badge">模拟</span>
+        <button id="btn-task" class="tb-btn">任务</button>
+        <button id="btn-log" class="tb-btn">日志</button>
+        <button id="btn-debug" class="tb-btn">调试</button>
+        <button id="btn-settings" class="tb-btn">设置</button>
+      </div>
+    </header>
+
+    <section id="stage" class="stage">
+      <div class="map-panel">
+        <div class="panel-cap">灰港 · 街区地图</div>
+        <div id="map-box" class="map-box"></div>
+        <div id="map-note" class="map-note"></div>
+      </div>
+      <div class="scene-panel">
+        <div id="scene-art" class="scene-art"></div>
+        <div id="scene-info" class="scene-info"></div>
+      </div>
+    </section>
+
+    <section class="chat-layout">
+      <main id="chat-panel" class="chat-panel"></main>
+    </section>
+
+    <div id="error-bar" class="error-bar hidden">
+      <span id="error-text"></span>
+      <button id="btn-retry">重试</button>
+    </div>
+    </div><!-- /#app -->
+
+    <div id="overlay" class="overlay hidden">
+      <div class="sheet">
+        <div class="sheet-head">
+          <span id="sheet-title"></span>
+          <button id="sheet-close" aria-label="关闭">×</button>
+        </div>
+        <div id="sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div><!-- /#app-shell -->
+
+  <script src="data/rules.js"></script>
+  <script src="data/prompts.js"></script>
+  <script src="data/render-rules.js"></script>
+  <script src="data/places.js"></script>
+  <script src="data/characters.js"></script>
+  <script src="data/events.js"></script>
+  <script src="data/tasks.js"></script>
+  <script src="data/events.test.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/ccard.js"></script>
+  <script src="js/state.js"></script>
+  <script src="js/memory.js"></script>
+  <script src="js/tasks.js"></script>
+  <script src="js/phone.js"></script>
+  <script src="js/prompts.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/model.js"></script>
+  <script src="js/scheduler.js"></script>
+  <script src="js/debug.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
