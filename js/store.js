@@ -21,12 +21,14 @@ Game.Store = (function () {
   "use strict";
 
   var DB_NAME = "textgame";
-  var DB_VERSION = 1;
+  var DB_VERSION = 2;
   var STORE = "saves";
+  var STORE_CONTENT = "contentPacks";
   var KEY_CURRENT = "current";
   var KEY_BACKUP_V1 = "backup:v1";
   var LS_LEGACY = "textgame.save.v1";
   var LS_CURRENT = "textgame.save.v2";
+  var LS_CONTENT = "textgame.contentpacks.v1";
   var KEY_RECOVERY = "backup:recovery";
   var LS_RECOVERY = "textgame.save.recovery";
 
@@ -34,6 +36,7 @@ Game.Store = (function () {
   var db = null;
   var mem = null;
   var memRecovery = null;
+  var memContent = {};
   var whyNotIdb = "";
 
   function openIdb() {
@@ -53,7 +56,9 @@ Game.Store = (function () {
 
       req.onupgradeneeded = function () {
         var d = req.result;
+        // v1 → v2：只新增独立内容库表，已有的 saves 存档原样保留
         if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE);
+        if (!d.objectStoreNames.contains(STORE_CONTENT)) d.createObjectStore(STORE_CONTENT);
       };
       req.onsuccess = function () {
         if (done) { try { req.result.close(); } catch (e) {} return; }
@@ -98,6 +103,77 @@ Game.Store = (function () {
       t.onabort = function () { if (!settled) { settled = true; reject(t.error || new Error("写入存档被中止（可能是空间不足）")); } };
       t.oncomplete = function () { if (!settled) { settled = true; resolve(true); } };
     });
+  }
+
+  function idbGetFrom(storeName, key) {
+    return new Promise(function (resolve, reject) {
+      var r;
+      try { r = db.transaction(storeName, "readonly").objectStore(storeName).get(key); }
+      catch (e) { reject(e); return; }
+      r.onsuccess = function () { resolve(r.result == null ? null : r.result); };
+      r.onerror = function () { reject(r.error || new Error("读取内容库失败")); };
+    });
+  }
+
+  function idbGetAllFrom(storeName) {
+    return new Promise(function (resolve, reject) {
+      var r;
+      try { r = db.transaction(storeName, "readonly").objectStore(storeName).getAll(); }
+      catch (e) { reject(e); return; }
+      r.onsuccess = function () { resolve(Array.isArray(r.result) ? r.result : []); };
+      r.onerror = function () { reject(r.error || new Error("读取内容库失败")); };
+    });
+  }
+
+  function idbPutIn(storeName, key, val) {
+    return new Promise(function (resolve, reject) {
+      var t;
+      try { t = db.transaction(storeName, "readwrite"); }
+      catch (e) { reject(e); return; }
+      var settled = false;
+      var r = t.objectStore(storeName).put(val, key);
+      r.onerror = function () { if (!settled) { settled = true; reject(r.error || new Error("写入内容库失败")); } };
+      t.onerror = function () { if (!settled) { settled = true; reject(t.error || new Error("写入内容库失败")); } };
+      t.onabort = function () { if (!settled) { settled = true; reject(t.error || new Error("写入内容库被中止（可能是空间不足）")); } };
+      t.oncomplete = function () { if (!settled) { settled = true; resolve(true); } };
+    });
+  }
+
+  function idbDeleteFrom(storeName, key) {
+    return new Promise(function (resolve, reject) {
+      var t;
+      try { t = db.transaction(storeName, "readwrite"); }
+      catch (e) { reject(e); return; }
+      var settled = false;
+      var r = t.objectStore(storeName).delete(key);
+      r.onerror = function () { if (!settled) { settled = true; reject(r.error || new Error("删除内容库记录失败")); } };
+      t.onerror = function () { if (!settled) { settled = true; reject(t.error || new Error("删除内容库记录失败")); } };
+      t.onabort = function () { if (!settled) { settled = true; reject(t.error || new Error("删除内容库记录被中止")); } };
+      t.oncomplete = function () { if (!settled) { settled = true; resolve(true); } };
+    });
+  }
+
+  function cleanContentItems(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    var out = {};
+    Object.keys(raw).forEach(function (k) { out[k] = raw[k]; });
+    return out;
+  }
+
+  function lsReadContentAll() {
+    var raw = lsGet(LS_CONTENT);
+    if (!raw) return {};
+    try {
+      var obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("格式不对");
+      return cleanContentItems(obj);
+    } catch (e) {
+      throw new Error("内容库本地存储已损坏：" + describeLsError(e));
+    }
+  }
+
+  function lsWriteContentAll(items) {
+    lsSet(LS_CONTENT, JSON.stringify(items || {}));
   }
 
   function lsGet(key) {
@@ -198,9 +274,59 @@ Game.Store = (function () {
     return memRecovery;
   }
 
+  /* 独立内容库读写（与 saves 分开：IndexedDB 表 contentPacks / localStorage 键 textgame.contentpacks.v1）
+   * 返回扁平对象 { key: value }；写失败会 reject，调用方不得静默吞掉。 */
+  async function contentReadAll() {
+    if (mode === "indexeddb" && db) {
+      var rows = await idbGetAllFrom(STORE_CONTENT);
+      var out = {};
+      rows.forEach(function (row) {
+        if (row && typeof row === "object" && row.key != null) out[String(row.key)] = row.value;
+      });
+      return out;
+    }
+    if (mode === "localstorage") return lsReadContentAll();
+    var memOut = {};
+    Object.keys(memContent).forEach(function (k) { memOut[k] = memContent[k]; });
+    return memOut;
+  }
+
+  async function contentPut(key, val) {
+    var k = String(key);
+    if (mode === "indexeddb" && db) {
+      await idbPutIn(STORE_CONTENT, k, { key: k, value: val });
+      return true;
+    }
+    if (mode === "localstorage") {
+      var items = lsReadContentAll();
+      items[k] = val;
+      lsWriteContentAll(items);
+      return true;
+    }
+    memContent[k] = val;
+    return true;
+  }
+
+  async function contentDelete(key) {
+    var k = String(key);
+    if (mode === "indexeddb" && db) {
+      await idbDeleteFrom(STORE_CONTENT, k);
+      return true;
+    }
+    if (mode === "localstorage") {
+      var items = lsReadContentAll();
+      delete items[k];
+      lsWriteContentAll(items);
+      return true;
+    }
+    delete memContent[k];
+    return true;
+  }
+
   return {
     LS_LEGACY: LS_LEGACY,
     LS_CURRENT: LS_CURRENT,
+    LS_CONTENT: LS_CONTENT,
     KEY_RECOVERY: KEY_RECOVERY,
     LS_RECOVERY: LS_RECOVERY,
     open: open,
@@ -211,6 +337,9 @@ Game.Store = (function () {
     readLegacy: readLegacy,
     writeBackupV1: writeBackupV1,
     writeRecovery: writeRecovery,
-    readRecovery: readRecovery
+    readRecovery: readRecovery,
+    contentReadAll: contentReadAll,
+    contentPut: contentPut,
+    contentDelete: contentDelete
   };
 })();

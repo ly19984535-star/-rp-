@@ -26,6 +26,7 @@ Game.Actions = (function () {
   var STATUSES = ["initiated", "pending_response", "accepted", "rejected", "cancelled"];
   var TRAITS = ["outgoing", "playful", "warm", "assertive", "expressive", "cautious"];
 
+  var RULES = Game.ContentRules || {};
   var CONFIG = {
     maxCandidates: 5,            // 高分候选窗口（不是固定取前三）
     defaultBase: 20,             // 动作评分基础分；score = base + 100 × Σ(特征×权重)
@@ -37,8 +38,16 @@ Game.Actions = (function () {
     rejectionSuppressThreshold: 0.35,
     pendingAcceptThreshold: 0.55,
     pendingRejectThreshold: 0.4,
-    actionIntentMaxLen: 160
+    actionIntentMaxLen: 160,
+    repeatPenaltyDefault: 0.24,
+    repeatPenaltyCap: 0.85,
+    categoryRepeatPenalty: 0.035,
+    categoryRepeatCap: 0.12
   };
+  if (RULES.ACTION_SCORING) Object.keys(RULES.ACTION_SCORING).forEach(function (k) { CONFIG[k] = RULES.ACTION_SCORING[k]; });
+  var ACTION_DIMS_RULE = RULES.ACTION_DIMS || DIMS;
+  var CATEGORIES_RULE = RULES.CATEGORIES || CATEGORIES;
+  var SIGNAL_TYPES_RULE = RULES.SIGNAL_TYPES || SIGNAL_TYPES;
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
   function max(a, b) { return Math.max(a, b); }
@@ -60,8 +69,31 @@ Game.Actions = (function () {
 
   function defaultWeights() {
     var o = {}, n = DIMS.length;
+    var w = RULES.ACTION_DEFAULT_WEIGHTS;
+    if (w) {
+      DIMS.forEach(function (d) { o[d] = (typeof w[d] === "number" && isFinite(w[d]) && w[d] > 0) ? w[d] : 0; });
+      var sum = 0;
+      DIMS.forEach(function (d) { sum += o[d]; });
+      if (sum > 0) { DIMS.forEach(function (d) { o[d] = o[d] / sum; }); return o; }
+    }
     DIMS.forEach(function (d) { o[d] = 1 / n; });
     return o;
+  }
+
+  function cleanAffinity(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    var dims = (Game.CharacterContext && Game.CharacterContext.DIMS) || [];
+    dims.forEach(function (d) {
+      var a = raw[d.key];
+      if (!a || typeof a !== "object" || Array.isArray(a)) return;
+      var target = finiteNum(a.target, NaN);
+      if (!isFinite(target)) return;
+      var weight = a.weight == null ? 1 : finiteNum(a.weight, NaN);
+      if (!isFinite(weight) || weight <= 0) return;
+      out[d.key] = { target: clamp(target, 0, 1), weight: clamp(weight, 0, 1) };
+    });
+    return out;
   }
 
   function cleanWeightMap(raw) {
@@ -144,14 +176,20 @@ Game.Actions = (function () {
       name: str(raw.name).trim() || id,
       category: category,
       description: str(raw.description),
-      intent: str(raw.intent),
+      intent: str(raw.intent) || str(raw.description),
+      narrativeIntent: str(raw.narrativeIntent),
+      narrativeGuidance: str(raw.narrativeGuidance),
+      packId: raw.packId ? str(raw.packId) : null,
+      source: raw.source ? str(raw.source) : null,
+      builtin: !!raw.builtin,
       enabled: raw.enabled !== false,
       interaction: interaction,
       requirements: req,
       cooldownTurns: clamp(intNum(raw.cooldownTurns, 2), 0, 20),
-      repeatPenalty: clamp(finiteNum(raw.repeatPenalty, 0.24), 0, 1),
+      repeatPenalty: clamp(finiteNum(raw.repeatPenalty, CONFIG.repeatPenaltyDefault), 0, 1),
       considerations: weights,
       context: cleanContext(raw.context),
+      characterAffinity: cleanAffinity(raw.characterAffinity),
       personalityPref: cleanWeightMap(raw.personalityPref),
       emotionFit: cleanWeightMap(raw.emotionFit),
       signalAffinity: cleanWeightMap(raw.signalAffinity),
@@ -177,7 +215,14 @@ Game.Actions = (function () {
     return { ok: issues.length === 0, issues: issues, actions: actions };
   }
 
-  function library() { return validateLibrary((window.GameData && GameData.actions) || []).actions; }
+  function rawLibraryEntries() {
+    if (Game.ContentPacks && Game.ContentPacks.activeActions) {
+      try { return Game.ContentPacks.activeActions(); } catch (e) { /* 回退内置数据 */ }
+    }
+    return (window.GameData && GameData.actions) || [];
+  }
+
+  function library() { return validateLibrary(rawLibraryEntries()).actions; }
   function libraryById() {
     var map = {};
     library().forEach(function (d) { map[d.id] = d; });
@@ -298,12 +343,15 @@ Game.Actions = (function () {
       if (!e || typeof e !== "object") return;
       var cid = str(e.charId);
       var aid = str(e.actionId);
-      if (!charExistsInState(p, cid) || !lib[aid]) return;
+      if (!charExistsInState(p, cid)) return;
+      var knownDef = lib[aid];
+      // 已卸载内容包留下的历史记录：带 packId 且类别合法则保留（只用于历史/冷却），不参与后续抽取
+      if (!knownDef && !(e.packId && CATEGORIES.indexOf(e.category) >= 0)) return;
       var st = STATUSES.indexOf(e.status) >= 0 ? e.status : "initiated";
       var entry = {
         charId: cid,
         actionId: aid,
-        category: lib[aid].category,
+        category: knownDef ? knownDef.category : e.category,
         atAbs: Math.max(0, intNum(e.atAbs, 0)),
         sceneTurn: Math.max(0, intNum(e.sceneTurn, 0)),
         turn: Math.max(0, intNum(e.turn, 0)),
@@ -316,6 +364,7 @@ Game.Actions = (function () {
       };
       if (e.decisionKey) entry.decisionKey = str(e.decisionKey).slice(0, 200);
       if (e.eventId) entry.eventId = str(e.eventId);
+      if (e.packId) entry.packId = str(e.packId).slice(0, 80);
       if (entry.turn > turn) entry.turn = turn;
       recent.push(entry);
     });
@@ -441,20 +490,27 @@ Game.Actions = (function () {
     };
   }
 
-  function relationshipScore(def, stats) {
+  function relationshipScore(def, stats, charCtx) {
     var aff = clamp(stats.affection / 100, 0, 1);
     var trust = clamp(stats.trust / 100, 0, 1);
     var req = def.requirements || {};
+    var base;
     if (def.category === "intimacy") {
       var floorA = clamp((req.minAffection || 0) / 100, 0, 0.95);
       var floorT = clamp((req.minTrust || 0) / 100, 0, 0.95);
       var na = clamp((aff - floorA) / Math.max(0.15, 1 - floorA), 0, 1);
       var nt = clamp((trust - floorT) / Math.max(0.15, 1 - floorT), 0, 1);
-      return clamp(0.15 + 0.55 * na + 0.30 * nt, 0, 1);
+      base = clamp(0.15 + 0.55 * na + 0.30 * nt, 0, 1);
+    } else if (def.category === "relationship") base = clamp(0.2 + 0.45 * aff + 0.35 * trust, 0, 1);
+    else if (def.category === "emotion") base = clamp(0.35 + 0.35 * aff + 0.30 * trust, 0, 1);
+    else base = clamp(0.45 + 0.25 * aff + 0.30 * trust, 0, 1);
+    // 关系推进速度（全局规则）：低 pace 的角色不会因为好感高就频繁做快速推进关系的动作；好感不能抵消
+    var sens = (RULES.RELATIONSHIP_PACE_SENSITIVITY && RULES.RELATIONSHIP_PACE_SENSITIVITY[def.category]) || 0;
+    if (sens > 0 && charCtx && charCtx.profile && isFinite(charCtx.profile.relationshipPace)) {
+      var pace = clamp(charCtx.profile.relationshipPace, 0, 1);
+      base = clamp(base * (1 - sens * (1 - pace)), 0, 1);
     }
-    if (def.category === "relationship") return clamp(0.2 + 0.45 * aff + 0.35 * trust, 0, 1);
-    if (def.category === "emotion") return clamp(0.35 + 0.35 * aff + 0.30 * trust, 0, 1);
-    return clamp(0.45 + 0.25 * aff + 0.30 * trust, 0, 1);
+    return base;
   }
 
   function contextScore(s, charId, def, presentIds) {
@@ -472,10 +528,9 @@ Game.Actions = (function () {
     return clamp(score, 0, 1);
   }
 
-  function personalityScore(traits, def) {
+  function personalityScore(traits, def, affinityRes) {
     var pref = def.personalityPref || {};
     var keys = Object.keys(pref);
-    if (!keys.length) return 0.5;
     var sum = 0, wsum = 0;
     keys.forEach(function (k) {
       var w = pref[k];
@@ -484,7 +539,11 @@ Game.Actions = (function () {
       sum += val * w;
       wsum += w;
     });
-    return wsum > 0 ? clamp(sum / wsum, 0, 1) : 0.5;
+    var traitScore = wsum > 0 ? clamp(sum / wsum, 0, 1) : 0.5;
+    if (affinityRes && Game.CharacterContext && Game.CharacterContext.blendAffinity) {
+      return Game.CharacterContext.blendAffinity("action", traitScore, affinityRes, true);
+    }
+    return traitScore;
   }
 
   function decayedSignals(s, charId, turn) {
@@ -640,9 +699,9 @@ Game.Actions = (function () {
     if (mode === "phone" || (s && s.chat && s.chat.channel === "phone")) reasons.push("手机私聊不接入动作");
     if (mode === "response") reasons.push("当前是接话轮，不抽取动作");
     if (!interaction || !interaction.eventId) reasons.push("当前不在互动事件中");
-    else if (Array.isArray(interaction.actionCategories) && interaction.actionCategories.length &&
-             interaction.actionCategories.indexOf(def.category) < 0) {
-      reasons.push("当前互动事件不允许该动作类别");
+    else if (Array.isArray(interaction.actionCategories)) {
+      if (!interaction.actionCategories.length) reasons.push("当前互动事件未开放动作类别");
+      else if (interaction.actionCategories.indexOf(def.category) < 0) reasons.push("当前互动事件不允许该动作类别");
     }
     var req = def.requirements || {};
     if (req.minAffection != null && stats.affection < req.minAffection) reasons.push("好感未达到 " + req.minAffection);
@@ -692,8 +751,9 @@ Game.Actions = (function () {
       : ((Game.State && Game.State.presentIds) ? Game.State.presentIds(s || undefined) : []);
     var present = presentIds.indexOf(charId) >= 0;
     var lib = library();
-    var dec = decayedSignals(s || {}, charId, turn);
-    var profile = emotionProfile(s || {}, charId, dec);
+    var charCtx = (Game.CharacterContext && Game.CharacterContext.getContext) ? Game.CharacterContext.getContext(s || {}, charId, { turn: turn }) : null;
+    var dec = (charCtx && charCtx.signals) || decayedSignals(s || {}, charId, turn);
+    var profile = (charCtx && charCtx.emotion) || emotionProfile(s || {}, charId, dec);
     var traits = traitsFor(s, charId);
     var recent = st.recent;
     var trace = [], eligible = [];
@@ -701,10 +761,14 @@ Game.Actions = (function () {
     lib.forEach(function (def) {
       var hf = hardFilter(s || {}, charId, def, presentIds, turn, mode, interaction, st);
       var reasons = hf.reasons.slice();
+      var affRes = null;
+      if (charCtx && def.characterAffinity && Object.keys(def.characterAffinity).length && Game.CharacterContext && Game.CharacterContext.affinityScore) {
+        affRes = Game.CharacterContext.affinityScore(charCtx.profile, def.characterAffinity);
+      }
       var breakdown = {
-        relationship: relationshipScore(def, hf.stats),
+        relationship: relationshipScore(def, hf.stats, charCtx),
         context: contextScore(s || {}, charId, def, presentIds),
-        personality: personalityScore(traits, def),
+        personality: personalityScore(traits, def, affRes),
         emotion: emotionScore(profile, def),
         playerSignal: signalScore(def, dec),
         freshness: 1
@@ -737,6 +801,8 @@ Game.Actions = (function () {
         sameActionPenalty: fr.sameActionPenalty,
         categoryPenalty: fr.categoryPenalty,
         categoryRecent: fr.categoryRecent,
+        characterAffinity: affRes ? { score: affRes.score, declared: affRes.declared } : null,
+        packId: def.packId || null,
         selected: false
       };
       trace.push(row);
@@ -757,9 +823,17 @@ Game.Actions = (function () {
       signals: dec.agg,
       signalList: dec.list,
       traits: traits,
+      characterProfile: charCtx ? cloneProfile(charCtx.profile) : null,
+      characterProfileExplicit: charCtx ? !!charCtx.profileExplicit : false,
       emotion: profile,
       stats: statsFor(s, charId)
     };
+  }
+
+  function cloneProfile(p) {
+    var out = {};
+    if (p) Object.keys(p).forEach(function (k) { out[k] = p[k]; });
+    return out;
   }
 
   /* 动作轮的 JS 加权随机抽取；同一轮只调一次，不靠模型决定动作。 */
@@ -821,8 +895,11 @@ Game.Actions = (function () {
       category: def.category,
       intent: def.intent,
       description: def.description,
+      narrativeIntent: def.narrativeIntent || "",
+      narrativeGuidance: def.narrativeGuidance || "",
       interaction: def.interaction,
       requiresResponse: def.interaction === "response",
+      packId: def.packId || null,
       charId: charId,
       eventId: opts.interaction.eventId || null,
       turn: ev.turn,
@@ -1000,6 +1077,17 @@ Game.Actions = (function () {
     var st = getState(s);
     var lib = libraryById();
     var def = lib[actionInfo.id];
+    if (!def && actionInfo.category) {
+      // 动作包在动作已抽取后被卸载/停用时，用本轮已保存的动作快照完成入账，不打断当前回合
+      def = {
+        id: str(actionInfo.id),
+        name: str(actionInfo.name) || str(actionInfo.id),
+        category: (CATEGORIES.indexOf(actionInfo.category) >= 0) ? actionInfo.category : "daily",
+        intent: str(actionInfo.intent),
+        description: str(actionInfo.description),
+        interaction: actionInfo.interaction === "response" ? "response" : "none"
+      };
+    }
     if (!def) return null;
     var turn = Math.max(0, intNum(opts.turn != null ? opts.turn : actionInfo.turn, st.turn));
     var replySeq = opts.replySeq == null ? null : Math.max(0, intNum(opts.replySeq, 0));
@@ -1017,6 +1105,7 @@ Game.Actions = (function () {
       charId: charId,
       actionId: def.id,
       category: def.category,
+      packId: def.packId || actionInfo.packId || null,
       atAbs: opts.atAbs != null ? opts.atAbs : ((Game.State && Game.State.absSlot) ? Game.State.absSlot(s) : 0),
       sceneTurn: max(0, intNum(opts.sceneTurn, 0)),
       turn: turn,
@@ -1105,6 +1194,8 @@ Game.Actions = (function () {
         recent: recentActions(s, cid, 6).reverse(),
         recentMeta: getState(s).lastMeta[cid] || null,
         lastSelection: getState(s).lastSelection[cid] || null,
+        characterProfile: ev.characterProfile || null,
+        characterProfileExplicit: !!ev.characterProfileExplicit,
         allRecent: (opts.allRecent != null ? opts.allRecent : 10)
       };
     });
@@ -1124,6 +1215,7 @@ Game.Actions = (function () {
     decayedSignals: decayedSignals,
     emotionProfile: emotionProfile,
     detectPlayerSignals: detectPlayerSignals,
+    addSignals: addSignals,
     addRuleSignals: addRuleSignals,
     evaluate: evaluate,
     selectForTurn: selectForTurn,

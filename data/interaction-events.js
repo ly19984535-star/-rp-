@@ -35,7 +35,8 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.4, playful: 0.25, tender: 0.35 },
     personalityPref: { cautious: 0.4, warm: 0.35, expressive: 0.25 },
     signalAffinity: { warmth: 0.5, vulnerability: 0.4, initiative: 0.3 },
-    signalAvoid: { rejection: 0.7, distance: 0.6, conflict: 0.5 }
+    signalAvoid: { rejection: 0.7, distance: 0.6, conflict: 0.5 },
+    characterAffinity: { socialPreference: { target: 0, weight: 0.3 }, emotionalOpenness: { target: 1, weight: 0.5 }, emotionalExpression: { target: 1, weight: 0.25 } }
   },
   {
     id: "cafe_daily_smalltalk",
@@ -65,7 +66,8 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.5, playful: 0.3, tender: 0.2 },
     personalityPref: { outgoing: 0.35, playful: 0.35, warm: 0.3 },
     signalAffinity: { warmth: 0.4, initiative: 0.4 },
-    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.4 }
+    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.4 },
+    characterAffinity: { initiative: { target: 1, weight: 0.5 }, emotionalExpression: { target: 1, weight: 0.4 }, socialPreference: { target: 1, weight: 0.25 } }
   },
   {
     id: "cafe_evening_encounter",
@@ -95,7 +97,8 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.35, tender: 0.4, playful: 0.25 },
     personalityPref: { warm: 0.4, cautious: 0.3, expressive: 0.3 },
     signalAffinity: { warmth: 0.5, flirtation: 0.3, initiative: 0.4, dateInterest: 0.25 },
-    signalAvoid: { rejection: 0.8, distance: 0.7, conflict: 0.5 }
+    signalAvoid: { rejection: 0.8, distance: 0.7, conflict: 0.5 },
+    characterAffinity: { initiative: { target: 1, weight: 0.4 }, relationshipPace: { target: 1, weight: 0.3 }, emotionalOpenness: { target: 1, weight: 0.3 } }
   },
   {
     id: "company_noon_break",
@@ -125,7 +128,8 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.45, playful: 0.3, tender: 0.25 },
     personalityPref: { cautious: 0.35, warm: 0.3, outgoing: 0.35 },
     signalAffinity: { warmth: 0.4, initiative: 0.35 },
-    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.5 }
+    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.5 },
+    characterAffinity: { socialPreference: { target: 1, weight: 0.3 }, emotionalExpression: { target: 1, weight: 0.3 }, initiative: { target: 1, weight: 0.2 } }
   },
   {
     id: "company_morning_greeting",
@@ -155,7 +159,8 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.45, playful: 0.25, tender: 0.3 },
     personalityPref: { cautious: 0.35, warm: 0.3, outgoing: 0.35 },
     signalAffinity: { warmth: 0.4, initiative: 0.4 },
-    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.5 }
+    signalAvoid: { rejection: 0.6, distance: 0.5, conflict: 0.5 },
+    characterAffinity: { initiative: { target: 1, weight: 0.5 }, emotionalExpression: { target: 1, weight: 0.3 } }
   },
   {
     id: "cafe_heart_talk",
@@ -185,6 +190,7 @@ window.GameData.interactionEvents = [
     moodAffinity: { calm: 0.3, tender: 0.45, distress: 0.25 },
     personalityPref: { warm: 0.4, cautious: 0.35, expressive: 0.25 },
     signalAffinity: { warmth: 0.4, vulnerability: 0.5, comfortSeeking: 0.4, initiative: 0.25 },
-    signalAvoid: { rejection: 0.9, distance: 0.8, conflict: 0.6 }
+    signalAvoid: { rejection: 0.9, distance: 0.8, conflict: 0.6 },
+    characterAffinity: { emotionalOpenness: { target: 1, weight: 0.7 }, emotionalExpression: { target: 1, weight: 0.4 }, relationshipPace: { target: 1, weight: 0.3 } }
   }
 ];

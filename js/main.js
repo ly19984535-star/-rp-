@@ -15,6 +15,16 @@
   }
 
   var s = Game.State.get();
+  try {
+    if (Game.ContentPacks && Game.ContentPacks.load) {
+      var cpLoad = await Game.ContentPacks.load();
+      if (cpLoad && cpLoad.error) {
+        setTimeout(function () { Game.UI.toast("内容库提醒：" + cpLoad.error); }, 700);
+      }
+    }
+  } catch (e) {
+    console.warn("读取内容库失败：", e);
+  }
   var problems = Game.Scheduler.validate();
   if (problems.total > 0) {
     console.warn("数据检查发现问题（调试面板里也能看到）：", problems);

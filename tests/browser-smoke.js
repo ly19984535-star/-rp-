@@ -145,7 +145,7 @@ async function main() {
     if (mode === "indexeddb") {
       const inIdb = await evalJs(`(function(){
         return new Promise(function(resolve){
-          var req = indexedDB.open("textgame", 1);
+          var req = indexedDB.open("textgame", 2);
           req.onsuccess = function(){
             var db = req.result;
             var g = db.transaction("saves","readonly").objectStore("saves").get("current");
@@ -155,7 +155,7 @@ async function main() {
           req.onerror = function(){ resolve("open-error"); };
         });
       })()`);
-      ok("B1 存档真的进了 IndexedDB（version 6）", inIdb === true, String(inIdb));
+      ok("B1 存档真的进了 IndexedDB（DB v2，存档 schema version 6）", inIdb === true, String(inIdb));
     }
 
     /* ---------- B2 旧存档迁移 ---------- */
@@ -178,7 +178,7 @@ async function main() {
       localStorage.clear();
       localStorage.setItem("textgame.save.v1", raw);
       return new Promise(function(resolve, reject){
-        var req = indexedDB.open("textgame", 1);
+        var req = indexedDB.open("textgame", 2);
         req.onupgradeneeded = function(){ var d = req.result; if (!d.objectStoreNames.contains("saves")) d.createObjectStore("saves"); };
         req.onsuccess = function(){
           var db = req.result;
@@ -203,7 +203,7 @@ async function main() {
     if (mode === "indexeddb") {
       const backup = await evalJs(`(function(){
         return new Promise(function(resolve){
-          var req = indexedDB.open("textgame", 1);
+          var req = indexedDB.open("textgame", 2);
           req.onsuccess = function(){
             var db = req.result;
             var g = db.transaction("saves","readonly").objectStore("saves").get("backup:v1");
@@ -958,6 +958,137 @@ async function main() {
       return true;
     })()`);
     await sleep(150);
+
+    /* ---------- B15 内容库管理界面：预览/替换确认/启停/卸载 + 行为画像调试展示 ---------- */
+    const smokeEventWeights = { contextFit: 0.10, relationshipFit: 0.10, moodFit: 0.10, playerSignal: 0.10, personalityFit: 0.45, scheduleFit: 0.05, freshness: 0.10 };
+    function smokeEvent(overrides) {
+      return Object.assign({
+        id: "user.smoke.rain", title: "浏览器事件 v1", category: "emotion", enabled: true,
+        eligible: { places: ["cafe"], slots: [], participants: [], requiresPresent: true, minRelationship: { affection: 0, trust: 0 }, requiredFlags: [], forbiddenFlags: [] },
+        scoring: { base: 26, weights: smokeEventWeights },
+        duration: { minTurns: 2, maxTurns: 3, preferredActionRate: 0.2 },
+        background: "浏览器测试背景。", theme: ["陪伴"], potentialDirections: ["聊天"],
+        narrativeIntent: "测试界面。", narrativeGuidance: "自然即可。",
+        actionCategories: ["emotion", "daily"],
+        endConditions: { allowNaturalEnd: true, endAtMaxTurns: true, endOnPlayerLeave: true, naturalEndChance: 0.3 },
+        cooldown: { sameEventTurns: 0, sameCategoryTurns: 0 },
+        moodAffinity: {}, personalityPref: {}, signalAffinity: {}, signalAvoid: {},
+        characterAffinity: { initiative: { target: 1, weight: 1 } }
+      }, overrides || {});
+    }
+    const smokeEventPackV1 = {
+      schemaVersion: 1, packType: "interaction-events", packId: "user.smoke-events", packName: "测试浏览器事件包", packVersion: "1.0.0",
+      description: "浏览器冒烟测试", enabled: true, events: [smokeEvent({})]
+    };
+    const smokeEventPackV2 = Object.assign({}, smokeEventPackV1, {
+      packVersion: "2.0.0", events: [smokeEvent({ title: "浏览器事件 v2" })]
+    });
+    const smokeActionPack = {
+      schemaVersion: 1, packType: "actions", packId: "user.smoke-actions", packName: "测试浏览器动作包", packVersion: "1.0.0",
+      description: "浏览器冒烟测试", enabled: true,
+      actions: [{
+        id: "user.smoke.act", name: "浏览器测试动作", category: "emotion", enabled: true,
+        description: "测试用动作。", intent: "测试动作意图。",
+        narrativeIntent: "自然。", narrativeGuidance: "不要刻意。",
+        interaction: "none",
+        requirements: {},
+        considerations: { relationship: 0.1, context: 0.1, personality: 0.5, emotion: 0.1, playerSignal: 0.1, freshness: 0.1 },
+        context: { base: 0.5, places: {}, slots: {}, alone: 0, crowd: 0 },
+        cooldownTurns: 0, repeatPenalty: 0.24,
+        personalityPref: {}, emotionFit: {}, signalAffinity: {}, signalAvoid: {},
+        characterAffinity: { emotionalOpenness: { target: 1, weight: 1 } },
+        effects: { onInitiate: [], onAccepted: [], onRejected: [] }
+      }]
+    };
+
+    await evalJs("document.getElementById('btn-settings').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '模型配置'", 4000, "模型配置面板");
+    ok("B15 模型配置页有「事件与动作内容库」入口", await evalJs("!!document.getElementById('set-content-library') && document.getElementById('sheet-body').textContent.indexOf('事件与动作内容库') >= 0"));
+    await evalJs("document.getElementById('set-content-library').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '事件与动作内容库'", 4000, "内容库面板");
+    const libText = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B15 内容库列出内置事件包/动作包（不可卸载）并说明只读规则与行为画像",
+      libText.includes("内置互动事件包") && libText.includes("内置动作包") && libText.includes("内置包不可卸载") &&
+      libText.includes("只影响软评分") && libText.includes("7 维") && libText.includes("schemaVersion 1"), libText.slice(0, 240));
+    await evalJs(`window.__smokeUploadLib = function(id, filename, obj){
+      var inp = document.getElementById(id);
+      var dt = new DataTransfer();
+      dt.items.add(new File([JSON.stringify(obj)], filename, { type: 'application/json' }));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change'));
+      return true;
+    }; true`);
+
+    // 首次导入：出现预览，确认后入库
+    await evalJs("__smokeUploadLib('lib-event-file', 'smoke-event.json', " + JSON.stringify(smokeEventPackV1) + "); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('导入预览：测试浏览器事件包') >= 0", 4000, "事件包导入预览");
+    const pv1 = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B15 事件包导入前先预览：条数/冲突检查/确认与取消按钮",
+      pv1.includes("共 1 条") && pv1.includes("packId 冲突：无") && pv1.includes("确认导入") && pv1.includes("取消导入"), pv1.slice(0, 200));
+    await evalJs("document.querySelector('[data-lib-confirm]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已导入内容包') >= 0", 4000, "事件包确认导入");
+    const afterImp = JSON.parse(await evalJs("JSON.stringify({ has: Game.ContentPacks.activeEvents().some(function(e){ return e.id === 'user.smoke.rain' && e.packId === 'user.smoke-events'; }), listed: Game.ContentPacks.listPacks().some(function(p){ return p.packId === 'user.smoke-events' && p.count === 1; }), msg: document.getElementById('lib-msg').textContent })"));
+    ok("B15 确认后事件包进入活动库并显示在内容库列表", afterImp.has && afterImp.listed && afterImp.msg.includes("测试浏览器事件包"), JSON.stringify(afterImp));
+    const persistedContent = await evalJs("Game.Store.contentReadAll().then(function(all){ var rec = all['pack:user.smoke-events']; return !!(rec && rec.pack && rec.pack.packId === 'user.smoke-events' && rec.pack.events && rec.pack.events.length === 1); })");
+    ok("B15 内容包写入独立的持久化存储（IndexedDB contentPacks / localStorage 命名空间）", persistedContent === true, String(persistedContent));
+
+    // 同 packId 冲突：先保留现有包，再明确替换
+    await evalJs("__smokeUploadLib('lib-event-file', 'smoke-event-v2.json', " + JSON.stringify(smokeEventPackV2) + "); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('替换现有包') >= 0", 4000, "同 packId 冲突预览");
+    const pv2 = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B15 同 packId 导入显示三选一：取消导入 / 保留现有包 / 替换现有包",
+      pv2.includes("取消导入") && pv2.includes("保留现有包") && pv2.includes("替换现有包") && pv2.includes("packId 冲突：有"), pv2.slice(0, 200));
+    await evalJs("document.querySelector('[data-lib-keep]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已保留现有内容包') >= 0", 4000, "保留现有包");
+    const afterKeep = await evalJs("Game.ContentPacks.activeEvents().filter(function(e){ return e.id === 'user.smoke.rain'; })[0].title");
+    ok("B15 点保留现有包后原版本不变", afterKeep === "浏览器事件 v1", afterKeep);
+    await evalJs("__smokeUploadLib('lib-event-file', 'smoke-event-v2.json', " + JSON.stringify(smokeEventPackV2) + "); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('替换现有包') >= 0", 4000, "再次冲突预览");
+    await evalJs("document.querySelector('[data-lib-confirm-replace]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已替换内容包') >= 0", 4000, "替换现有包");
+    const afterReplace = await evalJs("Game.ContentPacks.activeEvents().filter(function(e){ return e.id === 'user.smoke.rain'; })[0].title");
+    ok("B15 点替换现有包后内容切换为新版本且仍只有一个包", afterReplace === "浏览器事件 v2" && await evalJs("Game.ContentPacks.listPacks().filter(function(p){ return p.packId === 'user.smoke-events'; }).length") === 1, afterReplace);
+
+    // 停用内容包：活动库移除，调试面板说明原因并展示行为画像
+    await evalJs("document.querySelector('[data-lib-toggle=\"user.smoke-events\"]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已停用 user.smoke-events') >= 0", 4000, "停用事件包");
+    ok("B15 停用事件包后不再进入活动库", await evalJs("!Game.ContentPacks.activeEvents().some(function(e){ return e.packId === 'user.smoke-events'; })"));
+    await evalJs("document.getElementById('lib-close-btn').click(); true");
+    await waitFor("document.getElementById('overlay').classList.contains('hidden')", 4000, "关闭内容库");
+    await evalJs(`(function(){
+      var card = Game.CCard.normalize(Game.State.charById("colleague"));
+      card.data.extensions = card.data.extensions || {};
+      card.data.extensions.shiguang = card.data.extensions.shiguang || {};
+      card.data.extensions.shiguang.behaviorProfile = { initiative: 1, physicalIntimacy: 0.4, socialPreference: 0.8, emotionalExpression: 0.6, relationshipPace: 0.2, emotionalOpenness: 0.3, adventurousness: 0.7 };
+      Game.State.importCharCard(card, { targetId: "colleague" });
+      return true;
+    })()`);
+    await evalJs("document.getElementById('btn-debug').click(); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('互动调度（事件池与动作池 · 调试）') >= 0", 4000, "调试面板");
+    const dbgLib = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B15 调试面板显示停用事件包原因与原因说明", dbgLib.includes("停用的事件包") && dbgLib.includes("测试浏览器事件包") && dbgLib.includes("停用"), dbgLib.slice(dbgLib.indexOf("停用的事件包") - 20, dbgLib.indexOf("停用的事件包") + 200));
+    ok("B15 调试面板显示该角色的行为画像（已声明）与七维数值",
+      dbgLib.includes("行为画像（角色卡已声明）") && dbgLib.includes("主动性 1.00") && dbgLib.includes("身体亲密偏好 0.40") && dbgLib.includes("关系推进速度 0.20"), dbgLib.slice(dbgLib.indexOf("行为画像（"), dbgLib.indexOf("行为画像（") + 200));
+    await evalJs("Game.UI.closeSheet(); true");
+
+    // 卸载事件包（界面确认）与动作包导入/卸载
+    await evalJs("window.confirm = function(){ return true; }; document.getElementById('btn-settings').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '模型配置'", 4000, "模型配置面板");
+    await evalJs("document.getElementById('set-content-library').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '事件与动作内容库'", 4000, "内容库面板");
+    await evalJs("document.querySelector('[data-lib-remove=\"user.smoke-events\"]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已卸载内容包 user.smoke-events') >= 0", 4000, "卸载事件包");
+    ok("B15 卸载事件包后内容库中不再存在", await evalJs("Game.ContentPacks.getPack('user.smoke-events') === null"));
+    await evalJs("__smokeUploadLib('lib-action-file', 'smoke-action.json', " + JSON.stringify(smokeActionPack) + "); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('导入预览：测试浏览器动作包') >= 0", 4000, "动作包导入预览");
+    await evalJs("document.querySelector('[data-lib-confirm]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已导入内容包') >= 0", 4000, "动作包确认导入");
+    ok("B15 动作包经同一入口预览并导入成功", await evalJs("Game.ContentPacks.activeActions().some(function(a){ return a.id === 'user.smoke.act' && a.packId === 'user.smoke-actions'; })"));
+    await evalJs("document.querySelector('[data-lib-remove=\"user.smoke-actions\"]').click(); true");
+    await waitFor("!!document.getElementById('lib-msg') && document.getElementById('lib-msg').textContent.indexOf('已卸载内容包 user.smoke-actions') >= 0", 4000, "卸载动作包");
+    await evalJs("document.getElementById('lib-close-btn').click(); Game.State.resetChar('colleague'); true");
+    await waitFor("document.getElementById('overlay').classList.contains('hidden')", 4000, "关闭内容库");
+    await sleep(120);
 
     /* ---------- B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像 ---------- */
     await evalJs(`(function(){

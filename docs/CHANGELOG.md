@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 内容包管理与角色行为画像升级（2026-12-31，最新）
+
+- **定位**：按《拾光：内容包管理与角色行为画像升级 DeepSeek 委托书》把事件/动作从写死的两段数据升级为「内置包 + 可导入内容包」并接入角色七维行为画像。不新增模型调用，不改固定剧情/任务/好感信任/时间；行为画像只影响软评分，所有硬性准入与玩家拒绝优先。
+- **全局规则集中化**：新增 `js/content-rules.js`（`Game.ContentRules`）：事件/动作默认权重与基础分、候选窗口（5）、历史上限（40）、合法类别/地点/时段/12 个信号/6 个情绪维度、旧六性格键、七维行为画像 `BEHAVIOR_DIMS`（`initiative / physicalIntimacy / emotionalExpression / socialPreference / adventurousness / emotionalOpenness / relationshipPace`，默认 0.5）、亲和度混合比例（事件 .65/.35，动作 .60/.40）、关系推进速度敏感度（relationship .25 / intimacy .35）、内置包元信息。
+- **内容包格式与校验**：`js/content-packs.js`（`Game.ContentPacks`）：支持 `schemaVersion=1` 的 `interaction-events` 与 `actions` 包；`packId` 3–64 字符且不能以 `builtin.` 开头；`packName`/`packVersion` 必填；1–200 条、单包 ≤512KB；条目 ID 2–120 字符且全局唯一；条目 `category/places/slots/weights/considerations/requirements/context/cooldown/mood/personality/signal/characterAffinity` 逐项校验；未知字段警告但保留导出；非法包给出具体错误信息。内置包 `builtin.interaction-events`（6 事件）与 `builtin.actions`（20 动作）由数据动态构造，导出保留原始条目并可被校验（改掉保留 `packId` 后），内置包可停用不可卸载。
+- **预览/导入/冲突/存储原子性**：`previewImport` 返回总条数、新增/已有、`packId` 冲突、内容 ID 冲突（含所属包）、错误与警告、`canImportNew/canReplace`；同 `packId` 未传 `replaceExisting:true` 返回 `PACK_ID_CONFLICT`，UI 显示「取消导入 / 保留现有包 / 替换现有包」；与内置或其它用户包条目 ID 冲突返回 `CONTENT_ID_CONFLICT`；替换是整包替换不合并；存储写入失败返回 `STORAGE_ERROR` 且不更新内存、不破坏现有内容。`exportPack` 导出用户包后再导入内容等价。
+- **独立持久化与迁移**：`js/store.js` 的 IndexedDB 升到 `DB_VERSION = 2`，保留 `saves` 对象仓库并新增 `contentPacks`（`{key,value}`：`pack:<packId>`、`meta:builtins`），升级只建新仓库不清库；localStorage 回退用独立键 `textgame.contentpacks.v1`；内容库 JSON 损坏不静默清空，报错提示且内置包仍可用。内容包不属于存档：`State.reset()` 不删内容包，导出/导入存档不带内容包，内容包内容不进入角色卡、记忆或提示词。
+- **事件运行快照与历史保留**：进入互动事件时保存 `activeInteraction.snapshot`（title/category/background/theme/potentialDirections/narrativeIntent/narrativeGuidance/actionCategories/endConditions/packId/source/builtin）；`beginTurn/afterTurn/promptInfo/end` 均用快照，事件包停用或卸载后当前互动仍可完成且不重抽，结束摘要标题来自快照；旧 v6 无快照的 active 加载时尝试从当前库补齐（既无快照又无库定义且无 eventId 才清空）。`interactionState.recent` 不再因事件 id 不在当前库而丢弃历史；动作抽取时把动作定义快照存入 decision，`recordSelected` 在库缺失时用快照兜底；带 `packId` 的历史动作在规范化时保留但不参与后续抽取。
+- **角色行为画像**：新增 `js/character-context.js`（`Game.CharacterContext`）读取角色卡 `data.extensions.shiguang.behaviorProfile`（兼容顶层 `data.behaviorProfile`）；缺失/非法值安全处理并记录 issue；`affinityScore` 只对条目显式声明维度做 `1-|value-target|` 权重归一；`blendAffinity` 混合旧 `personalityPref` 与画像亲和度；新增 `getContext(s, charId)` 与 `getCharacterContext(charId[, s])` 统一汇总画像、特质、好感信任、当前情绪画像、已衰减玩家信号、最近动作与最近选择。不写回角色卡、不给默认 NPC 预填画像（默认全 0.5，旧行为不变）。
+- **评分接入**：事件 `personalityFit`、动作 `personality` 读取 `characterAffinity`；动作 `relationshipScore` 对 `relationship`/`intimacy` 按 `relationshipPace` 全局衰减（好感不能覆盖）；画像只影响软评分，硬门槛/玩家拒绝/动作类别/固定剧情/冷却不变，`physicalIntimacy` 高不绕过同意/门槛；NPC 之间画像、信号、历史、最近选择隔离。内置 6 个事件与 20 个动作补充 `characterAffinity` 建议配置（目标均为 0 或 1 的可解释倾向）。
+- **提示词**：`js/model.js` 的事件情境块加入「希望呈现的感觉 / 表演提示」（`narrativeIntent/narrativeGuidance`），动作块有配置时自然加入；明确它们只是故事氛围与参考，不能覆盖角色设定、系统规则、玩家自主或安全边界；不泄漏 `packId`、候选、评分字段。
+- **UI 与调试**：设置页新增「事件与动作内容库」入口（`#set-content-library`）；内容库面板分事件包/动作包列表，含存储与只读规则说明、导入预览（条数/新增/已有/冲突/错误/警告）、同 `packId` 三选一按钮、查看条目、导出 JSON、启用/停用、卸载；导入文件输入 `lib-event-file` / `lib-action-file`。调试面板新增停用内容包及原因、每个角色行为画像（已声明/未声明）与七维数值、事件 `focusAffinity`、动作 `characterAffinity`；保留原区块标题。
+- **测试**：`node tests/run-tests.js` 45 项全部通过（新增 T35 画像/统一上下文/NPC 隔离/同意门槛；T36 校验/预览/冲突/替换/导出回环；T37 启停/卸载/持久化/重开隔离/存储失败原子性/内容库损坏；T38 事件快照/卸包续跑/动作历史保留/旧 v6 快照补齐；T39 各 1000 次分布模拟 + 硬禁用 0 次 + 非 100% 必出）。`node tests/browser-smoke.js` 103 项全部通过（B1 改为 DB v2 断言；新增 B15 内容库界面全链路、IndexedDB `contentPacks` 持久化、调试面板行为画像展示）；`proxy.py` 未改。
+- **文档**：新增 `docs/内容包规范.md`；同步 `AGENTS.md`、`README.md`、`docs/开发说明书.md`、`docs/动作系统设计说明.md`、`docs/决策记录.md`（新增 D-021）。真实大模型 API 尚未实测。
+
 ## 事件池与动作池双机制改造（2026-12-31）
 
 - **定位**：按《拾光：事件池与动作池双机制改造委托书》把原动作系统 MVP 升级为两条独立通用池：互动事件池负责「这一段会不会进入一个短互动事件、处于什么模式、何时结束」，动作池只在互动事件的动作轮运行。保持纯前端、零新增模型调用、不改固定剧情事件/任务状态机/好感信任/时间。

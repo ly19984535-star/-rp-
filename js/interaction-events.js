@@ -16,6 +16,7 @@ Game.InteractionEvents = (function () {
   var PE = window.Game && Game.PoolEngine;
 
   var FEATURES = ["contextFit", "relationshipFit", "moodFit", "playerSignal", "personalityFit", "scheduleFit", "freshness"];
+  var RULES = window.Game && Game.ContentRules || {};
   var DEFAULT_WEIGHTS = {
     contextFit: 0.28,
     relationshipFit: 0.14,
@@ -25,6 +26,9 @@ Game.InteractionEvents = (function () {
     scheduleFit: 0.09,
     freshness: 0.10
   };
+  if (RULES.EVENT_DEFAULT_WEIGHTS) {
+    Object.keys(DEFAULT_WEIGHTS).forEach(function (k) { if (isFinite(Number(RULES.EVENT_DEFAULT_WEIGHTS[k]))) DEFAULT_WEIGHTS[k] = Number(RULES.EVENT_DEFAULT_WEIGHTS[k]); });
+  }
   var DEFAULT_SCORING = { base: 26, weights: DEFAULT_WEIGHTS };
   var VALID_ACTION_CATEGORIES = ["daily", "emotion", "relationship", "intimacy"];
   var END_REASONS = ["player_leave", "player_pause", "max_turns", "natural", "scene_end", "scene_changed"];
@@ -39,6 +43,7 @@ Game.InteractionEvents = (function () {
     naturalEndChance: 0.3,
     maxActionRate: 0.45      // 动作轮是变化，不允许倾向把每轮都变成动作
   };
+  if (RULES.EVENT_SCORING) Object.keys(RULES.EVENT_SCORING).forEach(function (k) { CONFIG[k] = RULES.EVENT_SCORING[k]; });
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
   function clamp01(v, fb) { return PE ? PE.clamp01(v, fb) : clamp(Number(v) || 0, 0, 1); }
@@ -60,6 +65,22 @@ Game.InteractionEvents = (function () {
     Object.keys(raw).forEach(function (k) {
       var n = finiteNum(raw[k], NaN);
       if (isFinite(n) && n > 0) out[k] = clamp01(n, 0);
+    });
+    return out;
+  }
+
+  function cleanAffinity(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    var dims = (Game.CharacterContext && Game.CharacterContext.DIMS) || [];
+    dims.forEach(function (d) {
+      var a = raw[d.key];
+      if (!a || typeof a !== "object" || Array.isArray(a)) return;
+      var target = finiteNum(a.target, NaN);
+      if (!isFinite(target)) return;
+      var weight = a.weight == null ? 1 : finiteNum(a.weight, NaN);
+      if (!isFinite(weight) || weight <= 0) return;
+      out[d.key] = { target: clamp(target, 0, 1), weight: clamp(weight, 0, 1) };
     });
     return out;
   }
@@ -97,8 +118,9 @@ Game.InteractionEvents = (function () {
       }
     });
 
-    var acts = uniqStr(raw.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; });
-    if (!acts.length) acts = ["daily", "emotion"];
+    var acts;
+    if (Array.isArray(raw.actionCategories)) acts = uniqStr(raw.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; });
+    else acts = ["daily", "emotion"];
 
     var ec = (raw.endConditions && typeof raw.endConditions === "object") ? raw.endConditions : {};
     var naturalChance = finiteNum(ec.naturalEndChance, CONFIG.naturalEndChance);
@@ -126,6 +148,11 @@ Game.InteractionEvents = (function () {
       background: str(raw.background).trim(),
       theme: uniqStr(raw.theme),
       potentialDirections: uniqStr(raw.potentialDirections),
+      narrativeIntent: str(raw.narrativeIntent).trim(),
+      narrativeGuidance: str(raw.narrativeGuidance).trim(),
+      packId: raw.packId ? str(raw.packId) : null,
+      source: raw.source ? str(raw.source) : null,
+      builtin: !!raw.builtin,
       actionCategories: acts,
       endConditions: {
         allowNaturalEnd: ec.allowNaturalEnd !== false,
@@ -140,7 +167,8 @@ Game.InteractionEvents = (function () {
       moodAffinity: cleanUnitMap(raw.moodAffinity),
       personalityPref: cleanUnitMap(raw.personalityPref),
       signalAffinity: cleanUnitMap(raw.signalAffinity),
-      signalAvoid: cleanUnitMap(raw.signalAvoid)
+      signalAvoid: cleanUnitMap(raw.signalAvoid),
+      characterAffinity: cleanAffinity(raw.characterAffinity)
     };
   }
 
@@ -157,13 +185,102 @@ Game.InteractionEvents = (function () {
     return { ok: issues.length === 0, issues: issues, events: events };
   }
 
-  function library() { return validateLibrary((window.GameData && GameData.interactionEvents) || []).events; }
+  function rawLibraryEntries() {
+    if (Game.ContentPacks && Game.ContentPacks.activeEvents) {
+      try { return Game.ContentPacks.activeEvents(); } catch (e) { /* 回退内置数据 */ }
+    }
+    return (window.GameData && GameData.interactionEvents) || [];
+  }
+  function library() { return validateLibrary(rawLibraryEntries()).events; }
   function libraryById() {
     var map = {};
     library().forEach(function (d) { map[d.id] = d; });
     return map;
   }
   function byId(id) { return libraryById()[id] || null; }
+
+  function defaultEndConditions() {
+    return { allowNaturalEnd: true, endAtMaxTurns: true, endOnPlayerLeave: true, naturalEndChance: CONFIG.naturalEndChance };
+  }
+
+  /* 进入互动事件时保存的不可变快照：包停用/卸载/升级后，当前事件仍按快照跑完 */
+  function snapshotFromDef(def) {
+    if (!def) return null;
+    var ec = def.endConditions || {};
+    return {
+      eventId: str(def.id),
+      title: str(def.title) || str(def.id),
+      category: str(def.category) || "daily",
+      background: str(def.background || def.narrativeIntent || ""),
+      theme: uniqStr(def.theme),
+      potentialDirections: uniqStr(def.potentialDirections),
+      narrativeIntent: str(def.narrativeIntent || ""),
+      narrativeGuidance: str(def.narrativeGuidance || ""),
+      actionCategories: arr(def.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; }).slice(),
+      endConditions: {
+        allowNaturalEnd: ec.allowNaturalEnd !== false,
+        endAtMaxTurns: ec.endAtMaxTurns !== false,
+        endOnPlayerLeave: ec.endOnPlayerLeave !== false,
+        naturalEndChance: clamp01(ec.naturalEndChance != null ? ec.naturalEndChance : CONFIG.naturalEndChance, CONFIG.naturalEndChance)
+      },
+      packId: def.packId || null,
+      source: str(def.source || ""),
+      builtin: !!def.builtin
+    };
+  }
+
+  function normalizeSnapshot(raw, fallback, active) {
+    var fb = fallback ? snapshotFromDef(fallback) : null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fb;
+    var base = fb || {
+      eventId: str(active && active.eventId), title: str(raw.title) || str(active && active.eventId),
+      category: str(raw.category || (active && active.category)) || "daily", background: str(raw.background || ""),
+      theme: [], potentialDirections: [], narrativeIntent: "", narrativeGuidance: "",
+      actionCategories: arr(active && active.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; }),
+      endConditions: defaultEndConditions(), packId: null, source: "", builtin: false
+    };
+    var src = raw;
+    var ecIn = (src.endConditions && typeof src.endConditions === "object") ? src.endConditions : {};
+    return {
+      eventId: base.eventId || str(src.eventId || (active && active.eventId)),
+      title: str(src.title != null ? src.title : base.title),
+      category: str(src.category != null ? src.category : base.category),
+      background: str(src.background != null ? src.background : base.background),
+      theme: src.theme != null ? uniqStr(src.theme) : base.theme,
+      potentialDirections: src.potentialDirections != null ? uniqStr(src.potentialDirections) : base.potentialDirections,
+      narrativeIntent: str(src.narrativeIntent != null ? src.narrativeIntent : base.narrativeIntent),
+      narrativeGuidance: str(src.narrativeGuidance != null ? src.narrativeGuidance : base.narrativeGuidance),
+      actionCategories: src.actionCategories != null ? arr(src.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; }) : base.actionCategories,
+      endConditions: {
+        allowNaturalEnd: ecIn.allowNaturalEnd != null ? ecIn.allowNaturalEnd !== false : base.endConditions.allowNaturalEnd,
+        endAtMaxTurns: ecIn.endAtMaxTurns != null ? ecIn.endAtMaxTurns !== false : base.endConditions.endAtMaxTurns,
+        endOnPlayerLeave: ecIn.endOnPlayerLeave != null ? ecIn.endOnPlayerLeave !== false : base.endConditions.endOnPlayerLeave,
+        naturalEndChance: ecIn.naturalEndChance != null ? clamp01(ecIn.naturalEndChance, base.endConditions.naturalEndChance) : base.endConditions.naturalEndChance
+      },
+      packId: src.packId || base.packId || null,
+      source: str(src.source != null ? src.source : base.source),
+      builtin: src.builtin != null ? !!src.builtin : !!base.builtin
+    };
+  }
+
+  /* 生命周期只依赖 active.snapshot；旧 v6 存档无快照时才回退当前库 */
+  function defForActive(active) {
+    if (!active) return null;
+    var snap = active.snapshot;
+    if (snap && snap.eventId) {
+      return {
+        id: snap.eventId, title: snap.title, category: snap.category,
+        background: snap.background, theme: snap.theme || [],
+        potentialDirections: snap.potentialDirections || [],
+        narrativeIntent: snap.narrativeIntent || "", narrativeGuidance: snap.narrativeGuidance || "",
+        actionCategories: Array.isArray(snap.actionCategories) ? snap.actionCategories.slice() : [],
+        endConditions: snap.endConditions || defaultEndConditions(),
+        duration: { minTurns: active.minTurns || CONFIG.defaultMinTurns, maxTurns: active.maxTurns || CONFIG.defaultMaxTurns, preferredActionRate: active.preferredActionRate },
+        packId: snap.packId || null, source: snap.source || "", builtin: !!snap.builtin
+      };
+    }
+    return byId(active.eventId);
+  }
 
   /* ---------- 状态 ---------- */
 
@@ -190,6 +307,9 @@ Game.InteractionEvents = (function () {
         repeatPenalty: Number(r.repeatPenalty) || 0,
         finalScore: Number(r.finalScore) || 0,
         weight: Number(r.weight) || 0,
+        focusCharId: r.focusCharId || null,
+        focusAffinity: r.focusAffinity || null,
+        packId: r.packId || null,
         selected: !!r.selected
       };
     });
@@ -224,10 +344,12 @@ Game.InteractionEvents = (function () {
   function sanitizeHistoryEntry(e, lib) {
     if (!e || typeof e !== "object" || Array.isArray(e)) return null;
     var eid = str(e.eventId);
-    if (!lib[eid]) return null;
+    if (!eid) return null;
+    // 事件包被卸载/停用后仍保留历史（冷却/统计不会因为卸载而丢），类别优先取当前库，否则取历史里保存的
+    var cat = (lib[eid] && lib[eid].category) || (VALID_ACTION_CATEGORIES.indexOf(e.category) >= 0 ? e.category : "daily");
     return {
       eventId: eid,
-      category: lib[eid].category,
+      category: cat,
       place: str(e.place),
       slot: intNum(e.slot, 0),
       day: Math.max(1, intNum(e.day, 1)),
@@ -258,47 +380,55 @@ Game.InteractionEvents = (function () {
     var a = p.activeInteraction;
     if (!a || typeof a !== "object" || Array.isArray(a)) {
       p.activeInteraction = null;
-    } else if (!lib[str(a.eventId)]) {
-      p.activeInteraction = null;
     } else {
-      var def = lib[str(a.eventId)];
-      var minT = Math.max(1, intNum(a.minTurns, def.duration.minTurns));
-      var maxT = Math.max(minT, intNum(a.maxTurns, def.duration.maxTurns));
-      var active = {
-        eventId: def.id,
-        category: def.category,
-        startedTurn: Math.max(0, intNum(a.startedTurn, 0)),
-        startedAbs: Math.max(0, intNum(a.startedAbs, 0)),
-        startedDay: Math.max(1, intNum(a.startedDay, 1)),
-        startedSlot: clamp(intNum(a.startedSlot, 0), 0, 2),
-        startedPlace: str(a.startedPlace),
-        focusCharId: a.focusCharId ? str(a.focusCharId) : null,
-        turnCount: Math.max(0, intNum(a.turnCount, 0)),
-        minTurns: minT,
-        maxTurns: maxT,
-        preferredActionRate: clamp01(a.preferredActionRate, def.duration.preferredActionRate),
-        actionCategories: (Array.isArray(a.actionCategories) ? a.actionCategories : def.actionCategories).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; }),
-        status: "active",
-        lastTurnMode: (a.lastTurnMode === "action" || a.lastTurnMode === "response") ? a.lastTurnMode : null,
-        lastActionId: a.lastActionId ? str(a.lastActionId) : null,
-        lastDecision: sanitizeDecision(a.lastDecision),
-        lastResolvedDecisionId: a.lastResolvedDecisionId ? str(a.lastResolvedDecisionId) : null,
-        endReason: null
-      };
-      if (!active.actionCategories.length) active.actionCategories = def.actionCategories.slice();
-      if (active.turnCount > active.maxTurns) active.turnCount = active.maxTurns;
-      // 固定事件/队列在场时不应该同时有互动事件；若旧档/坏档同时存在，以固定剧情优先
-      if ((Array.isArray(p.active) && p.active.length) || (Array.isArray(p.queue) && p.queue.length)) {
+      var eid = str(a.eventId);
+      var def = lib[eid] || null;
+      var snap = normalizeSnapshot(a.snapshot, def, a);
+      // 无快照且当前库里也没有该事件（例如极旧坏档）才丢弃；有快照的已触发事件不依赖包是否还在
+      if (!eid || (!snap && !def)) {
         p.activeInteraction = null;
       } else {
-        p.activeInteraction = active;
-        var hasHist = recent.some(function (r) { return r.eventId === active.eventId && r.status === "active"; });
-        if (!hasHist) {
-          recent.push({
-            eventId: active.eventId, category: active.category, place: active.startedPlace, slot: active.startedSlot,
-            day: active.startedDay, participants: [], startedTurn: active.startedTurn, endedTurn: null, status: "active", endReason: null
-          });
-          if (recent.length > CONFIG.maxHistory) recent = recent.slice(recent.length - CONFIG.maxHistory);
+        var minT = Math.max(1, intNum(a.minTurns, def ? def.duration.minTurns : CONFIG.defaultMinTurns));
+        var maxT = Math.max(minT, intNum(a.maxTurns, def ? def.duration.maxTurns : CONFIG.defaultMaxTurns));
+        var snapActs = (snap && Array.isArray(snap.actionCategories)) ? snap.actionCategories : (def ? def.actionCategories : []);
+        var activeCats = (Array.isArray(a.actionCategories) ? a.actionCategories : snapActs).filter(function (c) { return VALID_ACTION_CATEGORIES.indexOf(c) >= 0; });
+        var active = {
+          eventId: eid,
+          category: (snap && snap.category) || (def ? def.category : "daily"),
+          startedTurn: Math.max(0, intNum(a.startedTurn, 0)),
+          startedAbs: Math.max(0, intNum(a.startedAbs, 0)),
+          startedDay: Math.max(1, intNum(a.startedDay, 1)),
+          startedSlot: clamp(intNum(a.startedSlot, 0), 0, 2),
+          startedPlace: str(a.startedPlace),
+          focusCharId: a.focusCharId ? str(a.focusCharId) : null,
+          turnCount: Math.max(0, intNum(a.turnCount, 0)),
+          minTurns: minT,
+          maxTurns: maxT,
+          preferredActionRate: clamp01(a.preferredActionRate, def ? def.duration.preferredActionRate : CONFIG.defaultPreferredActionRate),
+          actionCategories: activeCats,
+          snapshot: snap,
+          status: "active",
+          lastTurnMode: (a.lastTurnMode === "action" || a.lastTurnMode === "response") ? a.lastTurnMode : null,
+          lastActionId: a.lastActionId ? str(a.lastActionId) : null,
+          lastDecision: sanitizeDecision(a.lastDecision),
+          lastResolvedDecisionId: a.lastResolvedDecisionId ? str(a.lastResolvedDecisionId) : null,
+          endReason: null
+        };
+        if (!active.actionCategories.length && snapActs.length) active.actionCategories = snapActs.slice();
+        if (active.turnCount > active.maxTurns) active.turnCount = active.maxTurns;
+        // 固定事件/队列在场时不应该同时有互动事件；若旧档/坏档同时存在，以固定剧情优先
+        if ((Array.isArray(p.active) && p.active.length) || (Array.isArray(p.queue) && p.queue.length)) {
+          p.activeInteraction = null;
+        } else {
+          p.activeInteraction = active;
+          var hasHist = recent.some(function (r) { return r.eventId === active.eventId && r.status === "active"; });
+          if (!hasHist) {
+            recent.push({
+              eventId: active.eventId, category: active.category, place: active.startedPlace, slot: active.startedSlot,
+              day: active.startedDay, participants: [], startedTurn: active.startedTurn, endedTurn: null, status: "active", endReason: null
+            });
+            if (recent.length > CONFIG.maxHistory) recent = recent.slice(recent.length - CONFIG.maxHistory);
+          }
         }
       }
     }
@@ -411,9 +541,20 @@ Game.InteractionEvents = (function () {
   }
 
   function personalityFeature(s, def, focus) {
-    if (!focus || !Object.keys(def.personalityPref).length || !Game.Actions || !Game.Actions.traitsFor) return 0.5;
-    var traits = Game.Actions.traitsFor(s, focus.cid);
-    return weightedAvg(traits, def.personalityPref, 0.5);
+    if (!focus) return 0.5;
+    var traitScore = 0.5;
+    if (Object.keys(def.personalityPref || {}).length && Game.Actions && Game.Actions.traitsFor) {
+      traitScore = weightedAvg(Game.Actions.traitsFor(s, focus.cid), def.personalityPref, 0.5);
+    }
+    var affinityRes = null;
+    if (def.characterAffinity && Object.keys(def.characterAffinity).length && Game.CharacterContext && Game.CharacterContext.affinityScore) {
+      var ctx = Game.CharacterContext.getContext(s, focus.cid);
+      affinityRes = Game.CharacterContext.affinityScore(ctx.profile, def.characterAffinity);
+    }
+    if (affinityRes && Game.CharacterContext && Game.CharacterContext.blendAffinity) {
+      return Game.CharacterContext.blendAffinity("event", traitScore, affinityRes, true);
+    }
+    return traitScore;
   }
 
   function playerSignalFeature(s, def, focus, turn) {
@@ -504,6 +645,15 @@ Game.InteractionEvents = (function () {
         scheduleFit: scheduleFeature(s, def, focus, presentIds),
         freshness: freshnessFeature(st, def, turn)
       };
+      var focusProfile = null, focusAffinity = null;
+      if (focus && Game.CharacterContext && def.characterAffinity && Object.keys(def.characterAffinity).length) {
+        try {
+          var ctx = Game.CharacterContext.getContext(s, focus.cid);
+          focusProfile = ctx.profile;
+          var af = Game.CharacterContext.affinityScore(ctx.profile, def.characterAffinity);
+          if (af) focusAffinity = { score: af.score, declared: af.declared };
+        } catch (e) { /* 画像读取失败不影响主流程 */ }
+      }
       var sc = PE.computeScore(def.scoring, features);
       var rp = repeatPenalty(st, def, turn);
       var finalScore = Math.max(0, sc.score - rp.penalty);
@@ -521,6 +671,9 @@ Game.InteractionEvents = (function () {
         weight: weight,
         focusCharId: focus ? focus.cid : null,
         participantIds: focus ? focus.allowed.slice() : [],
+        focusProfile: focusProfile,
+        focusAffinity: focusAffinity,
+        packId: def.packId || null,
         selected: false
       };
       trace.push(row);
@@ -555,7 +708,7 @@ Game.InteractionEvents = (function () {
     var turn = Math.max(0, intNum((s.actionState && s.actionState.turn) || 0, 0));
     var summary = {
       eventId: active.eventId,
-      title: (byId(active.eventId) || {}).title || active.eventId,
+      title: (active.snapshot && active.snapshot.title) || (byId(active.eventId) || {}).title || active.eventId,
       category: active.category,
       startedTurn: active.startedTurn,
       endedTurn: turn,
@@ -617,7 +770,7 @@ Game.InteractionEvents = (function () {
     }
 
     var pickKey = ["interaction-pick", s.seed, s.day, s.slotIndex, s.place, turn, (s.scene ? s.scene.startSeq : 0)].join("|");
-    var pickRand = opts.forceTrigger || opts.pickRoll != null ? null : PE.seededRand(pickKey);
+    var pickRand = PE.seededRand(pickKey);
     if (opts.pickRoll != null) pickRand = function () { return clamp01(opts.pickRoll, 0); };
     else if (opts.actionRand) pickRand = opts.actionRand; // 测试可注入
     var pick = PE.pickWeighted(ev.candidates, pickRand);
@@ -648,6 +801,7 @@ Game.InteractionEvents = (function () {
       maxTurns: def.duration.maxTurns,
       preferredActionRate: def.duration.preferredActionRate,
       actionCategories: def.actionCategories.slice(),
+      snapshot: snapshotFromDef(def),
       status: "active",
       lastTurnMode: null,
       lastActionId: null,
@@ -704,7 +858,7 @@ Game.InteractionEvents = (function () {
       ended: false, endReason: null
     };
     if (!active) return empty;
-    var def = byId(active.eventId);
+    var def = defForActive(active);
     if (!def) {
       end(s, "scene_changed");
       return empty;
@@ -806,7 +960,7 @@ Game.InteractionEvents = (function () {
     if (active.lastResolvedDecisionId === decision.decisionId) return null;
     if (decision.interactionTurnCount != null && active.turnCount !== decision.interactionTurnCount) return null;
     active.lastResolvedDecisionId = decision.decisionId;
-    var def = byId(active.eventId);
+    var def = defForActive(active);
     if (!def) { return end(s, "scene_changed"); }
     var turn = Math.max(0, intNum(opts.turn != null ? opts.turn : ((s.actionState && s.actionState.turn) || 0), 0));
     if (active.turnCount >= active.maxTurns && def.endConditions.endAtMaxTurns !== false) {
@@ -824,19 +978,21 @@ Game.InteractionEvents = (function () {
   function promptInfo(s, active) {
     active = active || (s && s.activeInteraction);
     if (!active || !active.eventId) return null;
-    var def = byId(active.eventId);
+    var def = defForActive(active);
     if (!def) return null;
     return {
       eventId: def.id,
       title: def.title,
       category: def.category,
       background: def.background,
-      theme: def.theme.slice(),
-      potentialDirections: def.potentialDirections.slice(),
-      actionCategories: (active.actionCategories || def.actionCategories).slice(),
+      theme: (def.theme || []).slice(),
+      potentialDirections: (def.potentialDirections || []).slice(),
+      narrativeIntent: def.narrativeIntent || "",
+      narrativeGuidance: def.narrativeGuidance || "",
+      actionCategories: (active.actionCategories || def.actionCategories || []).slice(),
       turnCount: Math.max(0, intNum(active.turnCount, 0)),
-      minTurns: Math.max(1, intNum(active.minTurns, def.duration.minTurns)),
-      maxTurns: Math.max(1, intNum(active.maxTurns, def.duration.maxTurns))
+      minTurns: Math.max(1, intNum(active.minTurns, 1)),
+      maxTurns: Math.max(1, intNum(active.maxTurns, CONFIG.defaultMaxTurns))
     };
   }
 
@@ -845,11 +1001,14 @@ Game.InteractionEvents = (function () {
     var st = ensureState(s || {});
     var active = s && s.activeInteraction ? s.activeInteraction : null;
     var ev = evaluate(s || {}, { turn: (s && s.actionState && s.actionState.turn) || 0, presentIds: opts.presentIds });
+    var disabled = (Game.ContentPacks && Game.ContentPacks.disabledLibrary) ? Game.ContentPacks.disabledLibrary("interaction-events") : [];
     return {
       active: active,
+      activeSnapshot: active && active.snapshot ? active.snapshot : null,
       promptInfo: promptInfo(s || {}, active),
       state: st,
       evaluation: ev,
+      disabledLibrary: disabled,
       lastDraw: st.lastDraw,
       lastEnded: st.lastEnded,
       lastTurn: st.lastTurn

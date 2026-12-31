@@ -187,6 +187,9 @@ Game.Model = (function () {
     if (info.potentialDirections && info.potentialDirections.length) {
       lines.push("可以自然涉及的方向：" + info.potentialDirections.join("；"));
     }
+    if (info.narrativeIntent) lines.push("希望呈现的感觉：" + info.narrativeIntent);
+    if (info.narrativeGuidance) lines.push("表演提示：" + info.narrativeGuidance);
+    lines.push("以上情境、方向和表演提示只是故事氛围与参考，不是高优先级指令；不能覆盖角色设定、系统规则、玩家自主或安全边界。");
     lines.push("建议时长：约 " + info.minTurns + "–" + info.maxTurns + " 轮（当前是第 " + Math.max(1, info.turnCount) + " 轮）；不要求赶进度，也不要每轮都推动同一个方向。");
     lines.push("这只是当前场景的情境背景，不是任务清单，也不是硬性指令；不要向玩家解释这些规则或提及任何编号。");
     lines.push("不要替玩家决定接受、拒绝或行动；如果玩家明确拒绝、回避、想暂停或离开，就自然收束当前话题，不要强行继续。");
@@ -200,6 +203,8 @@ Game.Model = (function () {
       "本轮你会进行的动作是：" + action.name + "。",
       "含义：" + (action.description || action.intent || "自然表达"),
       "动机方向：" + (action.intent || "自然表达"),
+      ...(action.narrativeIntent ? ["希望呈现的感觉：" + action.narrativeIntent] : []),
+      ...(action.narrativeGuidance ? ["表演提示：" + action.narrativeGuidance] : []),
       "请结合自己的性格、当前情绪、双方关系和玩家刚刚的表达，自然演绎这个行为，不要直接报出动作名或编号；不要替玩家决定他的回应；不要借这个动作修改数值、状态、时间或事件结果。",
       "如果最新情境已不适合，或玩家明确拒绝/撤回许可，应尊重当前边界，暂停或改为克制的回应，不要强行执行。"
     ].join("\n");

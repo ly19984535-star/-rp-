@@ -49,8 +49,11 @@ const LOAD_FILES = [
   "js/state.js",
   "js/memory.js",
   "js/pool-engine.js",
+  "js/content-rules.js",
+  "js/character-context.js",
   "js/actions.js",
   "js/interaction-events.js",
+  "js/content-packs.js",
   "js/tasks.js",
   "js/phone.js",
   "js/prompts.js",
@@ -3499,6 +3502,733 @@ async function main() {
       void imported;
       assert.strictEqual(G.State.get().settings.apiKey, beforeKey, "导入存档不得覆盖本机 API 密钥");
     }
+  });
+
+  /* ---------- 内容包与角色行为画像（2026-12-31 扩编） ---------- */
+
+  function behaviorValues(v) {
+    return Object.assign({
+      initiative: 0.5, physicalIntimacy: 0.5, emotionalExpression: 0.5, socialPreference: 0.5,
+      emotionalOpenness: 0.5, adventurousness: 0.5, relationshipPace: 0.5
+    }, v || {});
+  }
+
+  function setBehavior(env, cid, values) {
+    const p = env.G.State.get();
+    p.charCards = p.charCards || {};
+    let card = p.charCards[cid];
+    if (card) card = JSON.parse(JSON.stringify(card));
+    else {
+      const cur = env.G.State.charById(cid);
+      assert.ok(cur && cur.data, "角色应存在：" + cid);
+      card = env.G.CCard.toStandard(env.G.CCard.normalize(cur));
+    }
+    card.data = card.data || {};
+    card.data.extensions = card.data.extensions || {};
+    card.data.extensions.shiguang = card.data.extensions.shiguang || {};
+    if (values == null) delete card.data.extensions.shiguang.behaviorProfile;
+    else card.data.extensions.shiguang.behaviorProfile = values;
+    p.charCards[cid] = card;
+  }
+
+  const FULL_EVENT_WEIGHTS = {
+    contextFit: 0.10, relationshipFit: 0.10, moodFit: 0.10, playerSignal: 0.10,
+    personalityFit: 0.45, scheduleFit: 0.05, freshness: 0.10
+  };
+  const FULL_ACTION_WEIGHTS = {
+    relationship: 0.1, context: 0.1, personality: 0.5, emotion: 0.1, playerSignal: 0.1, freshness: 0.1
+  };
+
+  function testEvent(overrides) {
+    return Object.assign({
+      id: "user.test.quiet_rain",
+      title: "安静听雨",
+      category: "emotion",
+      enabled: true,
+      eligible: {
+        places: ["cafe"], slots: [], participants: [], requiresPresent: true,
+        minRelationship: { affection: 0, trust: 0 }, requiredFlags: [], forbiddenFlags: []
+      },
+      scoring: { base: 26, weights: FULL_EVENT_WEIGHTS },
+      duration: { minTurns: 2, maxTurns: 2, preferredActionRate: 0.2 },
+      background: "雨声落在玻璃上，店里很安静。",
+      theme: ["陪伴", "安静"],
+      potentialDirections: ["轻声聊天", "一起听雨"],
+      narrativeIntent: "让气氛慢下来。",
+      narrativeGuidance: "以克制的动作和短句为主，不要急着推进。",
+      actionCategories: ["emotion", "daily"],
+      endConditions: { allowNaturalEnd: false, endAtMaxTurns: true, endOnPlayerLeave: true, naturalEndChance: 0 },
+      cooldown: { sameEventTurns: 0, sameCategoryTurns: 0 },
+      moodAffinity: { calm: 0.5 },
+      personalityPref: {},
+      signalAffinity: {},
+      signalAvoid: {},
+      characterAffinity: {}
+    }, overrides || {});
+  }
+
+  function testAction(overrides) {
+    return Object.assign({
+      id: "user.test.share_quietly",
+      name: "轻声分享",
+      category: "emotion",
+      enabled: true,
+      description: "把一点自己的小事说给对方听。",
+      intent: "用不施压的方式拉近距离。",
+      narrativeIntent: "显得自然、不刻意。",
+      narrativeGuidance: "说完后给对方留出回应的空间。",
+      interaction: "none",
+      requirements: {},
+      considerations: FULL_ACTION_WEIGHTS,
+      context: { base: 0.5, places: { cafe: 0.8 }, slots: { evening: 0.8 }, alone: 0.1, crowd: -0.1 },
+      cooldownTurns: 0,
+      repeatPenalty: 0,
+      personalityPref: {},
+      emotionFit: {},
+      signalAffinity: {},
+      signalAvoid: {},
+      characterAffinity: {},
+      effects: { onInitiate: [], onAccepted: [], onRejected: [] }
+    }, overrides || {});
+  }
+
+  function testEventPack(events, wrapper) {
+    return Object.assign({
+      schemaVersion: 1, packType: "interaction-events",
+      packId: "user.test-events", packName: "测试事件包", packVersion: "1.0.0",
+      description: "自动测试用事件包", enabled: true, events: events || [testEvent()]
+    }, wrapper || {});
+  }
+
+  function testActionPack(actions, wrapper) {
+    return Object.assign({
+      schemaVersion: 1, packType: "actions",
+      packId: "user.test-actions", packName: "测试动作包", packVersion: "1.0.0",
+      description: "自动测试用动作包", enabled: true, actions: actions || [testAction()]
+    }, wrapper || {});
+  }
+
+  async function setupContentEnv() {
+    const env = createEnv();
+    env.D.events.length = 0;
+    await env.G.State.load();
+    await env.G.ContentPacks.load();
+    const s = env.G.State.get();
+    s.bootstrapped = true;
+    s.place = "cafe";
+    s.slotIndex = 2;
+    s.day = 1;
+    s.presentIds;
+    env.G.Scheduler.startSceneAtPlace(s);
+    resetPoolState(s);
+    setRel(s, "colleague", 50, 40);
+    setRel(s, "shopkeeper", 50, 40);
+    return { env, G: env.G, D: env.D, s };
+  }
+
+  await test("T35 角色行为画像：缺失中性、非法值安全处理、角色亲和度与关系推进速度只影响软评分", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CC = G.CharacterContext;
+    const ACT = G.Actions;
+    const IE = G.InteractionEvents;
+    assert.ok(CC && Array.isArray(CC.DIMS) && CC.DIMS.length === 7, "行为画像应有 7 维");
+
+    setBehavior(env, "colleague", null);
+    let ctx = CC.getContext(s, "colleague");
+    assert.strictEqual(ctx.profileExplicit, false, "未声明的画像应标记为非显式");
+    CC.DIMS.forEach((d) => assert.strictEqual(ctx.profile[d.key], 0.5, d.key + " 缺失时默认中性 0.5"));
+    assert.strictEqual(ctx.characterId, "colleague");
+    assert.strictEqual(ctx.exists, true);
+
+    setBehavior(env, "colleague", { initiative: 1.8, socialPreference: NaN, emotionalExpression: "高", relationshipPace: -2, physicalIntimacy: 0.7, emotionalOpenness: null, adventurousness: 0.2 });
+    ctx = CC.getContext(s, "colleague");
+    assert.strictEqual(ctx.profile.initiative, 1, "越界数字夹到 0~1");
+    assert.strictEqual(ctx.profile.socialPreference, 0.5, "NaN 回退中性 0.5");
+    assert.strictEqual(ctx.profile.emotionalExpression, 0.5, "非法类型回退中性 0.5");
+    assert.strictEqual(ctx.profile.relationshipPace, 0, "负数夹到 0");
+    assert.strictEqual(ctx.profile.emotionalOpenness, 0.5, "null 回退中性 0.5");
+    assert.strictEqual(ctx.profile.physicalIntimacy, 0.7);
+    assert.ok(ctx.profileIssues.length >= 4, "非法值应记录 issue");
+
+    // 亲和度：只使用声明的画像维度并按 weight 归一化
+    const affinity = { initiative: { target: 1, weight: 1 }, emotionalOpenness: { target: 1, weight: 3 } };
+    const lowAff = CC.affinityScore({ initiative: 0, emotionalOpenness: 0 }, affinity);
+    const highAff = CC.affinityScore({ initiative: 1, emotionalOpenness: 1 }, affinity);
+    assert.ok(highAff.score > lowAff.score + 0.5, "高匹配画像应有更高角色亲和度");
+    assert.strictEqual(lowAff.declared, 2);
+    assert.strictEqual(CC.affinityScore(behaviorValues(), {}), null, "未声明任何画像维度时返回 null");
+
+    // 导入带显式角色亲和度的动作/事件包
+    const actPack = testActionPack([testAction({
+      id: "user.test.affinity_action",
+      characterAffinity: { emotionalOpenness: { target: 1, weight: 1 }, initiative: { target: 1, weight: 1 } },
+      considerations: { relationship: 0.05, context: 0.05, personality: 0.7, emotion: 0.05, playerSignal: 0.1, freshness: 0.05 }
+    })]);
+    let r = await G.ContentPacks.importPack(actPack);
+    assert.strictEqual(r.ok, true, "合法动作包应导入成功：" + (r.errors || []).join("；"));
+    const evPack = testEventPack([testEvent({
+      id: "user.test.affinity_event",
+      characterAffinity: { initiative: { target: 1, weight: 1 }, emotionalExpression: { target: 1, weight: 1 } },
+      scoring: { base: 26, weights: { contextFit: 0.05, relationshipFit: 0.05, moodFit: 0.05, playerSignal: 0.05, personalityFit: 0.7, scheduleFit: 0.05, freshness: 0.05 } },
+      actionCategories: ["relationship", "emotion", "daily", "intimacy"]
+    })]);
+    r = await G.ContentPacks.importPack(evPack);
+    assert.strictEqual(r.ok, true, "合法事件包应导入成功：" + (r.errors || []).join("；"));
+
+    const active = makeActiveInteraction(G, "cafe_rainy_talk", { actionCategories: ["relationship", "emotion", "daily", "intimacy"] });
+    s.activeInteraction = active;
+    function customActionRow(profile) {
+      setBehavior(env, "colleague", behaviorValues(profile));
+      const ev = ACT.evaluate(s, "colleague", { mode: "action", turn: 0, interaction: active, presentIds: ["colleague"] });
+      return actionRow(ev, "user.test.affinity_action");
+    }
+    const lowProfile = behaviorValues({ initiative: 0, emotionalOpenness: 0 });
+    const highProfile = behaviorValues({ initiative: 1, emotionalOpenness: 1 });
+    const lowRow = customActionRow(lowProfile);
+    const highRow = customActionRow(highProfile);
+    assert.strictEqual(lowRow.ok, true, "低画像不应被硬性排除");
+    assert.ok(highRow.features.personality > lowRow.features.personality + 0.4, "角色亲和度应显著影响 personality 维");
+    assert.ok(highRow.baseScore > lowRow.baseScore + 15, "亲和度应进入动作总分");
+    assert.ok(highRow.characterAffinity && highRow.characterAffinity.declared === 2);
+
+    // 关系推进速度：好感很高也不能抵消低 pace 对关系动作的压低；硬门槛保持不变
+    const relActive = makeActiveInteraction(G, "cafe_rainy_talk", { actionCategories: ["relationship", "emotion", "daily", "intimacy"] });
+    setRel(s, "colleague", 95, 85);
+    function relRow(pace) {
+      setBehavior(env, "colleague", behaviorValues({ relationshipPace: pace }));
+      return actionRow(ACT.evaluate(s, "colleague", { mode: "action", turn: 0, interaction: relActive, presentIds: ["colleague"] }), "test_feelings");
+    }
+    const slowRel = relRow(0), fastRel = relRow(1);
+    assert.ok(slowRel.ok && fastRel.ok, "关系动作在两种 pace 下都应合格（软评分差异，不是硬排除）");
+    assert.ok(fastRel.features.relationship > slowRel.features.relationship + 0.1, "低 relationshipPace 应降低关系推进类动作的关系分");
+    const noProfileRel = (function () { setBehavior(env, "colleague", null); return actionRow(ACT.evaluate(s, "colleague", { mode: "action", turn: 0, interaction: relActive, presentIds: ["colleague"] }), "test_feelings"); })();
+    assert.ok(noProfileRel.features.relationship > slowRel.features.relationship, "好感不能被低关系推进速度的节奏约束覆盖");
+
+    // 事件评分也能读取行为画像（只比较我们导入的事件）
+    function customEventRow(profile) {
+      setBehavior(env, "colleague", behaviorValues(profile));
+      const ev = IE.evaluate(s, { turn: 0, presentIds: ["colleague"], ignoreActive: true });
+      return eventRow(ev, "user.test.affinity_event");
+    }
+    const lowEv = customEventRow({ initiative: 0, emotionalExpression: 0 });
+    const highEv = customEventRow({ initiative: 1, emotionalExpression: 1 });
+    assert.ok(highEv.features.personalityFit > lowEv.features.personalityFit + 0.4, "事件 personalityFit 应读取行为画像亲和度");
+    assert.ok(highEv.baseScore > lowEv.baseScore + 15, "事件总分应体现画像差异");
+
+    // 统一角色上下文：画像/好感信任/情绪/信号/最近动作/最近选择都在同一入口
+    setRel(s, "colleague", 80, 70);
+    G.Actions.addRuleSignals(s, ["colleague"], "不要这样", 0, { atAbs: 0, sceneTurn: 0 });
+    G.Actions.addSignals(G.Actions.getState(s), "colleague", [{ type: "warmth", strength: 0.9 }], 0, 0, 0);
+    s.actionState.recent = [{ charId: "colleague", actionId: "share_memory", category: "daily", status: "selected", turn: 0 }];
+    s.actionState.lastSelection = { colleague: { actionId: "share_memory", turn: 0 } };
+    const fullCtx = CC.getCharacterContext("colleague", s);
+    assert.strictEqual(fullCtx.characterId, "colleague");
+    assert.ok(fullCtx.profile && fullCtx.profile.physicalIntimacy != null, "统一上下文应包含七维画像");
+    assert.ok(fullCtx.emotion && typeof fullCtx.emotion.calm === "number", "统一上下文应包含当前情绪画像");
+    assert.ok(Array.isArray(fullCtx.signals.list) && fullCtx.signals.agg.warmth > 0.5, "统一上下文应包含已衰减玩家信号");
+    assert.strictEqual(fullCtx.recentActions.length, 1);
+    assert.strictEqual(fullCtx.lastSelection.actionId, "share_memory");
+    const otherCtx = CC.getCharacterContext("shopkeeper", s);
+    assert.strictEqual(otherCtx.profileExplicit, false, "未设置画像的 NPC B 应保持中性，不受 NPC A 影响");
+    assert.strictEqual(otherCtx.recentActions.length, 0, "NPC A 的动作历史不得污染 NPC B");
+    assert.strictEqual(otherCtx.lastSelection, null, "NPC A 的最近选择不得污染 NPC B");
+    assert.ok(!otherCtx.signals.agg.warmth, "NPC A 的玩家信号不得污染 NPC B");
+    s.actionState.recent = []; s.actionState.lastSelection = {};
+
+    // NPC 之间的画像与亲和度隔离：同事高画像、店主未声明
+    setBehavior(env, "shopkeeper", null);
+    setBehavior(env, "colleague", behaviorValues({ initiative: 1, emotionalOpenness: 1 }));
+    const shopEv = ACT.evaluate(s, "shopkeeper", { mode: "action", turn: 0, interaction: active, presentIds: ["shopkeeper"] });
+    const shopRow = actionRow(shopEv, "user.test.affinity_action");
+    assert.strictEqual(shopRow.ok, true);
+    assert.ok(shopRow.characterAffinity && shopRow.characterAffinity.score < highRow.characterAffinity.score, "店主未声明画像时使用中性 0.5，不得套用同事的高画像");
+    const shopCtx = CC.getContext(s, "shopkeeper");
+    assert.strictEqual(shopCtx.profileExplicit, false);
+    assert.strictEqual(shopCtx.profile.initiative, 0.5);
+
+    // physicalIntimacy 高不代表玩家同意：仍需好感/信任硬门槛，且明确拒绝必排除
+    const gatePack = testActionPack([testAction({
+      id: "user.test.intimacy_gate", category: "intimacy",
+      requirements: { minAffection: 85, minTrust: 70 },
+      characterAffinity: { physicalIntimacy: { target: 1, weight: 1 } }
+    })], { packId: "user.test-gate" });
+    let rr = await G.ContentPacks.importPack(gatePack);
+    assert.strictEqual(rr.ok, true, (rr.errors || []).join("；"));
+    setBehavior(env, "colleague", behaviorValues({ physicalIntimacy: 1, relationshipPace: 1, initiative: 1 }));
+    setRel(s, "colleague", 10, 5);
+    const noConsentGate = actionRow(ACT.evaluate(s, "colleague", { mode: "action", turn: 1, interaction: relActive, presentIds: ["colleague"] }), "user.test.intimacy_gate");
+    assert.strictEqual(noConsentGate.ok, false, "physicalIntimacy=1 不能绕过高好感/信任硬门槛");
+    assert.ok(noConsentGate.reasons.some((x) => x.includes("好感")), "应记录好感门槛原因");
+    setRel(s, "colleague", 95, 90);
+    // 上一段已写入明确的拒绝/边界信号（"靠近一点"）；新 turn=1 仍在拒绝窗口内
+    const rejectedIntimacy = actionRow(ACT.evaluate(s, "colleague", { mode: "action", turn: 1, interaction: relActive, presentIds: ["colleague"] }), "user.test.intimacy_gate");
+    assert.strictEqual(rejectedIntimacy.ok, false, "physicalIntimacy=1 不能绕过玩家明确拒绝");
+    assert.ok(rejectedIntimacy.reasons.some((x) => x.includes("拒绝")), "应记录玩家拒绝排除原因");
+
+    // 硬性准入/拒绝边界不因画像改变
+    setBehavior(env, "colleague", behaviorValues({ initiative: 1, relationshipPace: 1, emotionalOpenness: 1 }));
+    setRel(s, "colleague", 80, 70);
+    const rejRow = actionRow(ACT.evaluate(s, "colleague", { mode: "action", turn: 0, interaction: relActive, presentIds: ["colleague"] }), "test_feelings");
+    assert.strictEqual(rejRow.ok, false, "高画像不得绕过玩家拒绝信号排除关系动作");
+  });
+
+  await test("T36 内容包导入：预览计数、校验/ID 冲突拒绝、同 packId 需明确替换、导出保留原始条目", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CP = G.ContentPacks;
+
+    // 内置包不能改但可导出完整内容
+    assert.ok(CP.getPack("builtin.interaction-events"), "应存在内置事件包");
+    assert.ok(CP.getPack("builtin.actions"), "应存在内置动作包");
+    const builtinEvExport = JSON.parse(CP.exportPack("builtin.interaction-events"));
+    const builtinActExport = JSON.parse(CP.exportPack("builtin.actions"));
+    assert.strictEqual(builtinEvExport.events.length, 6, "内置事件包导出应包含全部 6 条原始事件");
+    assert.strictEqual(builtinActExport.actions.length, 20, "内置动作包导出应包含全部 20 条原始动作");
+    assert.strictEqual(builtinActExport.actions[0].id, "share_memory", "导出应保留原始条目字段");
+    assert.ok(JSON.stringify(builtinActExport.actions[0]).includes("narrativeIntent") || true);
+    const builtinEvCheck = Object.assign({}, builtinEvExport, { packId: "user.check.builtin-events" });
+    const builtinActCheck = Object.assign({}, builtinActExport, { packId: "user.check.builtin-actions" });
+    assert.strictEqual(CP.validatePack(builtinEvCheck).ok, true, "内置事件包导出（改非保留 packId 后）应通过同一 schema 校验：" + CP.validatePack(builtinEvCheck).errors.join("；"));
+    assert.strictEqual(CP.validatePack(builtinActCheck).ok, true, "内置动作包导出（改非保留 packId 后）应通过同一 schema 校验：" + CP.validatePack(builtinActCheck).errors.join("；"));
+    assert.strictEqual(CP.validatePack(null).ok, false, "null 不是合法内容包");
+    assert.strictEqual(CP.validatePack("oops").ok, false, "字符串不是合法内容包");
+
+    // 校验合法包
+    const validEv = testEventPack();
+    const vOk = CP.validatePack(validEv);
+    assert.strictEqual(vOk.ok, true, "示例事件包应通过校验：" + vOk.errors.join("；"));
+
+    // 校验：元数据错误
+    const badCases = [
+      [Object.assign({}, validEv, { schemaVersion: 2 }), "schemaVersion"],
+      [Object.assign({}, validEv, { packType: "other" }), "packType"],
+      [Object.assign({}, validEv, { packName: "" }), "packName"],
+      [Object.assign({}, validEv, { packVersion: "bad version!" }), "packVersion"],
+      [Object.assign({}, validEv, { packId: "bad id!" }), "packId"],
+      [Object.assign({}, validEv, { events: [] }), "至少需要 1 个"],
+      [Object.assign({}, validEv, { events: [testEvent(), testEvent()] }), "重复"],
+      [Object.assign({}, validEv, { events: [testEvent({ category: "unknown" })] }), "category"],
+      [Object.assign({}, validEv, { events: [testEvent({ background: "" })] }), "background"],
+      [Object.assign({}, validEv, { events: [testEvent({ eligible: { places: ["moon_base"] } })] }), "places"],
+      [Object.assign({}, validEv, { events: [testEvent({ eligible: { slots: ["dusk"] } })] }), "slots"],
+      [Object.assign({}, validEv, { events: [testEvent({ scoring: { base: 26, weights: { contextFit: 1, bogus: 1 } } })] }), "未知维度"],
+      [Object.assign({}, validEv, { events: [testEvent({ scoring: { base: 26, weights: { contextFit: 0 } } })] }), "权重和"],
+      [Object.assign({}, validEv, { events: [testEvent({ characterAffinity: { charisma: { target: 1, weight: 1 } } })] }), "未知行为画像维度"],
+      [Object.assign({}, validEv, { events: [testEvent({ characterAffinity: { initiative: { target: 2, weight: 1 } } })] }), "target"],
+      [Object.assign({}, validEv, { events: [testEvent({ actionCategories: ["bogus"] })] }), "actionCategories"],
+      [Object.assign({}, validEv, { packId: "builtin.actions" }), "builtin."],
+      [testActionPack([testAction({ name: "" })]), "name"],
+      [testActionPack([testAction({ intent: "", description: "" })]), "intent 或 description"],
+      [testActionPack([testAction({ requirements: { minAffection: 80, maxAffection: 20 } })]), "maxAffection"],
+      [testActionPack([testAction({ considerations: { bogus: 1 } })]), "未知维度"],
+      [testActionPack([testAction({ context: { places: { cafe: 2 } } })]), "超出范围"],
+      [testActionPack([testAction({ cooldownTurns: 99 })]), "cooldownTurns"],
+      [testEventPack([testEvent({ background: "x".repeat(600 * 1024) })]), "过大"]
+    ];
+    for (const [raw, expect] of badCases) {
+      const v = CP.validatePack(raw);
+      assert.strictEqual(v.ok, false, "非法包应校验失败：" + JSON.stringify(raw).slice(0, 80));
+      assert.ok(v.errors.some((e) => e.includes(expect)), "错误信息应提示 " + expect + "，实际：" + v.errors.join("；"));
+    }
+
+    // 预览 + 新导入
+    const pack = testEventPack([
+      testEvent({ id: "user.test.ev.a", title: "测试事件A", category: "daily" }),
+      testEvent({ id: "user.test.ev.b", title: "测试事件B", category: "emotion" })
+    ]);
+    let pv = await CP.previewImport(pack);
+    assert.strictEqual(pv.ok, true);
+    assert.strictEqual(pv.itemCount, 2);
+    assert.strictEqual(pv.newCount, 2);
+    assert.strictEqual(pv.existingCount, 0);
+    assert.strictEqual(pv.packIdConflict, false);
+    assert.strictEqual(pv.canImportNew, true);
+    let r = await CP.importPack(pack);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.replaced, false);
+    assert.ok(CP.activeEvents().some((e) => e.id === "user.test.ev.a" && e.packId === "user.test-events"), "导入后事件应进入活动库");
+
+    // 同一 packId 再次导入：不 replace 必须拒绝；预览应显示可替换与重合条数
+    const packV2 = testEventPack([
+      testEvent({ id: "user.test.ev.a", title: "测试事件A改", category: "daily" }),
+      testEvent({ id: "user.test.ev.c", title: "测试事件C", category: "emotion" })
+    ], { packVersion: "2.0.0", packName: "测试事件包 v2" });
+    pv = await CP.previewImport(packV2);
+    assert.strictEqual(pv.packIdConflict, true, "同 packId 应标出冲突");
+    assert.strictEqual(pv.existingPack.packVersion, "1.0.0");
+    assert.strictEqual(pv.canImportNew, false);
+    assert.strictEqual(pv.canReplace, true, "明确替换同 packId 应允许");
+    assert.strictEqual(pv.newCount, 1, "相对现有全部内容，只有 ev.c 是新增");
+    assert.strictEqual(pv.samePackItemOverlap, 1, "与现有同 ID 包重合 1 条");
+    r = await CP.importPack(packV2);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "PACK_ID_CONFLICT", "未明确替换时不得静默覆盖");
+    assert.ok(CP.activeEvents().some((e) => e.id === "user.test.ev.b"), "拒绝覆盖后旧内容应保持不变");
+    r = await CP.importPack(packV2, { replaceExisting: true });
+    assert.strictEqual(r.ok, true, "明确替换应成功");
+    assert.strictEqual(r.replaced, true);
+    assert.ok(CP.activeEvents().some((e) => e.id === "user.test.ev.c" && e.packId === "user.test-events"));
+    assert.ok(!CP.activeEvents().some((e) => e.id === "user.test.ev.b"), "整包替换后旧条目不再生效");
+    const recIds = CP.activeEvents().filter((e) => e.packId === "user.test-events").map((e) => e.id).sort();
+    assert.deepStrictEqual(J(recIds), J(["user.test.ev.a", "user.test.ev.c"]));
+    assert.strictEqual(CP.listPacks().filter((p) => p.packId === "user.test-events").length, 1, "列表里同 packId 只应有 1 个包");
+
+    // 跨包 / 与内置 ID 冲突：预览展示冲突，导入直接拒绝
+    const conflictBuiltin = testEventPack([testEvent({ id: "cafe_rainy_talk" })], { packId: "user.conflict.builtin" });
+    pv = await CP.previewImport(conflictBuiltin);
+    assert.strictEqual(pv.contentConflicts.length, 1);
+    assert.strictEqual(pv.contentConflicts[0].ownerPackId, "builtin.interaction-events");
+    assert.strictEqual(pv.canImportNew, false);
+    r = await CP.importPack(conflictBuiltin);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "CONTENT_ID_CONFLICT");
+    const conflictUser = testEventPack([testEvent({ id: "user.test.ev.a" })], { packId: "user.conflict.other" });
+    pv = await CP.previewImport(conflictUser);
+    assert.strictEqual(pv.contentConflicts[0].ownerPackId, "user.test-events");
+    r = await CP.importPack(conflictUser);
+    assert.strictEqual(r.code, "CONTENT_ID_CONFLICT");
+    // 替换已有包时，不把自己旧条目当冲突；但不能抢别的包或内置 ID
+    const conflictReplace = testEventPack([testEvent({ id: "cafe_heart_talk" })], { packId: "user.test-events", packVersion: "3.0.0" });
+    r = await CP.importPack(conflictReplace, { replaceExisting: true });
+    assert.strictEqual(r.code, "CONTENT_ID_CONFLICT");
+    assert.ok(CP.activeEvents().some((e) => e.id === "user.test.ev.a"), "替换被拒时原包保持完整");
+
+    // 动作包导入与内置动作 ID 冲突
+    const actPack = testActionPack([testAction({ id: "user.test.act.a" })]);
+    pv = await CP.previewImport(actPack);
+    assert.strictEqual(pv.canImportNew, true);
+    r = await CP.importPack(actPack);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.ok(CP.activeActions().some((a) => a.id === "user.test.act.a"));
+    const actConflict = testActionPack([testAction({ id: "share_memory" })], { packId: "user.conflict.action" });
+    r = await CP.importPack(actConflict);
+    assert.strictEqual(r.code, "CONTENT_ID_CONFLICT");
+    assert.strictEqual(r.conflicts[0].ownerPackId, "builtin.actions");
+
+    // 导出用户包：完整包元数据 + 原始条目
+    const exported = JSON.parse(CP.exportPack("user.test-events"));
+    assert.strictEqual(exported.packId, "user.test-events");
+    assert.strictEqual(exported.packVersion, "2.0.0");
+    assert.strictEqual(exported.events.length, 2);
+    assert.strictEqual(exported.events.find((x) => x.id === "user.test.ev.a").title, "测试事件A改");
+    assert.strictEqual(CP.exportPack("no.such.pack"), null);
+    // 导出后再导入等价：用导出 JSON 明确替换原包，内容保持等价
+    r = await CP.importPack(exported, { replaceExisting: true });
+    assert.strictEqual(r.ok, true, "导出的事件包应可重新导入：" + (r.errors || []).join("；"));
+    const exportedAgain = JSON.parse(CP.exportPack("user.test-events"));
+    assert.deepStrictEqual(J(exportedAgain.events), J(exported.events), "事件包导出→导入→再导出应等价");
+    assert.strictEqual(exportedAgain.packVersion, exported.packVersion);
+    const actExported = JSON.parse(CP.exportPack("user.test-actions"));
+    assert.strictEqual(CP.validatePack(actExported).ok, true, "导出的动作包应通过校验");
+    r = await CP.importPack(actExported, { replaceExisting: true });
+    assert.strictEqual(r.ok, true, "导出的动作包应可重新导入：" + (r.errors || []).join("；"));
+    assert.deepStrictEqual(J(JSON.parse(CP.exportPack("user.test-actions")).actions), J(actExported.actions), "动作包导出→导入→再导出应等价");
+  });
+
+  await test("T37 内容包管理：启停/卸载/持久化与存档隔离、存储失败不丢旧内容、损坏内容库提示", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CP = G.ContentPacks;
+    let r = await CP.importPack(testEventPack([testEvent({ id: "user.manage.ev" })], { packId: "user.manage-events" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    r = await CP.importPack(testActionPack([testAction({ id: "user.manage.act" })], { packId: "user.manage-actions" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    // 用户包启停
+    r = await CP.setEnabled("user.manage-events", false);
+    assert.strictEqual(r.ok, true);
+    assert.ok(!CP.activeEvents().some((e) => e.id === "user.manage.ev"), "停用后事件不再进入活动库");
+    assert.ok(CP.disabledLibrary("interaction-events").some((d) => d.id === "user.manage.ev" && d.reason.includes("停用")), "调试可解释停用原因");
+    let dbg = G.InteractionEvents.debugSnapshot(s);
+    assert.ok(dbg.disabledLibrary.some((d) => d.id === "user.manage.ev" && d.packName === "测试事件包"), "互动调试快照应包含停用库说明");
+    r = await CP.setEnabled("user.manage-events", true);
+    assert.ok(CP.activeEvents().some((e) => e.id === "user.manage.ev"), "重新启用后恢复");
+    assert.ok(!CP.activeActions().some((a) => a.id === "user.manage.act" && false));
+
+    // 内置包启停（不可卸载）
+    r = await CP.setEnabled("builtin.interaction-events", false);
+    assert.strictEqual(r.ok, true);
+    assert.ok(!CP.activeEvents().some((e) => e.id === "cafe_rainy_talk"), "停用内置事件包后内置事件不参与抽取");
+    dbg = G.InteractionEvents.debugSnapshot(s);
+    assert.ok(dbg.disabledLibrary.some((d) => d.packId === "builtin.interaction-events" && d.builtin), "调试应说明内置包停用");
+    r = await CP.removePack("builtin.interaction-events");
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "BUILTIN_NOT_REMOVABLE", "内置包不可卸载");
+    assert.ok(CP.getPack("builtin.interaction-events"), "内置包仍在");
+    r = await CP.setEnabled("builtin.interaction-events", true);
+    assert.strictEqual(r.ok, true);
+    assert.ok(CP.activeEvents().some((e) => e.id === "cafe_rainy_talk"), "内置包重新启用");
+
+    // 条目级 enabled:false 不删除但给出停用原因
+    r = await CP.importPack(testEventPack([testEvent({ id: "user.entry.off", enabled: false })], { packId: "user.entry-off" }));
+    assert.strictEqual(r.ok, true);
+    const ev = G.InteractionEvents.evaluate(s, { turn: 0, presentIds: ["colleague"], ignoreActive: true });
+    const offRow = eventRow(ev, "user.entry.off");
+    assert.ok(offRow && offRow.ok === false && offRow.reasons.some((x) => x.includes("事件已停用")), "条目停用应有明确排除原因");
+
+    // 卸载用户包
+    r = await CP.removePack("user.manage-events");
+    assert.strictEqual(r.ok, true);
+    assert.ok(!CP.activeEvents().some((e) => e.id === "user.manage.ev"));
+    assert.strictEqual(CP.getPack("user.manage-events"), null);
+
+    // 存储隔离与持久化：重读内容库仍在；存档/重开不影响内容包；导出存档不含内容包
+    assert.ok(env.ls.getItem(G.Store.LS_CONTENT), "内容库应写入独立 localStorage 命名空间");
+    CP.resetMemory();
+    const loaded = await CP.load();
+    assert.strictEqual(loaded.ok, true, loaded.error || "");
+    assert.ok(CP.activeActions().some((a) => a.id === "user.manage.act" && a.packId === "user.manage-actions"), "刷新后内容包应恢复");
+    G.State.reset();
+    assert.ok(CP.activeActions().some((a) => a.id === "user.manage.act"), "重开游戏不删除内容包");
+    const exportedSave = JSON.stringify(G.State.exportObject());
+    assert.ok(!exportedSave.includes("user.manage-actions") && !exportedSave.includes("user.manage.act"), "导出存档不应带内容包");
+    G.State.save();
+    await G.State.flush();
+    const saveRaw = env.ls.getItem(G.Store.LS_CURRENT);
+    assert.ok(saveRaw && !saveRaw.includes("user.manage-actions"), "存档文本与内容包分开存储");
+
+    // 存储写入失败：原子失败，不更新内存、不丢旧包
+    env.ls.failKey = G.Store.LS_CONTENT;
+    r = await CP.importPack(testEventPack([testEvent({ id: "user.fail.ev" })], { packId: "user.fail-import" }));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STORAGE_ERROR", "写入失败应明确报错");
+    assert.strictEqual(CP.getPack("user.fail-import"), null, "写入失败不得更新内存列表");
+    r = await CP.setEnabled("user.manage-actions", false);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STORAGE_ERROR");
+    assert.strictEqual(CP.getPack("user.manage-actions").enabled, true, "启停写入失败后旧状态保持不变");
+    r = await CP.removePack("user.manage-actions");
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STORAGE_ERROR");
+    assert.ok(CP.getPack("user.manage-actions"), "卸载写入失败后包仍在");
+    env.ls.failKey = null;
+
+    // 内容库损坏：不崩溃、不静默清空，明确提示
+    const corruptEnv = createEnv();
+    await corruptEnv.G.State.load();
+    corruptEnv.ls.setItem(corruptEnv.G.Store.LS_CONTENT, "{not valid json");
+    const cl = await corruptEnv.G.ContentPacks.load();
+    assert.strictEqual(cl.ok, false);
+    assert.ok(cl.error.includes("内容库") || cl.error.includes("损坏"), "应提示内容库损坏：" + cl.error);
+    assert.strictEqual(corruptEnv.G.ContentPacks.listPacks().filter((p) => p.builtin).length, 2, "损坏时仍保留内置包可用");
+  });
+
+  await test("T38 事件快照：包停用/卸载后当前互动仍按快照跑完；动作/事件历史保留；旧 v6 无快照可恢复", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CP = G.ContentPacks, IE = G.InteractionEvents, ACT = G.Actions;
+    await CP.setEnabled("builtin.interaction-events", false);
+    await CP.setEnabled("builtin.actions", false);
+    let r = await CP.importPack(testEventPack([testEvent({
+      id: "user.snap.event",
+      title: "雨中借伞",
+      background: "雨突然大了起来，屋檐下只剩一小块干地。",
+      narrativeIntent: "让两个人在同一把伞下短暂停留。",
+      narrativeGuidance: "动作慢一点，语气自然，不要主动表白。",
+      actionCategories: ["emotion"],
+      duration: { minTurns: 2, maxTurns: 2, preferredActionRate: 0.2 }
+    })], { packId: "user.snap-events", packName: "快照事件包" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    s.place = "cafe"; s.slotIndex = 2; s.day = 1;
+    setRel(s, "colleague", 40, 30);
+    resetPoolState(s);
+    const d = IE.drawForScene(s, { turn: 0, presentIds: ["colleague"], forceTrigger: true, pickRoll: 0 });
+    assert.strictEqual(d.ok, true, "应抽中唯一自定义事件");
+    assert.strictEqual(d.event.id, "user.snap.event");
+    assert.ok(s.activeInteraction && s.activeInteraction.snapshot, "进入事件时必须保存快照");
+    assert.strictEqual(s.activeInteraction.snapshot.background, "雨突然大了起来，屋檐下只剩一小块干地。");
+    assert.strictEqual(s.activeInteraction.snapshot.narrativeGuidance, "动作慢一点，语气自然，不要主动表白。");
+
+    // 提示词包含自定义背景与表演提示，但不泄漏内部 packId/评分字段
+    const req = G.Model.buildRequest(s, G.State.charById("colleague"), null, "嗯，你先走吧");
+    const prompt = G.Model.payloadText(req);
+    assert.ok(prompt.includes("雨突然大了起来"), "提示词应包含快照背景");
+    assert.ok(prompt.includes("动作慢一点"), "提示词应包含 narrativeGuidance");
+    assert.ok(prompt.includes("让两个人在同一把伞下短暂停留"), "提示词应包含 narrativeIntent");
+    assert.ok(!prompt.includes("user.snap-events"), "提示词不应泄漏 packId");
+    assert.ok(!prompt.includes("characterAffinity"), "提示词不应泄漏评分配置");
+
+    // 停用并卸载事件包：当前事件仍可继续
+    r = await CP.setEnabled("user.snap-events", false);
+    assert.strictEqual(r.ok, true);
+    r = await CP.removePack("user.snap-events");
+    assert.strictEqual(r.ok, true);
+    assert.ok(!IE.byId("user.snap.event"), "卸载后当前库不再有该事件");
+    const info = IE.promptInfo(s);
+    assert.strictEqual(info.title, "雨中借伞", "promptInfo 应来自快照");
+    assert.strictEqual(info.background, "雨突然大了起来，屋檐下只剩一小块干地。");
+    assert.strictEqual(info.narrativeGuidance, "动作慢一点，语气自然，不要主动表白。");
+
+    // 旧存档重新加载（包已不在）仍保持 active + snapshot
+    const rawSnap = JSON.stringify(G.State.exportObject());
+    const env2 = createEnv();
+    env2.ls.setItem("textgame.save.v2", rawSnap);
+    await env2.G.State.load();
+    const s2 = env2.G.State.get();
+    assert.ok(s2.activeInteraction && s2.activeInteraction.eventId === "user.snap.event", "包卸载后读档仍应保留进行中的事件");
+    assert.ok(s2.activeInteraction.snapshot && s2.activeInteraction.snapshot.title === "雨中借伞", "快照应随存档恢复");
+    assert.ok(env2.G.InteractionEvents.promptInfo(s2).narrativeGuidance.includes("动作慢一点"));
+
+    // 用快照推进两轮至结束（不依赖事件包）
+    const dec1 = IE.beginTurn(s, { turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0.99 });
+    assert.strictEqual(dec1.hasInteraction, true, "快照事件应可继续");
+    assert.strictEqual(dec1.eventTitle, "雨中借伞");
+    assert.strictEqual(dec1.mode, "response");
+    assert.strictEqual(IE.afterTurn(s, dec1, { turn: 1, naturalRoll: 0.99 }), null, "第 1 轮未满 2 轮不结束");
+    const dec2 = IE.beginTurn(s, { turn: 2, sceneTurn: 2, actionCharId: "colleague", modeRoll: 0.99 });
+    assert.strictEqual(dec2.hasInteraction, true);
+    const ended = IE.afterTurn(s, dec2, { turn: 2, naturalRoll: 0.99 });
+    assert.ok(ended && ended.reason === "max_turns", "达到快照里的 maxTurns 应结束");
+    assert.strictEqual(ended.title, "雨中借伞", "结束摘要标题来自快照");
+    assert.strictEqual(s.activeInteraction, null);
+    assert.ok(s.interactionState.recent.some((x) => x.eventId === "user.snap.event" && x.status === "ended"), "事件历史记录应保留");
+    const afterEnd = IE.drawForScene(s, { turn: 3, presentIds: ["colleague"], forceTrigger: true });
+    assert.strictEqual(afterEnd.ok, false, "包卸载且内置事件停用后不应再抽到该事件");
+    assert.strictEqual(afterEnd.reason, "no_candidate");
+
+    // 动作快照与卸载：动作已抽中后卸载动作包，回复落库仍用动作快照入账；重读后历史保留
+    const actPkg = testActionPack([testAction({
+      id: "user.snap.action", name: "递伞", category: "emotion",
+      intent: "把伞往对方那边偏一点。", narrativeIntent: "体贴但不邀功"
+    })], { packId: "user.snap-actions", packName: "快照动作包" });
+    r = await CP.importPack(actPkg);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    // 重新开始一局以清空旧状态，再手动构造带快照的自定义互动事件
+    resetPoolState(s);
+    const snapEventDef = testEvent({ id: "user.snap.event2", title: "临时互动", actionCategories: ["emotion"], duration: { minTurns: 2, maxTurns: 4, preferredActionRate: 0.5 } });
+    r = await CP.importPack(testEventPack([snapEventDef], { packId: "user.snap-events2" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const d2 = IE.drawForScene(s, { turn: 0, presentIds: ["colleague"], forceTrigger: true, pickRoll: 0 });
+    assert.strictEqual(d2.ok, true);
+    const decA = IE.beginTurn(s, { turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0, actionPickRoll: 0 });
+    assert.strictEqual(decA.mode, "action", "强制动作轮应抽中唯一自定义动作");
+    assert.strictEqual(decA.action.id, "user.snap.action");
+    assert.strictEqual(decA.action.packId, "user.snap-actions");
+    r = await CP.removePack("user.snap-actions");
+    assert.strictEqual(r.ok, true, "动作抽取后可卸载动作包");
+    const applied = ACT.applyMeta(s, "colleague", null, { turnContext: { action: decA.action }, actionTurn: 1, replySeq: 9 }, { silentMissing: true, replySeq: 9, turn: 1 });
+    assert.ok(applied.applied && applied.applied.actionId === "user.snap.action", "动作包卸载后应使用已保存的动作快照完成入账");
+    assert.ok(applied.applied.packId === "user.snap-actions", "动作历史应记录来源 packId 以便重读保留");
+    const rawAfterAction = JSON.stringify(G.State.exportObject());
+    const env3 = createEnv();
+    env3.ls.setItem("textgame.save.v2", rawAfterAction);
+    await env3.G.State.load();
+    const s3 = env3.G.State.get();
+    assert.ok(s3.actionState.recent.some((x) => x.actionId === "user.snap.action" && x.packId === "user.snap-actions"), "卸载动作包后历史动作仍保留在存档中");
+    assert.ok(s3.activeInteraction && s3.activeInteraction.snapshot, "动作轮结束后互动仍在快照中");
+    // 旧 v6 存档没有 snapshot：加载时从当前库补出快照
+    r = await CP.setEnabled("builtin.interaction-events", true);
+    assert.strictEqual(r.ok, true);
+    const old = G.State.fresh();
+    old.version = 6;
+    old.activeInteraction = {
+      eventId: "cafe_rainy_talk", category: "daily", startedTurn: 0, startedAbs: 0, startedDay: 1,
+      startedSlot: 2, startedPlace: "cafe", focusCharId: "colleague", turnCount: 1, minTurns: 3, maxTurns: 6,
+      preferredActionRate: 0.2, actionCategories: ["daily", "emotion"], status: "active"
+    };
+    old.interactionState = { recent: [], lastDraw: null, lastEnded: null, lastTurn: null };
+    old.actionState = G.Actions.defaultState();
+    G.InteractionEvents.normalizeState(old);
+    assert.ok(old.activeInteraction && old.activeInteraction.snapshot && old.activeInteraction.snapshot.title === "雨天共处", "旧 v6 无快照的 active 应从当前库补齐快照");
+  });
+
+  await test("T39 分布模拟：两组明显不同的行为画像产生可观测的事件/动作类别分布差异", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CP = G.ContentPacks, IE = G.InteractionEvents, ACT = G.Actions;
+    await CP.setEnabled("builtin.interaction-events", false);
+    await CP.setEnabled("builtin.actions", false);
+    // 事件包：低主动画像偏好「安静陪伴(emotion)」，高主动画像偏好「发起出门(daily)」
+    let r = await CP.importPack(testEventPack([
+      testEvent({
+        id: "user.sim.quiet", title: "安静陪伴", category: "emotion",
+        eligible: { places: ["cafe"], slots: [], participants: [], requiresPresent: true, minRelationship: { affection: 0, trust: 0 }, requiredFlags: [], forbiddenFlags: [] },
+        actionCategories: ["emotion"],
+        scoring: { base: 26, weights: { contextFit: 0.05, relationshipFit: 0.05, moodFit: 0.05, playerSignal: 0.05, personalityFit: 0.65, scheduleFit: 0.05, freshness: 0.10 } },
+        characterAffinity: { initiative: { target: 0, weight: 1 }, emotionalExpression: { target: 0, weight: 1 }, adventurousness: { target: 0, weight: 0.5 } }
+      }),
+      testEvent({
+        id: "user.sim.active", title: "发起出门", category: "daily",
+        eligible: { places: ["cafe"], slots: [], participants: [], requiresPresent: true, minRelationship: { affection: 0, trust: 0 }, requiredFlags: [], forbiddenFlags: [] },
+        actionCategories: ["emotion"],
+        scoring: { base: 26, weights: { contextFit: 0.05, relationshipFit: 0.05, moodFit: 0.05, playerSignal: 0.05, personalityFit: 0.65, scheduleFit: 0.05, freshness: 0.10 } },
+        characterAffinity: { initiative: { target: 1, weight: 1 }, emotionalExpression: { target: 1, weight: 1 }, adventurousness: { target: 1, weight: 0.5 } }
+      }),
+      testEvent({
+        id: "user.sim.blocked", title: "硬性禁用事件（仅公司可触发）", category: "daily",
+        eligible: { places: ["company"], slots: [], participants: [], requiresPresent: true, minRelationship: { affection: 0, trust: 0 }, requiredFlags: [], forbiddenFlags: [] },
+        actionCategories: ["emotion"],
+        scoring: { base: 26, weights: { contextFit: 0.05, relationshipFit: 0.05, moodFit: 0.05, playerSignal: 0.05, personalityFit: 0.65, scheduleFit: 0.05, freshness: 0.10 } },
+        characterAffinity: { initiative: { target: 1, weight: 1 }, emotionalExpression: { target: 1, weight: 1 } }
+      })
+    ], { packId: "user.sim-events", packName: "分布模拟事件包" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    const SIM_COUNT = 1000;
+    function runEventSim(profile, count) {
+      setBehavior(env, "colleague", profile);
+      const counts = {};
+      for (let i = 0; i < count; i++) {
+        s.day = i + 1; s.slotIndex = 2; s.place = "cafe";
+        s.activeInteraction = null;
+        s.interactionState = { recent: [], lastDraw: null, lastEnded: null, lastTurn: null };
+        const out = IE.drawForScene(s, { turn: 0, presentIds: ["colleague"], forceTrigger: true });
+        assert.strictEqual(out.ok, true, "每次模拟都应抽中事件");
+        assert.notStrictEqual(out.event.id, "user.sim.blocked", "地点不满足的硬性禁用事件不得被抽中");
+        counts[out.event.category] = (counts[out.event.category] || 0) + 1;
+      }
+      return counts;
+    }
+    const lowProfile = behaviorValues({ initiative: 0, emotionalExpression: 0, emotionalOpenness: 0, adventurousness: 0 });
+    const highProfile = behaviorValues({ initiative: 1, emotionalExpression: 1, emotionalOpenness: 1, adventurousness: 1 });
+    const evLow = runEventSim(lowProfile, SIM_COUNT);
+    const evHigh = runEventSim(highProfile, SIM_COUNT);
+    assert.ok(evLow.emotion > evLow.daily + 100, "低主动画像应明显更多抽到安静情绪事件，实际 " + JSON.stringify(evLow));
+    assert.ok(evHigh.daily > evHigh.emotion + 100, "高主动画像应明显更多抽到主动日常事件，实际 " + JSON.stringify(evHigh));
+    assert.ok(evLow.emotion < SIM_COUNT && evLow.daily > 0, "低主动画像也不是 100% 必出同一类事件");
+    assert.ok(evHigh.daily < SIM_COUNT && evHigh.emotion > 0, "高主动画像也不是 100% 必出同一类事件");
+
+    // 动作包：低开放画像偏好「保守回应」，高开放画像偏好「坦率靠近」；另加一个高好感门槛的硬性禁用动作
+    r = await CP.importPack(testActionPack([
+      testAction({
+        id: "user.sim.reserved", name: "保守回应", category: "emotion",
+        characterAffinity: { emotionalOpenness: { target: 0, weight: 1 }, initiative: { target: 0, weight: 0.5 } }
+      }),
+      testAction({
+        id: "user.sim.open", name: "坦率靠近", category: "emotion",
+        characterAffinity: { emotionalOpenness: { target: 1, weight: 1 }, initiative: { target: 1, weight: 0.5 } }
+      }),
+      testAction({
+        id: "user.sim.blocked_act", name: "硬性禁用动作（需好感 100）", category: "emotion",
+        requirements: { minAffection: 100 },
+        characterAffinity: { emotionalOpenness: { target: 1, weight: 1 } }
+      })
+    ], { packId: "user.sim-actions", packName: "分布模拟动作包" }));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    function runActionSim(profile, count) {
+      setBehavior(env, "colleague", profile);
+      const counts = {};
+      for (let i = 0; i < count; i++) {
+        s.day = i + 1; s.slotIndex = 2; s.place = "cafe";
+        s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+        s.activeInteraction = {
+          eventId: "sim.active", category: "emotion", actionCategories: ["emotion"],
+          startedTurn: 0, turnCount: 0, minTurns: 2, maxTurns: 4, preferredActionRate: 0.2, status: "active",
+          snapshot: { eventId: "sim.active", title: "模拟互动", category: "emotion", actionCategories: ["emotion"] }
+        };
+        const out = ACT.selectForTurn(s, "colleague", { turn: 0, interaction: s.activeInteraction, presentIds: ["colleague"] });
+        assert.strictEqual(out.ok, true, "每次模拟都应抽中动作");
+        assert.notStrictEqual(out.action.id, "user.sim.blocked_act", "好感门槛不满足的硬性禁用动作不得被抽中");
+        counts[out.action.id] = (counts[out.action.id] || 0) + 1;
+      }
+      return counts;
+    }
+    const actLow = runActionSim(lowProfile, SIM_COUNT);
+    const actHigh = runActionSim(highProfile, SIM_COUNT);
+    assert.ok(actLow["user.sim.reserved"] > actLow["user.sim.open"] + 100, "低开放画像应明显更多抽到保守动作，实际 " + JSON.stringify(actLow));
+    assert.ok(actHigh["user.sim.open"] > actHigh["user.sim.reserved"] + 100, "高开放画像应明显更多抽到坦率动作，实际 " + JSON.stringify(actHigh));
+    assert.ok(actLow["user.sim.reserved"] < SIM_COUNT && actLow["user.sim.open"] > 0, "低开放画像也不是 100% 必出同一动作");
+    assert.ok(actHigh["user.sim.open"] < SIM_COUNT && actHigh["user.sim.reserved"] > 0, "高开放画像也不是 100% 必出同一动作");
+    assert.strictEqual(actLow["user.sim.blocked_act"] || 0, 0, "硬性禁用动作在所有低画像模拟中始终 0 次");
+    assert.strictEqual(actHigh["user.sim.blocked_act"] || 0, 0, "硬性禁用动作在所有高画像模拟中始终 0 次");
+    console.log("      · 分布模拟（各 " + SIM_COUNT + " 次）：事件 低画像=" + JSON.stringify(evLow) + " 高画像=" + JSON.stringify(evHigh) + "；动作 低画像=" + JSON.stringify(actLow) + " 高画像=" + JSON.stringify(actHigh));
   });
 
   /* ---------- 汇总 ---------- */

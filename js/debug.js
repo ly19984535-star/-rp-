@@ -644,6 +644,7 @@ Game.Debug = (function () {
       '　重复 −' + score2(row.repeatPenalty) +
       '　最终分 ' + score2(row.finalScore) +
       '　权重 ' + score2(row.weight != null ? row.weight : row.finalScore) +
+      (row.focusAffinity ? '　角色亲和度 ' + score2(row.focusAffinity.score) + (row.focusCharId ? '（' + esc(row.focusCharId) + '）' : '') : '') +
       (arr(row.reasons).length ? '　原因：' + esc(arr(row.reasons).join("；")) : '') + '</div></div>';
   }
 
@@ -686,6 +687,11 @@ Game.Debug = (function () {
     html.push('<div class="row"><span class="k">事件候选</span><span class="v">' + (evCandRows.length
       ? "合格候选 " + evCandRows.length + " 个（高分窗口前 " + esc(Game.InteractionEvents.CONFIG.maxCandidates) + "）"
       : "无合格候选，进入自由场") + '</span></div>');
+    if (arr(ist.disabledLibrary).length) {
+      html.push('<div class="row"><span class="k">停用的事件包</span><span class="v">' + ist.disabledLibrary.map(function (d) {
+        return esc(d.name || d.id) + '（' + esc(d.packName) + '：' + esc(d.reason) + '）';
+      }).join('；') + '</span></div>');
+    }
     if (evRows.length) {
       html.push('<details class="dbg-act-det"><summary class="mini">展开全部 ' + evRows.length + ' 个互动事件的准入、基础分、重复惩罚、最终权重</summary>');
       var selectedEventId = ld && ld.selectedEventId ? ld.selectedEventId : null;
@@ -715,6 +721,11 @@ Game.Debug = (function () {
       html.push('<div class="directive"><div class="dh"><span class="name">' + esc(item.name) + '</span>' +
         '<span class="mini">' + (ev.present ? "在场" : "不在场") + ' · 合格候选：' + esc(cands) +
         (sel && sel.actionId ? ' · 最近抽中：' + esc(sel.actionId) + '（' + esc(sel.actionName || "") + '）' : '') + '</span></div>');
+      if (item.characterProfile) {
+        var profLabels = (Game.CharacterContext && Game.CharacterContext.DIMS) || [];
+        html.push('<div class="mini">行为画像（' + (item.characterProfileExplicit ? '角色卡已声明' : '未声明，全维度中性 0.5') + '）：' +
+          profLabels.map(function (d) { return esc(d.label || d.key) + ' ' + score2(item.characterProfile[d.key]); }).join(' / ') + '</div>');
+      }
 
       html.push('<details class="dbg-act-det"><summary class="mini">展开全部 ' + arr(ev.trace).length + ' 个动作的准入、基础分、重复惩罚、最终权重</summary>');
       html.push('<div class="mini">动作六维：关系 / 情境 / 性格 / 情绪 / 玩家信号 / 新鲜度；最终分 = 基础分 + 100 × 加权特征 − 重复惩罚；前 ' +
@@ -729,6 +740,7 @@ Game.Debug = (function () {
           '<div class="why">六维：' + esc(dims) + '　基础 ' + score2(row.baseScore) +
           '　重复 −' + score2(row.repeatPenalty) + '　最终 ' + score2(row.finalScore) +
           '　权重 ' + score2(row.weight) +
+          (row.characterAffinity ? '　角色亲和度 ' + score2(row.characterAffinity.score) : '') +
           (arr(row.reasons).length ? '　原因：' + esc(row.reasons.join('；')) : '') +
           '</div></div>');
       });
@@ -758,6 +770,12 @@ Game.Debug = (function () {
       html.push('</div>');
     });
 
+    var disabledActs = (Game.ContentPacks && Game.ContentPacks.disabledLibrary) ? Game.ContentPacks.disabledLibrary("actions") : [];
+    if (disabledActs.length) {
+      html.push('<div class="row"><span class="k">停用的动作包</span><span class="v">' + disabledActs.map(function (d) {
+        return esc(d.name || d.id) + '（' + esc(d.packName) + '：' + esc(d.reason) + '）';
+      }).join('；') + '</span></div>');
+    }
     html.push('<div class="mini" style="margin-top:6px">互动事件结束或玩家离开/暂停后不自动连抽下一个事件；动作轮无合格动作时回退为接话轮。动作只记录意图与 pending_response 状态，不自动改好感或信任。</div></div>');
     return html.join("");
   }

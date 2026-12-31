@@ -22,6 +22,7 @@ window.GameData.actions = [
     emotionFit: { tender: 0.6, calm: 0.4 },
     signalAffinity: { warmth: 0.6, initiative: 0.4, vulnerability: 0.5 },
     signalAvoid: { rejection: 0.5, distance: 0.4, conflict: 0.4 },
+    characterAffinity: { emotionalOpenness: { target: 1, weight: 0.8 }, initiative: { target: 1, weight: 0.4 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -37,6 +38,7 @@ window.GameData.actions = [
     emotionFit: { calm: 0.5, tender: 0.5 },
     signalAffinity: { initiative: 0.5, warmth: 0.4 },
     signalAvoid: { distance: 0.6, rejection: 0.6, conflict: 0.5 },
+    characterAffinity: { initiative: { target: 1, weight: 0.5 }, socialPreference: { target: 1, weight: 0.3 }, emotionalOpenness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -52,6 +54,7 @@ window.GameData.actions = [
     emotionFit: { calm: 0.5, tender: 0.5 },
     signalAffinity: { vulnerability: 0.8, comfortSeeking: 0.7, warmth: 0.4, conflict: 0.2 },
     signalAvoid: { distance: 0.2 },
+    characterAffinity: { socialPreference: { target: 0, weight: 0.3 }, emotionalExpression: { target: 0, weight: 0.4 }, emotionalOpenness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -67,6 +70,7 @@ window.GameData.actions = [
     emotionFit: { playful: 0.8, tender: 0.2 },
     signalAffinity: { flirtation: 0.6, warmth: 0.5, initiative: 0.4 },
     signalAvoid: { rejection: 0.8, distance: 0.7, conflict: 0.5, vulnerability: 0.4 },
+    characterAffinity: { initiative: { target: 1, weight: 0.5 }, emotionalExpression: { target: 1, weight: 0.5 }, adventurousness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -82,6 +86,7 @@ window.GameData.actions = [
     emotionFit: { tense: 0.5, calm: 0.5 },
     signalAffinity: { distance: 0.6, rejection: 0.5, conflict: 0.4 },
     signalAvoid: { vulnerability: 0.5, comfortSeeking: 0.4 },
+    characterAffinity: { emotionalOpenness: { target: 0, weight: 0.7 }, initiative: { target: 0, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -97,6 +102,7 @@ window.GameData.actions = [
     emotionFit: { calm: 0.6, tense: 0.4 },
     signalAffinity: { distance: 0.5, vulnerability: 0.3, comfortSeeking: 0.2 },
     signalAvoid: { initiative: 0.4, flirtation: 0.3 },
+    characterAffinity: { initiative: { target: 0, weight: 0.7 }, emotionalExpression: { target: 0, weight: 0.5 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
 
@@ -114,6 +120,7 @@ window.GameData.actions = [
     emotionFit: { tender: 0.7, playful: 0.3 },
     signalAffinity: { warmth: 0.6, flirtation: 0.4, initiative: 0.3 },
     signalAvoid: { rejection: 0.7, distance: 0.6, conflict: 0.4 },
+    characterAffinity: { emotionalExpression: { target: 1, weight: 0.6 }, initiative: { target: 1, weight: 0.4 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -129,6 +136,7 @@ window.GameData.actions = [
     emotionFit: { distress: 0.6, tender: 0.4 },
     signalAffinity: { vulnerability: 0.8, comfortSeeking: 0.6, conflict: 0.3 },
     signalAvoid: { distance: 0.5, rejection: 0.6 },
+    characterAffinity: { emotionalExpression: { target: 1, weight: 0.4 }, emotionalOpenness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -144,6 +152,7 @@ window.GameData.actions = [
     emotionFit: { distress: 0.7, tender: 0.3 },
     signalAffinity: { vulnerability: 0.7, comfortSeeking: 0.7, warmth: 0.4 },
     signalAvoid: { rejection: 0.9, distance: 0.7, conflict: 0.5 },
+    characterAffinity: { emotionalOpenness: { target: 1, weight: 0.6 }, emotionalExpression: { target: 1, weight: 0.4 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -159,6 +168,7 @@ window.GameData.actions = [
     emotionFit: { tense: 0.7, tender: 0.3 },
     signalAffinity: { conflict: 0.7, vulnerability: 0.3, rejection: 0.3 },
     signalAvoid: {},
+    characterAffinity: { emotionalOpenness: { target: 1, weight: 0.6 }, emotionalExpression: { target: 1, weight: 0.4 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -174,6 +184,7 @@ window.GameData.actions = [
     emotionFit: { tense: 0.75, calm: 0.25 },
     signalAffinity: { conflict: 0.6, rejection: 0.4, distance: 0.3 },
     signalAvoid: { comfortSeeking: 0.2 },
+    characterAffinity: { emotionalExpression: { target: 1, weight: 0.6 }, initiative: { target: 1, weight: 0.4 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
 
@@ -191,6 +202,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.35, tender: 0.35, tense: 0.3 },
     signalAffinity: { flirtation: 0.7, warmth: 0.5, dateInterest: 0.4 },
     signalAvoid: { rejection: 0.9, distance: 0.8, conflict: 0.6 },
+    characterAffinity: { relationshipPace: { target: 1, weight: 0.6 }, emotionalOpenness: { target: 1, weight: 0.3 }, initiative: { target: 1, weight: 0.2 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -206,6 +218,7 @@ window.GameData.actions = [
     emotionFit: { tender: 0.7, distress: 0.3 },
     signalAffinity: { warmth: 0.6, vulnerability: 0.5, comfortSeeking: 0.5 },
     signalAvoid: { rejection: 0.7, distance: 0.6, conflict: 0.4 },
+    characterAffinity: { emotionalExpression: { target: 1, weight: 0.5 }, emotionalOpenness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -221,6 +234,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.5, tense: 0.5 },
     signalAffinity: { jealousy: 0.9, flirtation: 0.3, distance: 0.2 },
     signalAvoid: { rejection: 0.8, distance: 0.7, conflict: 0.6 },
+    characterAffinity: { emotionalExpression: { target: 1, weight: 0.5 }, emotionalOpenness: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -236,6 +250,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.6, playful: 0.4 },
     signalAffinity: { dateInterest: 0.9, flirtation: 0.5, warmth: 0.4, initiative: 0.4 },
     signalAvoid: { rejection: 0.9, distance: 0.8, conflict: 0.5 },
+    characterAffinity: { initiative: { target: 1, weight: 0.5 }, relationshipPace: { target: 1, weight: 0.35 }, adventurousness: { target: 1, weight: 0.2 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
 
@@ -253,6 +268,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.6, tender: 0.4 },
     signalAffinity: { flirtation: 0.7, warmth: 0.5, dateInterest: 0.3 },
     signalAvoid: { rejection: 0.95, distance: 0.9, conflict: 0.7 },
+    characterAffinity: { physicalIntimacy: { target: 1, weight: 0.6 }, relationshipPace: { target: 1, weight: 0.3 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -268,6 +284,7 @@ window.GameData.actions = [
     emotionFit: { tender: 0.5, romantic: 0.5 },
     signalAffinity: { flirtation: 0.6, warmth: 0.5, dateInterest: 0.4 },
     signalAvoid: { rejection: 1.0, distance: 0.9, conflict: 0.7 },
+    characterAffinity: { physicalIntimacy: { target: 1, weight: 0.6 }, relationshipPace: { target: 1, weight: 0.25 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -283,6 +300,7 @@ window.GameData.actions = [
     emotionFit: { tender: 0.7, distress: 0.3 },
     signalAffinity: { warmth: 0.6, flirtation: 0.5, comfortSeeking: 0.4 },
     signalAvoid: { rejection: 1.0, distance: 0.9, conflict: 0.7 },
+    characterAffinity: { physicalIntimacy: { target: 1, weight: 0.65 }, emotionalExpression: { target: 1, weight: 0.25 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -298,6 +316,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.8, playful: 0.2 },
     signalAffinity: { flirtation: 0.8, dateInterest: 0.6, warmth: 0.4 },
     signalAvoid: { rejection: 1.0, distance: 0.95, conflict: 0.8 },
+    characterAffinity: { physicalIntimacy: { target: 1, weight: 0.6 }, relationshipPace: { target: 1, weight: 0.25 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   },
   {
@@ -313,6 +332,7 @@ window.GameData.actions = [
     emotionFit: { romantic: 0.8, tender: 0.2 },
     signalAffinity: { flirtation: 0.7, warmth: 0.6, dateInterest: 0.5, vulnerability: 0.3 },
     signalAvoid: { rejection: 1.0, distance: 0.9, conflict: 0.7 },
+    characterAffinity: { emotionalOpenness: { target: 1, weight: 0.45 }, emotionalExpression: { target: 1, weight: 0.35 }, relationshipPace: { target: 1, weight: 0.2 } },
     effects: { onInitiate: [], onAccepted: [], onRejected: [] }
   }
 ];

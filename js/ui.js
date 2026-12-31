@@ -26,6 +26,10 @@ Game.UI = (function () {
   var charEditId = null;       // 「角色卡」面板当前选中的角色
   var pendingImport = null;    // 待确认导入的角色卡 { card, avatar }
   var promptFilter = "all";    // 「提示词记录」面板的筛选
+  var contentLibPreview = null; // 内容包导入预览 { raw, preview, fileName, error }
+  var contentLibMsg = "";       // 内容库面板顶部提示
+  var contentLibMsgKind = "mini";
+  var contentLibBusy = false;
   var toastTimer = null;
   var drawerOpen = false;
 
@@ -1984,6 +1988,282 @@ Game.UI = (function () {
 
   /* ---------- 设置 ---------- */
 
+  /* ---------- 事件与动作内容库（内容包管理） ---------- */
+
+  function readFileText(file) {
+    if (file && typeof file.text === "function") return file.text();
+    return new Promise(function (resolve, reject) {
+      try {
+        var fr = new FileReader();
+        fr.onload = function () { resolve(String(fr.result || "")); };
+        fr.onerror = function () { reject(fr.error || new Error("读取文件失败")); };
+        fr.readAsText(file);
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function contentLibStorageText() {
+    var mode = "";
+    try { mode = Game.Store.mode(); } catch (e) { mode = "memory"; }
+    if (mode === "indexeddb") return "内容库保存在本机浏览器 IndexedDB 的独立表 contentPacks 中，与存档完全分开：导入/导出/重开存档不会改动内容包，卸载内容包也不会清空存档历史。";
+    if (mode === "localstorage") return "当前浏览器回退到本地存储，内容包存放在与存档分开的命名空间（textgame.contentpacks.v1），不会污染存档。";
+    return "当前浏览器不允许本地保存：内容包只在本次会话有效，刷新会丢失，请用「导出 JSON」备份。";
+  }
+
+  function contentPackCard(p) {
+    var typeLabel = p.packType === "interaction-events" ? "事件包" : "动作包";
+    var badges = [
+      p.builtin ? '<span class="mini">内置</span>' : '<span class="mini">用户包</span>',
+      p.enabled ? '<span class="ok-mark">已启用</span>' : '<span class="bad-mark">已停用</span>'
+    ].join(" · ");
+    var entries = (p.entries || []).map(function (e) {
+      return '<div class="ev-row"><span class="name">' + esc(e.name || e.id) + '</span> <span class="mini">' + esc(e.id) + ' · ' + esc(e.category || "") +
+        (e.enabled === false ? " · 条目已停用" : "") + '</span></div>';
+    }).join("");
+    return '<div class="directive" data-pack-card="' + esc(p.packId) + '">' +
+      '<div class="dh"><span class="name">' + esc(p.packName) + '</span><span class="mini">' + typeLabel + ' v' + esc(p.packVersion) + ' · ' + p.count + ' 条 · ' + badges + '</span></div>' +
+      '<div class="mini">packId：' + esc(p.packId) + (p.description ? '　' + esc(p.description) : '') + '</div>' +
+      '<details class="dbg-act-det"><summary class="mini">查看内容（' + p.count + ' 条）</summary>' + (entries || '<div class="mini">（空）</div>') + '</details>' +
+      '<div class="btn-row" style="margin-top:6px">' +
+        '<button type="button" data-lib-export="' + esc(p.packId) + '">导出 JSON</button>' +
+        '<button type="button" data-lib-toggle="' + esc(p.packId) + '" data-on="' + (p.enabled ? "0" : "1") + '">' + (p.enabled ? "停用" : "启用") + '</button>' +
+        (p.builtin ? '<span class="mini">内置包不可卸载</span>' : '<button type="button" data-lib-remove="' + esc(p.packId) + '">卸载</button>') +
+      '</div></div>';
+  }
+
+  function contentPreviewHtml() {
+    if (!contentLibPreview) return "";
+    if (contentLibPreview.error) {
+      return '<div class="sec"><h4>导入预览</h4><div class="bad-mark">读取失败</div><div class="mini">' + esc(contentLibPreview.error) + '</div>' +
+        '<div class="btn-row"><button type="button" data-lib-cancel>取消</button></div></div>';
+    }
+    var pv = contentLibPreview.preview || {};
+    var typeLabel = pv.packType === "interaction-events" ? "事件包" : (pv.packType === "actions" ? "动作包" : "未知类型");
+    var html = ['<div class="sec"><h4>导入预览：' + esc(pv.packName || "(未命名)") + '</h4>'];
+    html.push('<div class="row"><span class="k">包信息</span><span class="v">' + typeLabel + ' · packId ' + esc(pv.packId || "—") + ' · 版本 ' + esc(pv.packVersion || "—") + ' · 文件名 ' + esc(contentLibPreview.fileName || "") + '</span></div>');
+    html.push('<div class="row"><span class="k">条目统计</span><span class="v">共 ' + esc(pv.itemCount || 0) + ' 条；其中新增 ' + esc(pv.newCount || 0) + ' 条，现有内容中已有 ' + esc(pv.existingCount || 0) + ' 条' +
+      (pv.samePackItemOverlap ? '（与现有同 ID 包重合 ' + esc(pv.samePackItemOverlap) + ' 条）' : '') + '</span></div>');
+    html.push('<div class="row"><span class="k">冲突检查</span><span class="v">packId 冲突：' + (pv.packIdConflict ? '<span class="bad-mark">有</span>' : '无') +
+      '　内容 ID 冲突：' + ((pv.contentConflicts && pv.contentConflicts.length) ? '<span class="bad-mark">' + esc(pv.contentConflicts.length) + ' 个</span>' : '无') +
+      '　校验错误：' + ((pv.errors && pv.errors.length) ? '<span class="bad-mark">' + esc(pv.errors.length) + ' 个</span>' : '0') +
+      '　警告：' + ((pv.warnings && pv.warnings.length) ? esc(pv.warnings.length) + ' 个' : '0') + '</span></div>');
+    if (pv.description) html.push('<div class="mini">说明：' + esc(pv.description) + '</div>');
+    if (pv.packIdConflict && pv.existingPack) {
+      html.push('<div class="hint-box">已安装同 packId 的内容包「' + esc(pv.existingPack.packName) + '」v' + esc(pv.existingPack.packVersion) + '（' + esc(pv.existingPack.count) + ' 条）。请明确选择：取消导入 / 保留现有包 / 替换现有包。</div>');
+    }
+    if (pv.errors && pv.errors.length) {
+      html.push('<div class="bad-mark">校验/冲突错误（必须修正后才能导入）</div><div class="mini">' + pv.errors.map(function (e) { return "· " + esc(e); }).join("<br>") + '</div>');
+    }
+    if (pv.warnings && pv.warnings.length) {
+      html.push('<details class="dbg-act-det"><summary class="mini">警告（' + pv.warnings.length + ' 条）</summary><div class="mini">' + pv.warnings.map(function (e) { return "· " + esc(e); }).join("<br>") + '</div></details>');
+    }
+    html.push('<div class="btn-row">');
+    if (pv.canReplace) {
+      html.push('<button type="button" data-lib-cancel>取消导入</button>');
+      html.push('<button type="button" data-lib-keep>保留现有包</button>');
+      html.push('<button type="button" class="primary" data-lib-confirm-replace' + (contentLibBusy ? ' disabled' : '') + '>替换现有包</button>');
+    } else if (pv.canImportNew) {
+      html.push('<button type="button" data-lib-cancel>取消导入</button>');
+      html.push('<button type="button" class="primary" data-lib-confirm' + (contentLibBusy ? ' disabled' : '') + '>确认导入</button>');
+    } else {
+      html.push('<button type="button" data-lib-cancel>关闭预览</button>');
+      html.push('<button type="button" disabled>无法导入</button>');
+    }
+    html.push('</div></div>');
+    return html.join("");
+  }
+
+  function renderContentLibrary() {
+    var packs = Game.ContentPacks.listPacks();
+    var evPacks = packs.filter(function (p) { return p.packType === "interaction-events"; });
+    var acPacks = packs.filter(function (p) { return p.packType === "actions"; });
+    var li = Game.ContentPacks.loadInfo ? Game.ContentPacks.loadInfo() : { error: "" };
+    var R = Game.ContentRules || {};
+    var html = [];
+    html.push('<div class="sec"><h4>内容库（事件包 / 动作包）</h4>' +
+      '<div class="mini">' + esc(contentLibStorageText()) + '</div>' +
+      '<div class="mini">全局评分公式、默认权重与上限集中在规则配置里，内容包只提供条目自身的特征与亲和度，不能改写全局公式。停用或卸载内容包不会污染存档：已触发的互动事件按进入时的快照继续跑完，结束后不再抽取已停用的内容。</div>' +
+      (li.error ? '<div class="bad-mark">' + esc(li.error) + '</div>' : '') +
+      (contentLibMsg ? '<div class="' + contentLibMsgKind + '" id="lib-msg">' + esc(contentLibMsg) + '</div>' : '') +
+      '</div>');
+    html.push(contentPreviewHtml());
+
+    function importRow(type, inputId, btnLabel) {
+      return '<div class="btn-row">' +
+        '<button type="button" data-lib-pick="' + inputId + '">' + btnLabel + '</button>' +
+        '<input type="file" id="' + inputId + '" accept=".json,application/json" style="display:none">' +
+        '</div>';
+    }
+
+    html.push('<div class="sec"><h4>事件包（互动事件池）</h4>' +
+      '<div class="mini">导入只接受 schemaVersion 1、packType = "interaction-events" 的 JSON 内容包；导入前会先预览，不会静默覆盖。</div>' +
+      importRow("interaction-events", "lib-event-file", "导入事件包…") +
+      evPacks.map(contentPackCard).join("") + '</div>');
+
+    html.push('<div class="sec"><h4>动作包（动作池）</h4>' +
+      '<div class="mini">导入只接受 schemaVersion 1、packType = "actions" 的 JSON 内容包；动作条目只在互动事件的动作轮运行。</div>' +
+      importRow("actions", "lib-action-file", "导入动作包…") +
+      acPacks.map(contentPackCard).join("") + '</div>');
+
+    html.push('<div class="sec"><h4>全局规则（只读）</h4><div class="mini">' +
+      '事件七维默认权重：情境 .28 / 关系 .14 / 情绪 .16 / 玩家信号 .14 / 性格 .09 / 作息 .09 / 新鲜度 .10；基础分 26，候选窗口 ' + esc((R.EVENT_SCORING && R.EVENT_SCORING.maxCandidates) || 5) + '。' +
+      '<br>动作六维默认权重：关系 / 情境 / 性格 / 情绪 / 玩家信号 / 新鲜度 各 1/6；基础分 20，候选窗口 ' + esc((R.ACTION_SCORING && R.ACTION_SCORING.maxCandidates) || 5) + '。' +
+      '<br>角色行为画像 7 维：主动性 / 社交偏好 / 情绪表达倾向 / 关系推进速度 / 冲突处理方式 / 情感开放度 / 新鲜事物接受度；缺失时全维度中性 0.5，只影响软评分，不改变硬性准入或同意边界。' +
+      '</div></div>');
+    html.push('<div class="btn-row"><button type="button" id="lib-close-btn">关闭</button></div>');
+
+    if (currentSheet !== "content-library") {
+      currentSheet = "content-library";
+      openSheet("事件与动作内容库", html.join(""));
+    } else {
+      els.sheetBody.innerHTML = html.join("");
+    }
+    bindContentLibraryEvents();
+  }
+
+  function setContentLibMsg(msg, kind) {
+    contentLibMsg = msg || "";
+    contentLibMsgKind = kind === "bad" ? "bad-mark" : (kind === "ok" ? "ok-mark" : "mini");
+  }
+
+  async function handleContentFile(input, expectedType) {
+    var file = input && input.files && input.files[0];
+    if (!file) return;
+    contentLibPreview = { raw: null, preview: null, fileName: file.name, error: "" };
+    try {
+      if (file.size > 1024 * 1024) throw new Error("文件超过 1 MB，内容包上限为 512 KB");
+      var text = await readFileText(file);
+      var raw;
+      try { raw = JSON.parse(text); }
+      catch (e) { throw new Error("不是合法的 JSON 文件：" + ((e && e.message) || e)); }
+      var pv = await Game.ContentPacks.previewImport(raw);
+      if (expectedType && pv.packType && pv.packType !== expectedType) {
+        pv.warnings = pv.warnings || [];
+        pv.warnings.unshift("该文件的 packType 是 " + pv.packType + "，将导入为对应类型的内容包");
+      }
+      contentLibPreview = { raw: raw, preview: pv, fileName: file.name, error: "" };
+      contentLibMsg = "";
+    } catch (e) {
+      contentLibPreview = { raw: null, preview: null, fileName: file.name, error: String((e && e.message) || e) };
+    }
+    input.value = "";
+    renderContentLibrary();
+  }
+
+  function downloadPackJson(packId) {
+    try {
+      var text = Game.ContentPacks.exportPack(packId);
+      if (!text) { setContentLibMsg("导出失败：未找到内容包 " + packId, "bad"); renderContentLibrary(); return; }
+      var blob = new Blob([text], { type: "application/json;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = packId.replace(/[^A-Za-z0-9._-]/g, "_") + ".json";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { try { document.body.removeChild(a); URL.revokeObjectURL(url); } catch (e) {} }, 300);
+      setContentLibMsg("已导出 " + a.download + "（" + text.length + " 字符）", "ok");
+      renderContentLibrary();
+    } catch (e) {
+      setContentLibMsg("导出失败：" + ((e && e.message) || e), "bad");
+      renderContentLibrary();
+    }
+  }
+
+  function bindContentLibraryEvents() {
+    var body = els.sheetBody;
+    if (!body) return;
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-pick]"), function (btn) {
+      btn.onclick = function () {
+        var inp = $(btn.getAttribute("data-lib-pick"));
+        if (inp) inp.click();
+      };
+    });
+    ["lib-event-file", "lib-action-file"].forEach(function (id) {
+      var inp = $(id);
+      if (inp) inp.onchange = function () { handleContentFile(inp, id === "lib-event-file" ? "interaction-events" : "actions"); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-cancel]"), function (btn) {
+      btn.onclick = function () { contentLibPreview = null; setContentLibMsg("已取消导入，未做任何改动", "mini"); renderContentLibrary(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-keep]"), function (btn) {
+      btn.onclick = function () { contentLibPreview = null; setContentLibMsg("已保留现有内容包，未做任何改动", "ok"); renderContentLibrary(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-confirm],[data-lib-confirm-replace]"), function (btn) {
+      btn.onclick = async function () {
+        if (contentLibBusy || !contentLibPreview || !contentLibPreview.raw) return;
+        var replace = btn.hasAttribute("data-lib-confirm-replace");
+        contentLibBusy = true;
+        btn.disabled = true;
+        var raw = contentLibPreview.raw;
+        var name = (contentLibPreview.preview && contentLibPreview.preview.packName) || "内容包";
+        var res = await Game.ContentPacks.importPack(raw, { replaceExisting: replace });
+        contentLibBusy = false;
+        if (res && res.ok) {
+          contentLibPreview = null;
+          setContentLibMsg((replace ? "已替换内容包「" : "已导入内容包「") + name + "」，共 " + ((res.summary && res.summary.itemCount) || 0) + " 条" +
+            ((res.warnings && res.warnings.length) ? "（有 " + res.warnings.length + " 条警告）" : ""), "ok");
+          renderContentLibrary();
+          toast((replace ? "已替换内容包：" : "已导入内容包：") + name);
+        } else {
+          setContentLibMsg("导入失败：" + ((res && res.errors && res.errors.join("；")) || "未知错误"), "bad");
+          if (contentLibPreview && contentLibPreview.preview && res && res.errors && res.errors.length) {
+            contentLibPreview.preview.errors = res.errors.slice();
+          }
+          renderContentLibrary();
+        }
+      };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-toggle]"), function (btn) {
+      btn.onclick = async function () {
+        if (contentLibBusy) return;
+        var pid = btn.getAttribute("data-lib-toggle");
+        var on = btn.getAttribute("data-on") === "1";
+        contentLibBusy = true;
+        var res = await Game.ContentPacks.setEnabled(pid, on);
+        contentLibBusy = false;
+        if (res && res.ok) {
+          setContentLibMsg((on ? "已启用 " : "已停用 ") + pid + (on ? "" : "；已触发的互动事件会按进入时的快照继续完成"), "ok");
+          toast(on ? "内容包已启用" : "内容包已停用（进行中的互动会按快照跑完）");
+        } else {
+          setContentLibMsg("操作失败：" + ((res && res.errors && res.errors.join("；")) || "未知错误"), "bad");
+        }
+        renderContentLibrary();
+      };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-remove]"), function (btn) {
+      btn.onclick = async function () {
+        if (contentLibBusy) return;
+        var pid = btn.getAttribute("data-lib-remove");
+        if (!confirm("确定卸载内容包 " + pid + " 吗？不会删除存档、历史记录或已触发互动的快照。")) return;
+        contentLibBusy = true;
+        var res = await Game.ContentPacks.removePack(pid);
+        contentLibBusy = false;
+        if (res && res.ok) {
+          setContentLibMsg("已卸载内容包 " + pid, "ok");
+          toast("内容包已卸载");
+        } else {
+          setContentLibMsg("卸载失败：" + ((res && res.errors && res.errors.join("；")) || "未知错误"), "bad");
+        }
+        renderContentLibrary();
+      };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-lib-export]"), function (btn) {
+      btn.onclick = function () { downloadPackJson(btn.getAttribute("data-lib-export")); };
+    });
+    var closeBtn = $("lib-close-btn");
+    if (closeBtn) closeBtn.onclick = closeSheet;
+  }
+
+  async function openContentLibrary() {
+    contentLibPreview = null;
+    setContentLibMsg("", "mini");
+    if (Game.ContentPacks && Game.ContentPacks.ensureLoaded) {
+      try { await Game.ContentPacks.ensureLoaded(); } catch (e) { setContentLibMsg("读取内容库失败：" + ((e && e.message) || e), "bad"); }
+    }
+    renderContentLibrary();
+  }
+
   function openSettings() {
     var s = Game.State.get();
     var cfg = s.settings || {};
@@ -1995,6 +2275,10 @@ Game.UI = (function () {
       '<div class="sec"><h4>重新开始这一局</h4>',
       '<div class="hint-box">只回滚这一局的游戏内容：日期时段、地点、人物状态与数值、事件进度、流水账/角色记忆、微信聊天记录、任务、长期记忆压缩和调用记录都会回到开局。模型配置（接口地址、模型、密钥、采样参数、模拟/真实模式）、角色卡（含世界书）和自定义头像都会保留。</div>',
       '<div class="btn-row"><button id="set-reset">重新开始（只回滚游戏内容）</button></div></div>',
+
+      '<div class="sec"><h4>事件与动作内容库</h4>',
+      '<div class="hint-box">导入/导出/启用/停用/卸载事件包与动作包。内容包独立保存在浏览器中，不随存档导入导出或重开而改变；导入前会先预览、检查 ID 冲突，不会静默覆盖。</div>',
+      '<div class="btn-row"><button id="set-content-library" type="button">打开内容库…</button></div></div>',
 
       '<div class="sec"><h4>运行模式</h4><div class="btn-row">',
       '<button id="set-mock"' + (cfg.mock ? ' class="primary"' : '') + '>模拟（不联网）</button>',
@@ -2040,6 +2324,7 @@ Game.UI = (function () {
     ].join("");
 
     openSheet("模型配置", html);
+    $("set-content-library").onclick = function () { openContentLibrary(); };
     $("set-reset").onclick = function () {
       if (!confirm("确定重新开始吗？这一局的进度、人物状态、角色记忆和聊天记录会回到开局；模型配置、角色卡（含世界书）和头像保留。")) return;
       applySettings(null);
@@ -2172,6 +2457,7 @@ Game.UI = (function () {
     closeDrawer: closeDrawer,
     openCharacters: openCharacters,
     openPrompts: openPrompts,
+    openContentLibrary: openContentLibrary,
     drawerOpen: function () { return drawerOpen; },
     showSaveError: showSaveError,
     openChannel: function (ch) {
