@@ -1496,6 +1496,143 @@ async function main() {
       afterReset.storyPacks.indexOf("ui.card.demo") >= 0 && afterReset.mediaIds.indexOf("ui_photo") >= 0 && afterReset.mediaIds.indexOf("ui_gif") >= 0 && afterReset.mediaIds.indexOf("ui_video") >= 0,
       JSON.stringify({ storyActive: afterReset.storyActive, storyHistory: afterReset.storyHistory, storyPacks: afterReset.storyPacks, mediaIds: afterReset.mediaIds, layerHidden: afterReset.storyLayerHidden, resumeHidden: afterReset.resumeHidden }));
 
+    /* ---------- B17 世界状态：持久化、档案新字段 UI 保存、剧情条件与效果 ---------- */
+    await evalJs(`(function(){
+      var WS = Game.WorldState, s = Game.State.get();
+      WS.set("world.weather", "rainy", { state: s, source: "story", save: false });
+      WS.set("player.appearance.hairColor", "silver", { state: s, source: "system", save: false });
+      WS.set("player.body.waist", 66, { state: s, source: "system", save: false });
+      WS.set("story.flags.browser_persist", true, { state: s, source: "story", save: false });
+      Game.State.save();
+      return true;
+    })()`);
+    await evalJs("Game.State.flush()");
+    await evalJs("setTimeout(function(){ location.reload(); }, 30); true");
+    await sleep(450);
+    await waitFor("document.readyState === 'complete' && window.Game && window.Game.UI && !!Game.State.get() && !!document.getElementById('hud-day') && document.getElementById('hud-day').textContent.length > 0", 12000, "B17 刷新页面");
+    const wsPersist = JSON.parse(await evalJs(`(function(){
+      var WS = Game.WorldState, s = Game.State.get();
+      return JSON.stringify({
+        version: s.worldState && s.worldState.version,
+        weather: WS.get("world.weather", { state: s }).value,
+        hairColor: WS.get("player.appearance.hairColor", { state: s }).value,
+        waist: WS.get("player.body.waist", { state: s }).value,
+        flag: WS.get("story.flags.browser_persist", { state: s }).value,
+        saveVersion: s.version,
+        history: WS.getHistory({ all: true }, s).length
+      });
+    })()`));
+    ok("B17 世界状态经真实存档刷新后保留：worldState.version=1、天气/发色/腰围/剧情标记都在，历史也保留",
+      wsPersist.version === 1 && wsPersist.weather === "rainy" && wsPersist.hairColor === "silver" && wsPersist.waist === 66 && wsPersist.flag === true && wsPersist.saveVersion === 6 && wsPersist.history >= 4, JSON.stringify(wsPersist));
+
+    await evalJs("document.getElementById('btn-drawer').click(); true");
+    await waitFor("!!document.getElementById('drawer-profile')", 4000, "B17 抽屉底部档案按钮");
+    await sleep(450);
+    await evalJs("document.getElementById('drawer-profile').click(); true");
+    await waitFor("document.getElementById('sheet-title').textContent === '我的档案'", 4000, "B17 我的档案面板");
+    const wsProfile = JSON.parse(await evalJs(`(function(){
+      var color = document.querySelector('#sheet-body [data-wfield="player.appearance.hairColor"]');
+      var waist = document.querySelector('#sheet-body [data-wfield="player.body.waist"]');
+      return JSON.stringify({
+        fields: Array.prototype.map.call(document.querySelectorAll('#sheet-body [data-wfield]'), function(e){ return e.getAttribute('data-wfield'); }),
+        colorTag: color ? color.tagName : '',
+        colorValue: color ? color.value : '',
+        colorHasSilverLabel: color ? color.textContent.indexOf('银色') >= 0 : false,
+        waistValue: waist ? waist.value : '',
+        txt: document.getElementById('sheet-body').textContent
+      });
+    })()`));
+    ok("B17 档案面板自动渲染 WorldState 玩家新字段：发色用枚举下拉并选中当前银色，腰围数字输入显示 66，无需改 UI 代码",
+      wsProfile.fields.indexOf("player.appearance.hairColor") >= 0 && wsProfile.fields.indexOf("player.appearance.hairStyle") >= 0 &&
+      wsProfile.fields.indexOf("player.body.waist") >= 0 && wsProfile.colorTag === "SELECT" && wsProfile.colorValue === "silver" &&
+      wsProfile.colorHasSilverLabel && wsProfile.waistValue === "66" && wsProfile.txt.indexOf("发色") >= 0 && wsProfile.txt.indexOf("腰围") >= 0,
+      JSON.stringify(wsProfile));
+
+    const heightBefore = await evalJs("Game.State.get().playerStats.height");
+    await evalJs(`(function(){
+      var color = document.querySelector('#sheet-body [data-wfield="player.appearance.hairColor"]');
+      var waist = document.querySelector('#sheet-body [data-wfield="player.body.waist"]');
+      color.value = 'blue';
+      waist.value = '68';
+      document.getElementById('pf-save').click();
+      return true;
+    })()`);
+    await waitFor("Game.WorldState.get('player.appearance.hairColor', { state: Game.State.get() }).value === 'blue' && Game.WorldState.get('player.body.waist', { state: Game.State.get() }).value === 68", 4000, "B17 档案新字段保存");
+    const wsSaved = JSON.parse(await evalJs(`(function(){
+      var WS = Game.WorldState, s = Game.State.get();
+      var color = document.querySelector('#sheet-body [data-wfield="player.appearance.hairColor"]');
+      var waist = document.querySelector('#sheet-body [data-wfield="player.body.waist"]');
+      var hist = WS.getHistory({ source: "system" }, s).slice(-3);
+      return JSON.stringify({
+        color: WS.get("player.appearance.hairColor", { state: s }).value,
+        waist: WS.get("player.body.waist", { state: s }).value,
+        height: s.playerStats.height,
+        uiColor: color ? color.value : '',
+        uiWaist: waist ? waist.value : '',
+        histPaths: hist.map(function(h){ return h.path; }),
+        histReason: hist.length ? hist[hist.length - 1].reason : ''
+      });
+    })()`));
+    ok("B17 档案保存走统一 WorldState 事务：发色/腰围写入并回显，旧身高字段不被覆盖，历史记录来源与原因",
+      wsSaved.color === "blue" && wsSaved.waist === 68 && wsSaved.height === heightBefore && wsSaved.uiColor === "blue" && wsSaved.uiWaist === "68" &&
+      wsSaved.histPaths.indexOf("player.appearance.hairColor") >= 0 && wsSaved.histPaths.indexOf("player.body.waist") >= 0 && wsSaved.histReason.indexOf("手动修改") >= 0,
+      JSON.stringify(wsSaved));
+
+    await evalJs(`(function(){
+      var waist = document.querySelector('#sheet-body [data-wfield="player.body.waist"]');
+      waist.value = '999';
+      document.getElementById('pf-save').click();
+      return true;
+    })()`);
+    await sleep(350);
+    const wsInvalid = JSON.parse(await evalJs(`(function(){
+      var WS = Game.WorldState, s = Game.State.get();
+      return JSON.stringify({
+        waist: WS.get("player.body.waist", { state: s }).value,
+        color: WS.get("player.appearance.hairColor", { state: s }).value,
+        stillOpen: document.getElementById('sheet-title').textContent === '我的档案'
+      });
+    })()`));
+    ok("B17 档案面板输入越界值（腰围 999）被拒绝，状态保持原值且面板不关闭", wsInvalid.waist === 68 && wsInvalid.color === "blue" && wsInvalid.stillOpen === true, JSON.stringify(wsInvalid));
+    await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+
+    // 剧情条件 + 节点效果在真实页面中运行
+    const storyRun = JSON.parse(await evalJs(`(function(){
+      var pack = {
+        schemaVersion: 1, packType: "story", packId: "smoke.state.pack", packName: "冒烟状态剧情", packVersion: "1.0.0", entryNodeId: "gate", variables: {},
+        nodes: [
+          { id: "gate", type: "text", body: "浏览器状态剧情正文", when: { path: "world.weather", op: "eq", value: "rainy" }, fallbackNodeId: "dry",
+            effects: [{ path: "story.flags.browser_gate", operation: "set", value: true }], nextNodeId: "end" },
+          { id: "dry", type: "text", body: "天气不配合", nextNodeId: "end" },
+          { id: "end", type: "end", title: "完" }
+        ]
+      };
+      return Game.StoryEngine.importPack(pack).then(function(imp){
+        if (!imp || !imp.ok) return JSON.stringify({ imp: imp });
+        var s = Game.State.get();
+        Game.StoryEngine.setEnabled("smoke.state.pack", true);
+        var st = Game.StoryEngine.start(s, "smoke.state.pack", { force: true });
+        var card = Game.StoryEngine.getCard(s).card;
+        Game.StoryUI.openLayer();
+        return JSON.stringify({
+          impOk: true, startOk: st.ok, nodeId: st.nodeId, flag: Game.WorldState.get("story.flags.browser_gate", { state: s }).value,
+          cardType: card && card.cardType, body: card && card.content && card.content.body,
+          hist: Game.WorldState.getHistory({ source: "story", path: "story.flags.browser_gate" }, s).length
+        });
+      });
+    })()`));
+    ok("B17 页面内运行剧情：节点 when 命中后执行节点 effects（story.flags.browser_gate=true）并生成带节点/剧情包信息的来源历史",
+      storyRun.impOk === true && storyRun.startOk === true && storyRun.nodeId === "gate" && storyRun.flag === true && storyRun.cardType === "text" &&
+      String(storyRun.body).indexOf("浏览器状态剧情正文") >= 0 && storyRun.hist >= 1, JSON.stringify(storyRun));
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"text\"]')", 4000, "B17 剧情卡片渲染");
+    ok("B17 剧情卡片显示命中条件节点的正文", await evalJs("document.getElementById('story-card-host').textContent.indexOf('浏览器状态剧情正文') >= 0"));
+    await evalJs("document.querySelector('#story-card-host [data-story-action=\"continue\"]').click(); true");
+    await waitFor("!!document.querySelector('#story-card-host [data-card-type=\"end\"]')", 4000, "B17 进入结束卡");
+    ok("B17 继续后进入结束卡并标记 ended", await evalJs("Game.State.get().story.active.status === 'ended' && Game.State.get().story.active.nodeId === 'end'"));
+    await evalJs("document.querySelector('#story-card-host [data-story-action=\"close\"]').click(); true");
+    await waitFor("document.getElementById('story-layer').classList.contains('hidden')", 4000, "B17 关闭剧情层");
+
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);
     await evalJs("(function(){ Game.State.get().day = 6; Game.State.save(); return Game.State.flush(); })()");

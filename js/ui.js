@@ -1807,7 +1807,50 @@ Game.UI = (function () {
     renderPromptsSheet(true);
   }
 
-  /* ---------- 我的档案：玩家数值库（可编辑，自动按 rules.playerStats 生成）+ 各角色关系数值 ---------- */
+  /* ---------- 我的档案：玩家数值库（旧 rules.playerStats 自动适配 + WorldState 新玩家字段）+ 各角色关系数值 ---------- */
+
+  function renderWorldProfileField(f, s) {
+    var raw = f.default;
+    if (window.Game && Game.WorldState) {
+      var g = Game.WorldState.get(f.id, { state: s });
+      if (g && g.ok) raw = g.value;
+    }
+    var label = esc(f.name || f.id);
+    var head = '<span class="pf-label">' + label + '</span><span class="pf-edit">';
+    var attrs = ' data-wfield="' + esc(f.id) + '" data-wtype="' + esc(f.type) + '" data-wlabel="' + label + '"';
+    if (f.type === "number" || f.type === "integer") {
+      var rangeTxt = (f.min != null || f.max != null)
+        ? '<span class="pf-range">' + (f.min != null ? f.min : "") + "–" + (f.max != null ? f.max : "") + '</span>' : "";
+      return '<label class="pf-row">' + head +
+        '<input class="field pf-input" type="number"' + attrs +
+        (f.min != null ? ' min="' + f.min + '"' : "") + (f.max != null ? ' max="' + f.max + '"' : "") +
+        ' step="' + (f.type === "integer" ? "1" : "any") + '" value="' + esc(String(raw == null ? 0 : raw)) + '">' +
+        (f.unit ? '<span class="pf-unit">' + esc(f.unit) + '</span>' : "") + rangeTxt + '</span></label>';
+    }
+    if (f.type === "boolean") {
+      return '<label class="pf-row">' + head +
+        '<input type="checkbox"' + attrs + (raw === true ? " checked" : "") + '></span></label>';
+    }
+    if (f.type === "enum") {
+      var opts = (f.options || []).map(function (o) {
+        var text = (f.optionLabels && f.optionLabels[o]) || String(o);
+        return '<option value="' + esc(String(o)) + '"' + (o === raw ? " selected" : "") + '>' + esc(text) + '</option>';
+      }).join("");
+      return '<label class="pf-row">' + head + '<select class="field pf-input"' + attrs + '>' + opts + '</select></span></label>';
+    }
+    if (f.type === "date" || f.type === "time") {
+      return '<label class="pf-row">' + head + '<input class="field pf-input" type="' + f.type + '"' + attrs +
+        ' value="' + esc(String(raw == null ? "" : raw)) + '"></span></label>';
+    }
+    if (f.type === "array") {
+      var arrVal = Array.isArray(raw) ? raw.join("、") : String(raw == null ? "" : raw);
+      return '<label class="pf-row">' + head + '<input class="field pf-input pf-text" type="text"' + attrs +
+        (f.itemType ? ' data-witemtype="' + esc(f.itemType) + '"' : '') +
+        ' value="' + esc(arrVal) + '" placeholder="用顿号或逗号分隔"></span></label>';
+    }
+    return '<label class="pf-row">' + head + '<input class="field pf-input pf-text" type="text"' + attrs +
+      ' value="' + esc(String(raw == null ? "" : raw)) + '"></span></label>';
+  }
 
   function openProfile() {
     var s = Game.State.get();
@@ -1817,14 +1860,37 @@ Game.UI = (function () {
 
     // 按 group 分组（没有 group 就归到「其他」），保持 rules 里的声明顺序
     var groups = [], gIndex = {};
+    function groupOfName(g) {
+      if (!(g in gIndex)) { gIndex[g] = groups.length; groups.push({ name: g, items: [] }); }
+      return groups[gIndex[g]];
+    }
     pKeys.forEach(function (k) {
       var g = pDefs[k].group || "其他";
-      if (!(g in gIndex)) { gIndex[g] = groups.length; groups.push({ name: g, keys: [] }); }
-      groups[gIndex[g]].keys.push(k);
+      groupOfName(g).items.push({ kind: "legacy", key: k });
     });
 
+    // WorldState 里声明的玩家字段（例如外观/身体），只要能在档案中编辑就自动出现
+    var WS = (window.Game && Game.WorldState) ? Game.WorldState : null;
+    var wsFields = [];
+    if (WS && WS.listFields) {
+      var catLabel = { appearance: "外观", body: "身体", player: "玩家", outfit: "外观" };
+      var editableTypes = ["number", "integer", "boolean", "enum", "string", "date", "time", "array"];
+      wsFields = (WS.listFields({ scope: "player" }) || []).filter(function (f) {
+        if (!f.storage || f.storage.type !== "worldValue") return false;
+        if (f.readOnly || f.protected || f.virtual) return false;
+        if (editableTypes.indexOf(f.type) < 0) return false;
+        if (Array.isArray(f.writeRoles) && f.writeRoles.indexOf("system") < 0) return false;
+        return true;
+      });
+      wsFields.forEach(function (f) {
+        groupOfName(catLabel[f.category] || f.category || "其他").items.push({ kind: "world", field: f });
+      });
+    }
+
     var playerHtml = groups.map(function (g) {
-      var rows = g.keys.map(function (k) {
+      var rows = g.items.map(function (item) {
+        if (item.kind === "world") return renderWorldProfileField(item.field, s);
+        var k = item.key;
         var def = pDefs[k];
         var type = def.type || "number";
         var raw = s.playerStats ? s.playerStats[k] : undefined;
@@ -1869,7 +1935,8 @@ Game.UI = (function () {
     var html = [
       '<div class="hint-box">玩家数值和角色数值是分开的两套：上面的「你的数值」只有你一份，可以在这里直接改；' +
       '下面每个角色各自有自己的好感 / 信任，由剧情和事件增减，互不影响。' +
-      '以后新增玩家数值字段，写进 rules.js 的 playerStats 就会自动出现在这里。</div>',
+      '旧的玩家数值字段写在 rules.js 的 playerStats 里；新增玩家属性（如发型、发色）写在 data/world-fields.js 的 worldFields 里，' +
+      '会自动出现在这里并可保存。</div>',
       '<div class="sec"><h4>玩家数值</h4></div>',
       playerHtml,
       '<div class="btn-row"><button id="pf-save" class="primary">保存玩家数值</button></div>',
@@ -1891,15 +1958,24 @@ Game.UI = (function () {
           toast(statName(key) + " 要填数字");
           return;
         }
-        pending.push({ key: key, val: val });
+        pending.push({ key: key, value: val });
       }
-      var bad = null;
-      pending.forEach(function (it) {
-        if (bad) return;
-        var r = Game.State.setPlayerStat(it.key, it.val, "手动修改");
-        if (!r.ok) bad = r.reason;
-      });
-      if (bad) { toast(bad); return; }
+      var wsInputs = els.sheetBody.querySelectorAll("[data-wfield]");
+      for (var wi = 0; wi < wsInputs.length; wi++) {
+        var wel = wsInputs[wi];
+        var fid = wel.getAttribute("data-wfield");
+        var wtype = wel.getAttribute("data-wtype");
+        var wlabel = wel.getAttribute("data-wlabel") || fid;
+        var wval;
+        if (wtype === "boolean") wval = !!wel.checked;
+        else if (wtype === "number" || wtype === "integer") {
+          if (String(wel.value).trim() === "" || !isFinite(Number(wel.value))) { toast(wlabel + " 要填数字"); return; }
+          wval = Number(wel.value);
+        } else wval = wel.value;
+        pending.push({ fieldId: fid, value: wval });
+      }
+      var result = Game.State.setPlayerStatsBatch(pending, "手动修改");
+      if (!result.ok) { toast(result.reason || "保存失败"); return; }
       Game.State.save();
       toast("玩家数值已保存");
       render();

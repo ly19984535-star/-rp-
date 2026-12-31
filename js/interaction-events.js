@@ -97,6 +97,41 @@ Game.InteractionEvents = (function () {
     return { minTurns: minT, maxTurns: maxT, preferredActionRate: clamp(pref, 0, CONFIG.maxActionRate) };
   }
 
+  function normalizeStateConditions(raw, issues, id) {
+    if (raw == null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      issues.push("互动事件 " + id + " 的 stateConditions 不是对象，已忽略");
+      return null;
+    }
+    var out = {};
+    ["require", "exclude"].forEach(function (k) {
+      if (raw[k] == null) return;
+      if (!Array.isArray(raw[k])) { issues.push("互动事件 " + id + " 的 stateConditions." + k + " 不是数组，已忽略"); return; }
+      if (raw[k].length) out[k] = raw[k].map(function (c) { return JSON.parse(JSON.stringify(c)); });
+    });
+    return (out.require || out.exclude) ? out : null;
+  }
+
+  function normalizeScoreFields(raw, issues, id) {
+    if (raw == null) return [];
+    if (!Array.isArray(raw)) { issues.push("互动事件 " + id + " 的 scoreFields 不是数组，已忽略"); return []; }
+    var out = [];
+    raw.forEach(function (sf) {
+      if (!sf || typeof sf !== "object" || Array.isArray(sf) || typeof sf.path !== "string" || !sf.path.trim()) {
+        issues.push("互动事件 " + id + " 的 scoreFields 含非法项，已忽略");
+        return;
+      }
+      var w = finiteNum(sf.weight, NaN);
+      if (!isFinite(w) || w <= 0) { issues.push("互动事件 " + id + " 的 scoreFields.weight 非法，已忽略：" + sf.path); return; }
+      var item = { path: sf.path.trim(), weight: w };
+      if (sf.match !== undefined) item.match = sf.match;
+      if (sf.min != null && isFinite(Number(sf.min))) item.min = Number(sf.min);
+      if (sf.max != null && isFinite(Number(sf.max))) item.max = Number(sf.max);
+      out.push(item);
+    });
+    return out;
+  }
+
   function normalizeDef(raw, issues, seen) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       issues.push("互动事件定义不是对象，已跳过");
@@ -128,6 +163,15 @@ Game.InteractionEvents = (function () {
     naturalChance = clamp01(naturalChance, CONFIG.naturalEndChance);
 
     var cd = (raw.cooldown && typeof raw.cooldown === "object") ? raw.cooldown : {};
+    var stateConditions = normalizeStateConditions(raw.stateConditions, issues, id);
+    var scoreFields = normalizeScoreFields(raw.scoreFields, issues, id);
+    var rawScoring = raw.scoring;
+    if (scoreFields.length) {
+      rawScoring = (rawScoring && typeof rawScoring === "object" && !Array.isArray(rawScoring)) ? Object.assign({}, rawScoring) : {};
+      rawScoring.weights = (rawScoring.weights && typeof rawScoring.weights === "object" && !Array.isArray(rawScoring.weights))
+        ? Object.assign({}, rawScoring.weights) : Object.assign({}, DEFAULT_SCORING.weights);
+      if (rawScoring.weights.stateFit == null) rawScoring.weights.stateFit = 0.15;
+    }
 
     return {
       id: id,
@@ -143,7 +187,9 @@ Game.InteractionEvents = (function () {
         requiredFlags: uniqStr(el.requiredFlags),
         forbiddenFlags: uniqStr(el.forbiddenFlags)
       },
-      scoring: PE.normalizeScoreConfig(raw.scoring, DEFAULT_SCORING, issues, "互动事件 " + id),
+      scoring: PE.normalizeScoreConfig(rawScoring, DEFAULT_SCORING, issues, "互动事件 " + id),
+      stateConditions: stateConditions,
+      scoreFields: scoreFields,
       duration: normalizeDuration(raw.duration, issues, id),
       background: str(raw.background).trim(),
       theme: uniqStr(raw.theme),
@@ -438,10 +484,19 @@ Game.InteractionEvents = (function () {
   /* ---------- 硬性准入 / 特征 ---------- */
 
   function statsOf(s, cid) {
-    var st = (s && s.charStats && s.charStats[cid]) || {};
+    function rel(key) {
+      if (Game.WorldState && Game.WorldState.get) {
+        try {
+          var res = Game.WorldState.get("relationship[" + cid + "]." + key, { state: s });
+          if (res && res.ok) return res.exists ? res.value : 0;
+        } catch (e) { /* 回退旧读取 */ }
+      }
+      var st = (s && s.charStats && s.charStats[cid]) || {};
+      return st[key] == null ? 0 : st[key];
+    }
     return {
-      affection: clamp(finiteNum(st.affection, 0), 0, 100),
-      trust: clamp(finiteNum(st.trust, 0), 0, 100)
+      affection: clamp(finiteNum(rel("affection"), 0), 0, 100),
+      trust: clamp(finiteNum(rel("trust"), 0), 0, 100)
     };
   }
 
@@ -607,6 +662,35 @@ Game.InteractionEvents = (function () {
     return { penalty: clamp(penalty, 0, 55), recentCategory: count };
   }
 
+  function describeStateCond(c) {
+    if (!c || typeof c !== "object") return String(c);
+    if (Array.isArray(c.all)) return "all(" + c.all.map(describeStateCond).join(" 且 ") + ")";
+    if (Array.isArray(c.any)) return "any(" + c.any.map(describeStateCond).join(" 或 ") + ")";
+    if (c.not) return "not(" + describeStateCond(c.not) + ")";
+    var val = c.value === undefined ? "" : " " + JSON.stringify(c.value);
+    return String(c.path || "") + " " + String(c.op || "") + val;
+  }
+
+  function addStateConditionReasons(s, def, focus, reasons) {
+    var sc = def.stateConditions;
+    if (!sc) return;
+    if (!Game.WorldState || !Game.WorldState.evaluateCondition) {
+      reasons.push("世界状态模块未加载，无法判断状态条件");
+      return;
+    }
+    var ctx = { state: s, characterId: focus ? focus.cid : null, focusCharId: focus ? focus.cid : null };
+    (sc.require || []).forEach(function (cond) {
+      var r = Game.WorldState.evaluateCondition(cond, ctx);
+      if (!r.ok) reasons.push("状态条件出错：" + ((r.error && r.error.message) || (r.errors && r.errors[0]) || "未知错误"));
+      else if (!r.value) reasons.push("状态条件不满足：" + describeStateCond(cond));
+    });
+    (sc.exclude || []).forEach(function (cond) {
+      var r = Game.WorldState.evaluateCondition(cond, ctx);
+      if (!r.ok) reasons.push("状态条件出错：" + ((r.error && r.error.message) || (r.errors && r.errors[0]) || "未知错误"));
+      else if (r.value) reasons.push("命中排除状态条件：" + describeStateCond(cond));
+    });
+  }
+
   /* 评估全部事件；trace 含所有事件的准入/评分/重复惩罚/最终权重。 */
   function evaluate(s, opts) {
     opts = opts || {};
@@ -630,6 +714,7 @@ Game.InteractionEvents = (function () {
       if (def.eligible.requiresPresent && !focus) reasons.push("没有满足条件的在场参与者");
       arr(def.eligible.requiredFlags).forEach(function (f) { if (!s.flags || !s.flags[f]) reasons.push("缺少标记：" + f); });
       arr(def.eligible.forbiddenFlags).forEach(function (f) { if (s.flags && s.flags[f]) reasons.push("存在禁止标记：" + f); });
+      addStateConditionReasons(s, def, focus, reasons);
       if (s.activeInteraction && s.activeInteraction.status === "active" && !opts.ignoreActive) reasons.push("当前已有互动事件，暂不抽取");
       if (s.active && s.active.length) reasons.push("当前有固定剧情事件，暂不抽取互动事件");
       if (s.queue && s.queue.length) reasons.push("本时段还排着固定剧情事件，暂不抽取互动事件");
@@ -645,6 +730,24 @@ Game.InteractionEvents = (function () {
         scheduleFit: scheduleFeature(s, def, focus, presentIds),
         freshness: freshnessFeature(st, def, turn)
       };
+      var stateFitDetails = null;
+      if (def.scoreFields && def.scoreFields.length) {
+        if (Game.WorldState && Game.WorldState.computeScoreFields) {
+          var sf = Game.WorldState.computeScoreFields(def.scoreFields, {
+            state: s, kind: "event", characterId: focus ? focus.cid : null, focusCharId: focus ? focus.cid : null
+          });
+          if (!sf.ok) {
+            sf.errors.forEach(function (msg) { reasons.push("评分参考字段：" + msg); });
+            features.stateFit = 0;
+          } else {
+            features.stateFit = clamp01(sf.score, 0);
+            stateFitDetails = sf.details;
+          }
+        } else {
+          reasons.push("世界状态模块未加载，无法计算评分参考字段");
+          features.stateFit = 0;
+        }
+      }
       var focusProfile = null, focusAffinity = null;
       if (focus && Game.CharacterContext && def.characterAffinity && Object.keys(def.characterAffinity).length) {
         try {
@@ -673,6 +776,7 @@ Game.InteractionEvents = (function () {
         participantIds: focus ? focus.allowed.slice() : [],
         focusProfile: focusProfile,
         focusAffinity: focusAffinity,
+        stateFitDetails: stateFitDetails,
         packId: def.packId || null,
         selected: false
       };

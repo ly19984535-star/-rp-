@@ -35,6 +35,7 @@ const ROOT = path.join(__dirname, "..");
 
 const LOAD_FILES = [
   "data/rules.js",
+  "data/world-fields.js",
   "data/prompts.js",
   "data/render-rules.js",
   "data/places.js",
@@ -47,6 +48,7 @@ const LOAD_FILES = [
   "js/store.js",
   "js/ccard.js",
   "js/presentation.js",
+  "js/world-state.js",
   "js/state.js",
   "js/media-store.js",
   "js/story-engine.js",
@@ -5042,6 +5044,1214 @@ async function main() {
     assert.strictEqual(res.nodeId, "fallback", "无条件满足时走 nextNodeId 兜底");
     assert.strictEqual(SE.evalCondition({ var: "b", exists: true }, { b: null }), false, "null 视为不存在");
     await ST.flush();
+  });
+
+  /* ---------- T48 世界状态字段注册与类型系统 ---------- */
+  await test("T48 世界状态字段系统：9 类字段默认值/边界校验/未知字段不静默，旧字段仍唯一权威且支持别名", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    assert.strictEqual(WS.VERSION, 1);
+    assert.deepStrictEqual(J(WS.getRegistryIssues()), [], "内置字段定义不应有注册问题");
+    assert.ok(WS.hasField("world.day") && WS.hasField("world.time") && WS.hasField("world.place"));
+    assert.ok(WS.hasField("story.flags") && WS.hasField("player.outfit") && WS.hasField("player.outfit.legacyText"));
+    assert.ok(WS.hasField("player.appearance.hairStyle") && WS.hasField("player.appearance.hairColor") && WS.hasField("player.appearance.eyeColor"));
+    assert.ok(WS.hasField("player.body.bust") && WS.hasField("player.body.waist") && WS.hasField("player.body.hips"));
+    assert.ok(WS.hasField("player.name") && WS.hasField("player.stamina") && WS.hasField("relationship.affection") && WS.hasField("relationship.trust"));
+
+    // 虚拟字段/派生字段读取
+    assert.strictEqual(WS.get("world.day", { state: s }).value, 1);
+    assert.strictEqual(WS.get("world.slot", { state: s }).value, "morning");
+    assert.strictEqual(WS.get("world.time", { state: s }).value, "08:10");
+    assert.strictEqual(WS.get("world.place", { state: s }).value, s.place);
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "unknown");
+    assert.strictEqual(WS.get("world.season", { state: s }).value, "unknown");
+    assert.strictEqual(WS.get("player.appearance.hairStyle", { state: s }).value, "long_hair");
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "black");
+    assert.strictEqual(WS.get("player.appearance.eyeColor", { state: s }).value, "brown");
+    assert.strictEqual(WS.get("player.body.bust", { state: s }).value, 85);
+    assert.strictEqual(WS.get("player.body.waist", { state: s }).value, 65);
+    assert.strictEqual(WS.get("player.body.hips", { state: s }).value, 90);
+    assert.strictEqual(WS.get("player.outfit.legacyText", { state: s }).value, "浅灰卫衣、深色长裤、旧帆布鞋");
+
+    // 注册 9 种类型的测试字段
+    const reg = WS.registerFields([
+      { id: "world.testMood", name: "测试心情", scope: "world", type: "enum", default: "calm", options: ["calm", "tense"], optionLabels: { calm: "平静", tense: "紧张" }, writeRoles: ["system", "story"] },
+      { id: "world.testScore", name: "测试分数", scope: "world", type: "number", default: 5, min: 0, max: 10, writeRoles: ["system", "story"] },
+      { id: "world.testCount", name: "测试计数", scope: "world", type: "integer", default: 2, min: 0, max: 5, writeRoles: ["system", "story"] },
+      { id: "world.testFlag", name: "测试开关", scope: "world", type: "boolean", default: false, writeRoles: ["system"] },
+      { id: "world.testText", name: "测试文本", scope: "world", type: "string", default: "hi", maxLength: 5, writeRoles: ["system"] },
+      { id: "world.testDay", name: "测试日期", scope: "world", type: "date", default: "2026-01-01", writeRoles: ["system"] },
+      { id: "world.testClock", name: "测试时刻", scope: "world", type: "time", default: "08:00", writeRoles: ["system"] },
+      { id: "world.testList", name: "测试列表", scope: "world", type: "array", default: ["a"], itemType: "enum", itemOptions: ["a", "b", "c"], maxItems: 3, writeRoles: ["system"] },
+      { id: "world.testMeta", name: "测试对象", scope: "world", type: "object", default: { x: 1 }, writeRoles: ["system"] }
+    ]);
+    assert.strictEqual(reg.ok, true, JSON.stringify(reg.results.filter((x) => !x.ok)));
+    assert.strictEqual(WS.get("world.testMood", { state: s }).value, "calm");
+    assert.strictEqual(WS.get("world.testScore", { state: s }).value, 5);
+    assert.strictEqual(WS.get("world.testCount", { state: s }).value, 2);
+    assert.strictEqual(WS.get("world.testFlag", { state: s }).value, false);
+    assert.strictEqual(WS.get("world.testText", { state: s }).value, "hi");
+    assert.strictEqual(WS.get("world.testDay", { state: s }).value, "2026-01-01");
+    assert.strictEqual(WS.get("world.testClock", { state: s }).value, "08:00");
+    assert.deepStrictEqual(J(WS.get("world.testList", { state: s }).value), ["a"]);
+    assert.deepStrictEqual(J(WS.get("world.testMeta", { state: s }).value), { x: 1 });
+    assert.strictEqual(s.playerStats.testMood, undefined, "新字段不应被复制进旧 playerStats");
+
+    // 注册校验
+    assert.strictEqual(WS.registerField({ id: "world.testMood", type: "string" }).error.code, "DUPLICATE_FIELD");
+    assert.strictEqual(WS.registerField({ id: "world.badEnum", type: "enum", default: "x" }).error.code, "INVALID_FIELD");
+    assert.strictEqual(WS.registerField({ id: "bad id", type: "string" }).error.code, "INVALID_FIELD");
+    assert.strictEqual(WS.registerField({ id: "world.testMood", type: "string" }).error.code, "DUPLICATE_FIELD");
+    const clash = WS.registerField({ id: "world.testClash", type: "string", pathTemplate: "world.testMood" });
+    assert.strictEqual(clash.error.code, "PATH_CONFLICT", "自定义 pathTemplate 与已有字段冲突应拒绝");
+
+    // 数值/整数/枚举/字符串/日期/时间/列表/布尔 边界
+    let r = WS.set("player.stamina", 150, { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.error.code, "OUT_OF_RANGE");
+    assert.strictEqual(s.playerStats.stamina, 80, "越界必须拒绝，不能静默夹取");
+    assert.strictEqual(WS.set("world.testScore", -0.1, { state: s, source: "system", save: false }).error.code, "OUT_OF_RANGE");
+    assert.strictEqual(WS.set("world.testCount", 6, { state: s, source: "system", save: false }).error.code, "OUT_OF_RANGE");
+    assert.strictEqual(WS.set("world.testCount", 2.5, { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testMood", "angry", { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testText", "123456", { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testDay", "2026-02-30", { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testDay", "2027-02-29", { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testDay", "2028-02-29", { state: s, source: "system", save: false }).ok, true, "合法闰日应通过");
+    assert.strictEqual(WS.set("world.testClock", "25:00", { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testClock", "23:59", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("world.testList", ["a", "x"], { state: s, source: "system", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.set("world.testList", ["a", "b", "c", "a"], { state: s, source: "system", save: false }).error.code, "LIMIT_EXCEEDED");
+    assert.strictEqual(WS.set("world.testFlag", true, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.add("world.testFlag", 1, { state: s, source: "system", save: false }).error.code, "UNKNOWN_OPERATION");
+    assert.strictEqual(WS.add("world.testMeta", 1, { state: s, source: "system", save: false }).error.code, "UNKNOWN_OPERATION");
+    assert.strictEqual(WS.set("world.testMeta", { x: [1, { y: "z" }] }, { state: s, source: "system", save: false }).ok, true);
+
+    // 列表/数值的 add/remove 及事务回滚
+    assert.strictEqual(WS.add("world.testList", "b", { state: s, source: "system", save: false }).ok, true);
+    assert.deepStrictEqual(J(WS.get("world.testList", { state: s }).value), ["a", "b"]);
+    assert.strictEqual(WS.add("world.testList", "x", { state: s, source: "system", save: false }).error.code, "TYPE_MISMATCH");
+    assert.strictEqual(WS.add("world.testList", "c", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.add("world.testList", "a", { state: s, source: "system", save: false }).error.code, "LIMIT_EXCEEDED");
+    assert.deepStrictEqual(J(WS.get("world.testList", { state: s }).value), ["a", "b", "c"], "失败的 add 不能改动原列表");
+    assert.strictEqual(WS.remove("world.testList", "b", { state: s, source: "system", save: false }).ok, true);
+    assert.deepStrictEqual(J(WS.get("world.testList", { state: s }).value), ["a", "c"]);
+    const removeMissing = WS.remove("world.testList", "zzz", { state: s, source: "system", save: false });
+    assert.strictEqual(removeMissing.ok, true);
+    assert.strictEqual(removeMissing.applied.length, 0, "移除不存在的项不产生变更");
+    assert.strictEqual(WS.add("world.testScore", 3, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.get("world.testScore", { state: s }).value, 8);
+    const overAdd = WS.add("world.testScore", 5, { state: s, source: "system", save: false });
+    assert.strictEqual(overAdd.error.code, "OUT_OF_RANGE");
+    assert.strictEqual(WS.get("world.testScore", { state: s }).value, 8, "越界 add 应回滚");
+    assert.strictEqual(WS.remove("world.testScore", 3, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.get("world.testScore", { state: s }).value, 5);
+    assert.strictEqual(WS.remove("world.testCount", 2, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.get("world.testCount", { state: s }).value, 0);
+
+    // 旧字段仍以旧位置为唯一权威；别名映射到同一字段，不复制第二份权威值
+    s.playerStats.height = 178;
+    assert.strictEqual(WS.get("player.height", { state: s }).value, 178);
+    assert.strictEqual(WS.get("player.body.height", { state: s }).value, 178, "别名应读取同一旧字段");
+    assert.strictEqual(WS.set("player.body.height", 180, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.playerStats.height, 180, "别名写入必须落到旧权威位置");
+    assert.ok(!("player.height" in s.worldState.values) && !("player.body.height" in s.worldState.values), "旧字段不复制到 worldState.values");
+    assert.strictEqual(WS.set("player.name", "阿青", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.playerStats.name, "阿青");
+    assert.strictEqual(WS.get("relationship[colleague].affinity", { state: s }).value, s.charStats.colleague.affection, "affinity 应映射到 affection");
+    assert.strictEqual(WS.set("relationship[colleague].affinity", 44, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.charStats.colleague.affection, 44);
+    assert.ok(!s.worldState.characters || !s.worldState.characters.colleague || !("relationship.affection" in s.worldState.characters.colleague), "关系旧字段不复制到 worldState.characters");
+
+    assert.strictEqual(WS.set("world.day", 2, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.day, 2);
+    assert.strictEqual(s.worldState.values["world.day"], undefined, "核心时间不重复存到 worldState.values");
+    assert.strictEqual(WS.set("world.slot", "noon", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.slotIndex, 1);
+    assert.strictEqual(WS.get("world.time", { state: s }).value, "13:40", "world.time 由时段派生");
+    assert.strictEqual(WS.set("world.time", "09:00", { state: s, source: "system", save: false }).error.code, "READ_ONLY_FIELD");
+    assert.strictEqual(WS.set("world.place", "cafe", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(s.place, "cafe");
+
+    const noField = WS.get("world.noSuchField", { state: s });
+    assert.strictEqual(noField.ok, false);
+    assert.strictEqual(noField.error.code, "UNKNOWN_FIELD", "未知字段必须明确报错，不能返回 undefined 冒充成功");
+    assert.strictEqual(WS.set("world.noSuchField", 1, { state: s, source: "system", save: false }).error.code, "UNKNOWN_FIELD");
+    assert.strictEqual(WS.get("relationship[ghost].affection", { state: s }).error.code, "UNKNOWN_CHARACTER");
+    const outfitVirtual = WS.get("player.outfit", { state: s });
+    assert.strictEqual(outfitVirtual.ok, true);
+    assert.ok(outfitVirtual.value && outfitVirtual.value.slots && outfitVirtual.value.items);
+  });
+
+  /* ---------- T49 权限/只读/模型建议 ---------- */
+  await test("T49 世界状态权限：未知来源/越权/只读/模型直写全部拒绝，模型只能对白名单字段提交不落盘建议", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    WS.registerField({
+      id: "world.testSuggestion", name: "模型建议字段", scope: "world", type: "string", default: "none",
+      writeRoles: ["system", "story"], modelReadable: true, modelSuggestable: true
+    });
+
+    let r = WS.applyEffects([{ path: "world.weather", operation: "set", value: "rainy" }], { state: s, source: "model", save: false });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.error.code, "MODEL_WRITE_FORBIDDEN");
+    r = WS.set("world.day", 3, { state: s, source: "story", save: false });
+    assert.strictEqual(r.error.code, "FORBIDDEN_ROLE", "剧情不能修改受保护的世界天数");
+    r = WS.set("world.day", 3, { state: s, source: "event", save: false });
+    assert.strictEqual(r.error.code, "FORBIDDEN_ROLE");
+    r = WS.set("world.weather", "rainy", { state: s, source: "scheduler", save: false });
+    assert.strictEqual(r.error.code, "FORBIDDEN_ROLE", "调度器只能写时间/地点等系统字段，不能写未授权天气");
+    r = WS.set("world.time", "09:00", { state: s, source: "system", save: false });
+    assert.strictEqual(r.error.code, "READ_ONLY_FIELD");
+    r = WS.set("world.weather", "rainy", { state: s, source: "alien", save: false });
+    assert.strictEqual(r.error.code, "UNKNOWN_ROLE");
+    r = WS.set("story.flags.x", true, { state: s, source: "model", save: false });
+    assert.strictEqual(r.error.code, "MODEL_WRITE_FORBIDDEN");
+
+    // 未声明 modelSuggestable 的字段不能提交模型建议
+    r = WS.proposeChanges([{ path: "player.appearance.hairColor", operation: "set", value: "silver" }], { state: s });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.applied, false);
+    assert.ok(r.errors.some((x) => x.includes("不允许模型提出修改建议")), "应明确说明字段未开放模型建议");
+
+    // 白名单字段：建议只返回 proposal/preview，不改正式状态、历史、不保存
+    const saveBefore = WS.getHistory({ all: true }, s).length;
+    r = WS.proposeChanges([{ path: "world.testSuggestion", operation: "set", value: "from_model" }], { state: s, reason: "模型想法" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.applied, false);
+    assert.strictEqual(r.proposal[0].value, "from_model");
+    assert.strictEqual(r.preview[0].before, "none");
+    assert.strictEqual(r.preview[0].after, "from_model");
+    assert.strictEqual(WS.get("world.testSuggestion", { state: s }).value, "none", "模型建议不能直接落正式状态");
+    assert.strictEqual(WS.getHistory({ all: true }, s).length, saveBefore, "模型建议不能写历史");
+    // 建议超出范围也要拒绝
+    r = WS.proposeChanges([{ path: "world.testSuggestion", operation: "set", value: 123 }], { state: s });
+    assert.strictEqual(r.ok, false, "类型不符的模型建议不能通过");
+    // 正式来源仍可写入
+    assert.strictEqual(WS.set("world.testSuggestion", "approved", { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.get("world.testSuggestion", { state: s }).value, "approved");
+
+    // 基础错误码
+    assert.strictEqual(WS.applyEffects("bad", { state: s, source: "system" }).error.code, "INVALID_EFFECTS");
+    assert.strictEqual(WS.applyEffects([{ path: "world.weather", operation: "set" }], { state: s, source: "system", save: false }).error.code, "MISSING_VALUE");
+    assert.strictEqual(WS.applyEffects([{ path: "world.weather", operation: "explode" }], { state: s, source: "system", save: false }).error.code, "UNKNOWN_OPERATION");
+    assert.strictEqual(WS.applyEffects(new Array(65).fill(0).map(() => ({ path: "world.weather", operation: "set", value: "sunny" })), { state: s, source: "system", save: false }).error.code, "LIMIT_EXCEEDED");
+  });
+
+  /* ---------- T50 事务/回滚/保存次数/历史/dryRun/历史上限 ---------- */
+  await test("T50 世界状态事务：批量成功只保存一次、失败整批回滚、dryRun 不落盘、历史可筛选且上限 500", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    s.charStats.colleague.affection = 50;
+    const origSave = ST.save;
+    let saveCalls = 0;
+    ST.save = function () { saveCalls += 1; return origSave.apply(ST, arguments); };
+
+    let r = WS.applyEffects([
+      { path: "world.weather", op: "set", value: "rainy" },
+      { path: "relationship[colleague].affection", operation: "add", value: 5 }
+    ], { state: s, source: "event", sourceId: "evt-1", reason: "测试事务" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.applied.length, 2);
+    assert.strictEqual(r.historyEntries, 2);
+    assert.strictEqual(saveCalls, 1, "一次事务只触发一次保存");
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "rainy");
+    assert.strictEqual(WS.get("relationship[colleague].affection", { state: s }).value, 55);
+
+    // 失败回滚：第一条成功、第二条越界、第三条不执行
+    const histBefore = WS.getHistory({ all: true }, s).length;
+    const stamBefore = s.playerStats.stamina;
+    r = WS.applyEffects([
+      { path: "world.weather", operation: "set", value: "sunny" },
+      { path: "player.stamina", operation: "set", value: 999 },
+      { path: "world.season", operation: "set", value: "winter" }
+    ], { state: s, source: "story", reason: "失败事务" });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.error.code, "OUT_OF_RANGE");
+    assert.strictEqual(r.error.index, 1, "错误应定位到出错的效果序号");
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "rainy", "失败后第一条改动必须回滚");
+    assert.strictEqual(WS.get("world.season", { state: s }).value, "unknown", "失败后后续条目不执行");
+    assert.strictEqual(s.playerStats.stamina, stamBefore);
+    assert.strictEqual(WS.getHistory({ all: true }, s).length, histBefore, "失败事务不能写历史");
+    assert.strictEqual(saveCalls, 1, "失败事务不能触发保存");
+
+    // dryRun：返回预览但不改状态/历史/保存
+    r = WS.applyEffects([
+      { path: "world.weather", operation: "set", value: "sunny" },
+      { path: "relationship[colleague].affection", operation: "add", value: 10 }
+    ], { state: s, source: "story", dryRun: true });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.dryRun, true);
+    assert.strictEqual(r.applied.length, 2);
+    assert.strictEqual(r.applied[1].before, 55);
+    assert.strictEqual(r.applied[1].after, 65);
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "rainy");
+    assert.strictEqual(WS.get("relationship[colleague].affection", { state: s }).value, 55);
+    assert.strictEqual(WS.getHistory({ all: true }, s).length, histBefore);
+    assert.strictEqual(saveCalls, 1, "dryRun 不能触发保存");
+
+    // 历史筛选与字段
+    const allHist = WS.getHistory({ all: true }, s);
+    assert.strictEqual(allHist.length, 2);
+    const affHist = WS.getHistory({ path: "relationship[colleague].affection" }, s);
+    assert.strictEqual(affHist.length, 1);
+    assert.strictEqual(affHist[0].source, "event");
+    assert.strictEqual(affHist[0].sourceId, "evt-1");
+    assert.strictEqual(affHist[0].reason, "测试事务");
+    assert.strictEqual(affHist[0].fieldId, "relationship.affection");
+    assert.strictEqual(affHist[0].characterId, "colleague");
+    assert.strictEqual(affHist[0].before, 50);
+    assert.strictEqual(affHist[0].after, 55);
+    assert.strictEqual(affHist[0].operation, "add");
+    assert.deepStrictEqual(J(WS.getHistory({ source: "event" }, s).map((h) => h.path)).sort(), ["relationship[colleague].affection", "world.weather"]);
+    assert.strictEqual(WS.getHistory({ sinceSeq: 1 }, s).length, 1);
+    assert.strictEqual(WS.getHistory({ sinceSeq: 1 }, s)[0].seq, 2);
+    assert.strictEqual(WS.getHistory({ limit: 1 }, s).length, 1);
+    assert.strictEqual(WS.getHistory({ limit: 1 }, s)[0].path, "relationship[colleague].affection");
+    assert.strictEqual(WS.getHistory({ operation: "add" }, s).length, 1);
+
+    // 历史环形上限 500
+    WS.registerField({ id: "world.testSeq", scope: "world", type: "integer", default: 0, min: 0, max: 100000, writeRoles: ["system"] });
+    for (let i = 1; i <= 505; i++) {
+      r = WS.applyEffects([{ path: "world.testSeq", operation: "set", value: i }], { state: s, source: "system", save: false });
+      assert.strictEqual(r.ok, true);
+    }
+    const histAll = WS.getHistory({ all: true }, s);
+    assert.strictEqual(histAll.length, 500, "历史最多保留 500 条");
+    assert.strictEqual(histAll[histAll.length - 1].seq, 2 + 505);
+    assert.strictEqual(histAll[0].seq, histAll[histAll.length - 1].seq - 499);
+    ST.save = origSave;
+    await ST.flush();
+  });
+
+  /* ---------- T51 旧档迁移/幂等/持久化/重开 ---------- */
+  await test("T51 存档与迁移：旧档自动补 worldState 默认值、旧字段保留、规范化幂等、读档保留、重开清进度但字段定义仍在", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    let s = ST.get();
+    assert.strictEqual(s.version, 6, "存档主版本保持 6");
+    assert.strictEqual(s.worldState.version, 1, "worldState 使用独立版本号");
+
+    // 写入一组状态并真实保存/读档
+    assert.strictEqual(WS.set("world.weather", "rainy", { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.set("world.season", "autumn", { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.set("player.appearance.hairColor", "silver", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.met_lin", true, { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.set("relationship[colleague].trust", 61, { state: s, source: "event", save: false }).ok, true);
+    assert.strictEqual(WS.defineOutfitItem({ id: "raincoat", name: "透明雨衣", slot: "outerwear", type: "outerwear" }, { state: s, save: false }).ok, true);
+    assert.strictEqual(WS.equipItem("raincoat", { state: s, source: "system", save: false }).ok, true);
+    ST.save();
+    await ST.flush();
+
+    const savedRaw = JSON.stringify(ST.exportObject());
+    const env2 = createEnv();
+    env2.ls.setItem("textgame.save.v2", savedRaw);
+    await env2.G.State.load();
+    const s2 = env2.G.State.get();
+    assert.strictEqual(s2.worldState.version, 1);
+    assert.strictEqual(env2.G.WorldState.get("world.weather", { state: s2 }).value, "rainy");
+    assert.strictEqual(env2.G.WorldState.get("world.season", { state: s2 }).value, "autumn");
+    assert.strictEqual(env2.G.WorldState.get("player.appearance.hairColor", { state: s2 }).value, "silver");
+    assert.strictEqual(env2.G.WorldState.get("story.flags.met_lin", { state: s2 }).value, true);
+    assert.strictEqual(env2.G.WorldState.get("relationship[colleague].trust", { state: s2 }).value, 61);
+    assert.strictEqual(env2.G.WorldState.getOutfitSummary(s2), "透明雨衣");
+    assert.ok(env2.G.WorldState.getHistory({ all: true }, s2).length >= 4, "历史应随存档持久化");
+    assert.strictEqual(s2.playerStats.outfit, s.playerStats.outfit, "旧穿着文本仍保留旧位置");
+
+    // 构造旧档：无 worldState、缺新核心字段、旧值仍有效
+    const legacy = JSON.parse(savedRaw);
+    delete legacy.worldState;
+    delete legacy.day; delete legacy.slotIndex; delete legacy.place;
+    legacy.playerStats.height = 181;
+    legacy.playerStats.name = "旧档玩家";
+    legacy.charStats.colleague.affection = 33;
+    const env3 = createEnv();
+    env3.ls.setItem("textgame.save.v2", JSON.stringify(legacy));
+    await env3.G.State.load();
+    const s3 = env3.G.State.get();
+    assert.strictEqual(s3.version, 6);
+    assert.strictEqual(s3.worldState.version, 1, "旧档自动补 worldState.version");
+    assert.ok(Array.isArray(s3.worldState.history) && s3.worldState.history.length === 0);
+    assert.strictEqual(s3.day, 1); assert.strictEqual(s3.slotIndex, 0); assert.strictEqual(s3.place, "home");
+    assert.strictEqual(s3.playerStats.height, 181, "旧档已有数值保留");
+    assert.strictEqual(s3.playerStats.name, "旧档玩家");
+    assert.strictEqual(s3.charStats.colleague.affection, 33);
+    assert.strictEqual(env3.G.WorldState.get("world.weather", { state: s3 }).value, "unknown");
+    assert.strictEqual(env3.G.WorldState.get("player.appearance.hairColor", { state: s3 }).value, "black");
+    assert.deepStrictEqual(J(env3.G.WorldState.getOutfit(s3).slots.top), [], "缺失的穿着槽位补空数组");
+    assert.ok(!("player.height" in s3.worldState.values), "迁移不能把旧字段复制进 worldState");
+
+    // 损坏的世界值回退默认，合法值保留；规范化幂等
+    const dirty = J(s3);
+    dirty.worldState.version = 0;
+    dirty.worldState.values["world.weather"] = "hailstorm";
+    dirty.worldState.values["world.season"] = "winter";
+    dirty.playerStats.height = 179;
+    dirty.playerStats.name = "旧档玩家";
+    env3.G.WorldState.normalizeState(dirty);
+    assert.strictEqual(dirty.worldState.version, 1);
+    assert.strictEqual(dirty.worldState.values["world.weather"], "unknown", "非法世界值回退默认");
+    assert.strictEqual(dirty.worldState.values["world.season"], "winter", "合法世界值保留");
+    const once = J(dirty);
+    env3.G.WorldState.normalizeState(dirty);
+    assert.deepStrictEqual(J(dirty), once, "重复规范化必须幂等");
+
+    // 重开：清世界进度，保留字段定义与资源；之后新字段仍可写
+    ST.reset();
+    s = ST.get();
+    assert.strictEqual(s.worldState.version, 1);
+    assert.strictEqual(s.worldState.values["world.weather"], "unknown", "重开后天气回默认，不保留旧进度");
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "unknown");
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "black");
+    assert.strictEqual(WS.get("world.day", { state: s }).value, 1);
+    assert.strictEqual(WS.getHistory({ all: true }, s).length, 0);
+    assert.ok(WS.hasField("player.appearance.hairColor"), "字段定义不随重开清空");
+    assert.strictEqual(WS.set("player.appearance.hairColor", "blue", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "blue");
+  });
+
+  /* ---------- T52 剧情全局标记 ---------- */
+  await test("T52 剧情全局标记 story.flags：开放命名空间、合法键与值校验、set/remove、与旧 state.flags 隔离", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+
+    assert.strictEqual(WS.set("story.flags.met_lin", true, { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.count", 3.5, { state: s, source: "event", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.note", "你好", { state: s, source: "action", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.off", false, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.empty", null, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.get("story.flags.met_lin", { state: s }).value, true);
+    assert.strictEqual(WS.get("story.flags.count", { state: s }).value, 3.5);
+    assert.strictEqual(WS.get("story.flags.note", { state: s }).value, "你好");
+    assert.strictEqual(WS.get("story.flags.off", { state: s }).value, false);
+    assert.strictEqual(WS.get("story.flags.empty", { state: s }).exists, true);
+    assert.strictEqual(WS.get("story.flags.empty", { state: s }).value, null);
+    assert.deepStrictEqual(J(WS.get("story.flags", { state: s }).value), { met_lin: true, count: 3.5, note: "你好", off: false, empty: null });
+    assert.strictEqual(s.worldState.flags.met_lin, true);
+
+    // 非法标记名 / 危险键 / 非法值 / 不支持 add
+    ["story.flags.bad key", "story.flags.__proto__", "story.flags.constructor", "story.flags.a.b", "story.flags."].forEach((p) => {
+      const g = WS.get(p, { state: s });
+      assert.strictEqual(g.ok, false, p + " 应拒绝");
+      assert.strictEqual(g.error.code, "INVALID_PATH", p + " 应报路径非法");
+    });
+    assert.strictEqual(WS.set("story.flags.obj", { x: 1 }, { state: s, source: "story", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.add("story.flags.met_lin", 1, { state: s, source: "story", save: false }).error.code, "UNKNOWN_OPERATION");
+    assert.strictEqual(WS.add("story.flags", { x: 1 }, { state: s, source: "story", save: false }).error.code, "UNKNOWN_OPERATION");
+    assert.strictEqual(({}).polluted, undefined, "危险键不能污染原型");
+
+    // 单标记删除（不存在时无变更）
+    let r = WS.remove("story.flags.met_lin", undefined, { state: s, source: "story", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.applied.length, 1);
+    assert.strictEqual(WS.get("story.flags.met_lin", { state: s }).exists, false);
+    r = WS.remove("story.flags.met_lin", undefined, { state: s, source: "story", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.applied.length, 0, "删除不存在的标记不产生变更");
+
+    // 整对象 set/remove
+    assert.strictEqual(WS.set("story.flags", { a: 1, b: "two", c: true }, { state: s, source: "story", save: false }).ok, true);
+    assert.deepStrictEqual(J(WS.get("story.flags", { state: s }).value), { a: 1, b: "two", c: true });
+    assert.strictEqual(WS.set("story.flags", { "bad key": true }, { state: s, source: "story", save: false }).error.code, "INVALID_VALUE");
+    const tooMany = {};
+    for (let i = 0; i < 101; i++) tooMany["k" + i] = i;
+    assert.strictEqual(WS.set("story.flags", tooMany, { state: s, source: "story", save: false }).error.code, "INVALID_VALUE");
+    assert.strictEqual(WS.remove("story.flags", "a", { state: s, source: "story", save: false }).ok, true);
+    assert.deepStrictEqual(J(WS.get("story.flags", { state: s }).value), { b: "two", c: true });
+    assert.strictEqual(WS.remove("story.flags", "../bad", { state: s, source: "story", save: false }).error.code, "INVALID_VALUE");
+
+    // 与旧事件 flags 完全隔离
+    s.flags.oldEventFlag = true;
+    WS.set("story.flags.newStoryFlag", "yes", { state: s, source: "story", save: false });
+    assert.strictEqual(WS.get("story.flags").value.oldEventFlag, undefined, "旧事件 flags 不进入 story.flags");
+    assert.strictEqual(s.flags.newStoryFlag, undefined, "story.flags 不写入旧 state.flags");
+    assert.strictEqual(s.flags.oldEventFlag, true);
+
+    const hist = WS.getHistory({ fieldId: "story.flags" }, s);
+    assert.ok(hist && hist.length >= 2);
+    assert.ok(hist.some((h) => h.path === "story.flags.met_lin" && h.operation === "set"));
+    assert.ok(hist.some((h) => h.path === "story.flags.met_lin" && h.operation === "remove"));
+    assert.strictEqual(hist[0].before, null, "首次 set 新标记时 before 为空（null）");
+  });
+
+  /* ---------- T53 结构化穿着 ---------- */
+  await test("T53 结构化穿着：物品目录、单槽替换/多槽追加、槽位与类型校验、历史、模型上下文、旧文本兜底", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    const legacyText = s.playerStats.outfit;
+    assert.strictEqual(WS.getOutfitSummary(s), legacyText, "无结构化穿着时回退旧文本");
+
+    const defs = [
+      { id: "tee_basic", name: "白衬衫", slot: "top", type: "top", color: "white", material: "cotton" },
+      { id: "hoodie_grey", name: "灰卫衣", slot: "top", type: "top", color: "grey", tags: ["casual"] },
+      { id: "pants_black", name: "黑长裤", slot: "bottom", type: "bottom" },
+      { id: "sneakers_white", name: "白球鞋", slot: "shoes", type: "shoes" },
+      { id: "ring_silver", name: "银戒一", slot: "jewelry", type: "jewelry" },
+      { id: "ring_gold", name: "银戒二", slot: "jewelry", type: "jewelry" }
+    ];
+    defs.forEach((d) => {
+      const r = WS.defineOutfitItem(d, { state: s, source: "system", save: false });
+      assert.strictEqual(r.ok, true, d.id + " 定义失败：" + JSON.stringify(r));
+    });
+    assert.strictEqual(WS.defineOutfitItem({ id: "bad slot", name: "坏", slot: "top" }, { state: s, save: false }).error.code, "INVALID_OUTFIT_ITEM");
+    assert.strictEqual(WS.defineOutfitItem({ id: "hat_1", name: "帽子", slot: "hat" }, { state: s, save: false }).error.code, "INVALID_OUTFIT_ITEM");
+    assert.strictEqual(WS.defineOutfitItem({ id: "model_item", name: "模型物品", slot: "top" }, { state: s, source: "model", save: false }).error.code, "MODEL_WRITE_FORBIDDEN");
+    assert.strictEqual(WS.listOutfitItems(s).length, defs.length);
+    assert.strictEqual(WS.getOutfitItem("tee_basic", s).name, "白衬衫");
+
+    // 单槽穿上与替换
+    let r = WS.equipItem("tee_basic", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.changed, true);
+    assert.strictEqual(r.slot, "top");
+    assert.deepStrictEqual(J(r.items), ["tee_basic"]);
+    assert.deepStrictEqual(J(WS.get("player.outfit.slots.top", { state: s }).value), ["tee_basic"]);
+    assert.strictEqual(WS.get("player.outfit.items.tee_basic.name", { state: s }).value, "白衬衫");
+    assert.strictEqual(WS.getOutfitSummary(s), "白衬衫", "有结构化穿着后不再显示旧文本");
+    assert.strictEqual(s.playerStats.outfit, legacyText, "旧穿着文本位置保持不变");
+
+    r = WS.equipItem("hoodie_grey", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.changed, true);
+    assert.deepStrictEqual(J(r.replaced), ["tee_basic"], "单槽槽应报告被替换的物品");
+    assert.deepStrictEqual(J(WS.getOutfit(s).slots.top), ["hoodie_grey"]);
+
+    // 多槽追加、重复穿不重复加
+    r = WS.equipItem("ring_silver", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    r = WS.equipItem("ring_gold", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.deepStrictEqual(J(WS.getOutfit(s).slots.jewelry), ["ring_silver", "ring_gold"]);
+    r = WS.equipItem("ring_silver", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.changed, false);
+    assert.deepStrictEqual(J(WS.getOutfit(s).slots.jewelry), ["ring_silver", "ring_gold"]);
+
+    // 槽位/物品/权限校验
+    r = WS.equipItem("pants_black", { state: s, source: "system", slot: "top", save: false });
+    assert.strictEqual(r.error.code, "SLOT_TYPE_MISMATCH");
+    r = WS.equipItem("sneakers_white", { state: s, source: "system", slot: "hat", save: false });
+    assert.strictEqual(r.error.code, "UNKNOWN_SLOT");
+    r = WS.equipItem("ghost_item", { state: s, source: "system", save: false });
+    assert.strictEqual(r.error.code, "UNKNOWN_OUTFIT_ITEM");
+    r = WS.equipItem("ring_silver", { state: s, source: "model", save: false });
+    assert.strictEqual(r.error.code, "MODEL_WRITE_FORBIDDEN");
+    assert.strictEqual(WS.unequipSlot("hat", { state: s, source: "system", save: false }).error.code, "UNKNOWN_SLOT");
+    assert.strictEqual(WS.applyEffects([{ path: "player.outfit.slots.top", operation: "set", value: [] }], { state: s, source: "system", save: false }).error.code, "READ_ONLY_FIELD");
+    assert.strictEqual(WS.applyEffects([{ path: "player.outfit", operation: "set", value: {} }], { state: s, source: "system", save: false }).error.code, "READ_ONLY_FIELD");
+
+    // 顺序与汇总
+    WS.equipItem("sneakers_white", { state: s, source: "system", save: false });
+    const summary = WS.getOutfitSummary(s);
+    assert.ok(summary.indexOf("灰卫衣") < summary.indexOf("白球鞋"), "汇总按槽位顺序输出：" + summary);
+    assert.ok(summary.includes("银戒一") && summary.includes("银戒二"));
+
+    // 模型上下文包含当前穿着，但不含旧文本字段
+    const mc = WS.getModelContext("colleague", { state: s });
+    assert.strictEqual(mc.fields["player.outfit"], summary);
+    assert.ok(mc.lines.includes("当前穿着：" + summary + "。"));
+    assert.ok(!("player.outfit.legacyText" in mc.fields));
+    assert.strictEqual(WS.get("player.outfit.legacyText", { state: s }).value, legacyText);
+
+    // 历史
+    const hist = WS.getHistory({ path: "player.outfit.slots.top" }, s);
+    assert.ok(hist.length >= 2);
+    assert.strictEqual(hist[0].fieldId, "player.outfit");
+    assert.strictEqual(hist[0].source, "system");
+    assert.strictEqual(hist[0].operation, "set");
+
+    // 脱下：多槽全部脱下，回到旧文本兜底
+    r = WS.unequipSlot("jewelry", { state: s, source: "system", save: false });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.changed, true);
+    assert.deepStrictEqual(J(r.removed), ["ring_silver", "ring_gold"]);
+    r = WS.unequipSlot("jewelry", { state: s, source: "system", save: false });
+    assert.strictEqual(r.changed, false);
+    WS.unequipSlot("top", { state: s, source: "system", save: false });
+    WS.unequipSlot("shoes", { state: s, source: "system", save: false });
+    assert.strictEqual(WS.getOutfitSummary(s), legacyText, "全部脱下后应回退旧文本");
+  });
+
+  /* ---------- T54 模型上下文与数据驱动扩展 ---------- */
+  await test("T54 模型上下文与动态扩展：玩家资料按字段配置进入提示词，隐藏字段/剧情标记/他人关系不泄漏，运行期注册字段即生效", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State, M = G.Model, SE = G.StoryEngine;
+    const s = ST.get();
+    s.settings.mock = true;
+    s.bootstrapped = true;
+    s.playerStats.name = "阿青";
+    s.charStats.colleague.affection = 12; s.charStats.colleague.trust = 34;
+    s.charStats.shopkeeper.affection = 88; s.charStats.shopkeeper.trust = 77;
+    assert.strictEqual(WS.set("player.appearance.hairStyle", "ponytail", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("player.appearance.hairColor", "silver", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("player.appearance.eyeColor", "blue", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("player.outfit.legacyText", "旧夹克", { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("player.body.bust", 99, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("story.flags.secret", "TOP_SECRET_FLAG", { state: s, source: "story", save: false }).ok, true);
+    assert.strictEqual(WS.set("world.weather", "rainy", { state: s, source: "story", save: false }).ok, true);
+
+    const col = ST.charById("colleague");
+    const mc = WS.getModelContext("colleague", { state: s });
+    assert.strictEqual(mc.characterId, "colleague");
+    assert.strictEqual(mc.fields["player.name"], "阿青");
+    assert.strictEqual(mc.fields["player.appearance.hairStyle"], "ponytail");
+    assert.strictEqual(mc.fields["player.appearance.hairColor"], "silver");
+    assert.strictEqual(mc.fields["player.appearance.eyeColor"], "blue");
+    assert.strictEqual(mc.fields["player.outfit"], "旧夹克");
+    assert.ok(!("player.outfit.legacyText" in mc.fields));
+    assert.ok(!("player.body.bust" in mc.fields), "未声明 modelReadable 的身体数据不进入模型上下文");
+    assert.ok(!("player.stamina" in mc.fields) && !("player.stress" in mc.fields), "默认隐藏的旧数值不进入模型上下文");
+    assert.ok(!("story.flags" in mc.fields) && !Object.keys(mc.fields).some((k) => k.indexOf("story.flags") === 0), "剧情标记不能进入模型上下文");
+    assert.ok(!("world.weather" in mc.fields));
+    assert.strictEqual(mc.relationships.length, 2);
+    const relAff = mc.relationships.find((x) => x.fieldId === "relationship.affection");
+    const relTrust = mc.relationships.find((x) => x.fieldId === "relationship.trust");
+    assert.strictEqual(relAff.value, 12);
+    assert.strictEqual(relTrust.value, 34);
+    assert.ok(mc.lines.some((x) => x.includes("发色：银色")));
+    assert.ok(mc.lines.includes("当前穿着：旧夹克。"));
+    assert.ok(!mc.text.includes("88") && !mc.text.includes("77"), "其他角色的关系数值不能出现在当前角色上下文");
+
+    const req = M.buildRequest(s, col, null, "你好");
+    const usr = req.messages[1].content;
+    assert.ok(usr.includes("【玩家资料】"));
+    assert.ok(usr.includes("玩家姓名：阿青"));
+    assert.ok(usr.includes("发型：马尾"));
+    assert.ok(usr.includes("发色：银色"));
+    assert.ok(usr.includes("瞳色：蓝色"));
+    assert.ok(usr.includes("当前穿着：旧夹克。"));
+    const sys = req.messages[0].content;
+    assert.ok(sys.includes("当前关系状态：好感 12/100，信任 34/100"), "关系行保持旧格式");
+    assert.ok(!sys.includes("好感 88/100") && !sys.includes("信任 77/100"), "不能把其他角色的关系写给当前角色");
+    assert.ok(!JSON.stringify(req.messages).includes("TOP_SECRET_FLAG"), "剧情全局标记不能泄漏进请求");
+    assert.ok(!usr.includes("胸围") && !usr.includes("99cm"), "隐藏的身体字段不能泄漏进请求");
+    assert.deepStrictEqual(J(SE.modelContext(s)), { player: { name: "阿青" } }, "剧情引擎 modelContext 保持旧精简结构");
+
+    const chat = G.Phone.createPrivate(s, "colleague").chat;
+    const preq = M.buildPhoneRequest(s, col, chat, "在吗");
+    const pusr = preq.messages[1].content;
+    assert.ok(pusr.includes("发色：银色"), "微信玩家资料块共享 WorldState 模型上下文");
+    assert.ok(preq.messages[0].content.includes("当前关系状态：好感 12/100，信任 34/100"), "微信系统提示共享 WorldState 关系行");
+    assert.ok(!JSON.stringify(preq.messages).includes("TOP_SECRET_FLAG") && !JSON.stringify(preq.messages).includes("好感 88/100"));
+
+    // 数据驱动扩展：运行期注册一个玩家枚举字段，立刻进入默认值/读取/写入/模型上下文/规范化
+    const rr = WS.registerField({
+      id: "player.hairLength", name: "头发长度", scope: "player", type: "enum", default: "short",
+      options: ["short", "long"], optionLabels: { short: "短", long: "长" },
+      writeRoles: ["system", "story"], allowStoryModify: true,
+      modelReadable: true, promptDisplay: true, modelVisibleTo: "*", modelFormat: "natural"
+    });
+    assert.strictEqual(rr.ok, true, JSON.stringify(rr));
+    assert.strictEqual(WS.get("player.hairLength", { state: s }).value, "short");
+    assert.strictEqual(WS.set("player.hairLength", "long", { state: s, source: "story", save: false }).ok, true);
+    const mc2 = WS.getModelContext("colleague", { state: s });
+    assert.strictEqual(mc2.fields["player.hairLength"], "long");
+    assert.ok(mc2.lines.includes("头发长度：长。"));
+    const req2 = M.buildRequest(s, col, null, "你好");
+    assert.ok(req2.messages[1].content.includes("头发长度：长。"), "新注册字段无需改模型代码即可进入提示词");
+    const copy = J(s);
+    WS.normalizeState(copy);
+    assert.strictEqual(copy.worldState.values["player.hairLength"], "long", "新字段值随规范化/存档保留");
+    assert.ok(WS.listFields({ scope: "player" }).some((f) => f.id === "player.hairLength"));
+    assert.strictEqual(WS.set("player.hairLength", "medium", { state: s, source: "story", save: false }).error.code, "INVALID_VALUE");
+  });
+
+  /* ---------- T55 剧情条件/节点效果/选项效果/fallback/静态校验 ---------- */
+  await test("T55 剧情接入世界状态：节点 when/fallback/effects、选项 when/effects、条件求值失败与回滚、导入静态拒绝", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State, SE = G.StoryEngine;
+    const s = ST.get();
+    s.charStats.colleague.affection = 12;
+
+    const statePack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.state", packName: "状态剧情", packVersion: "1.0.0", entryNodeId: "gate", variables: {},
+      nodes: [
+        {
+          id: "gate", type: "text", body: "天气判断",
+          when: { path: "world.weather", op: "eq", value: "rainy" },
+          fallbackNodeId: "dry_path",
+          effects: [{ path: "story.flags.gate_seen", operation: "set", value: true }],
+          nextNodeId: "choose"
+        },
+        {
+          id: "dry_path", type: "text", body: "天气不配合",
+          effects: [{ path: "world.weather", operation: "set", value: "cloudy" }],
+          nextNodeId: "end"
+        },
+        {
+          id: "choose", type: "choice", body: "选吧",
+          options: [
+            {
+              id: "tea", title: "喝茶",
+              when: { all: [{ path: "relationship[colleague].affection", op: "gte", value: 10 }, { path: "story.flags.gate_seen", op: "eq", value: true }] },
+              effects: [
+                { path: "relationship[colleague].affection", operation: "add", value: 5 },
+                { path: "story.flags.choice_made", operation: "set", value: "tea" }
+              ],
+              setVariables: { picked: "tea" }, nextNodeId: "after"
+            },
+            {
+              id: "locked", title: "锁住", when: { path: "player.appearance.hairColor", op: "eq", value: "silver" },
+              effects: [{ path: "story.flags.locked_taken", operation: "set", value: true }],
+              nextNodeId: "end"
+            }
+          ],
+          nextNodeId: "end"
+        },
+        {
+          id: "after", type: "text", body: "茶香",
+          branches: [
+            { when: { path: "world.weather", op: "eq", value: "rainy" }, nextNodeId: "rainy_end" },
+            { when: { var: "picked", op: "eq", value: "tea" }, nextNodeId: "end" }
+          ],
+          nextNodeId: "end"
+        },
+        { id: "rainy_end", type: "end", title: "雨停" },
+        { id: "end", type: "end", title: "完" }
+      ]
+    };
+    let pr = await SE.previewImport(statePack);
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr.errors));
+    let r = await SE.importPack(statePack);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    // 条件不满足 → fallback 节点 + 它自己的 effects；效果失败不改 run
+    let st = SE.start(s, "test.story.state", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(SE.getActive(s).nodeId, "dry_path", "节点 when 不满足时进入 fallback");
+    assert.strictEqual(st.nodeId, "dry_path");
+    assert.strictEqual(st.ended, false);
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "cloudy", "进入 fallback 节点的 effects 应执行");
+    assert.strictEqual(WS.get("story.flags.gate_seen", { state: s }).exists, false, "未进入的 gate effects 不应执行");
+    assert.strictEqual(WS.get("story.flags.choice_made", { state: s }).exists, false);
+    let hist = WS.getHistory({ source: "story" }, s);
+    assert.ok(hist.some((h) => h.path === "world.weather" && h.nodeId === "dry_path" && h.packId === "test.story.state" && h.runId === SE.getActive(s).runId && h.sourceId === SE.getActive(s).runId));
+    let card = SE.getCard(s).card;
+    assert.strictEqual(card.cardType, "text");
+    assert.ok(card.content.body.includes("天气不配合"));
+    let res = SE.continueNode(s, card.guard);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.status, "ended");
+
+    // 条件满足 → gate effects；选项可见性/选择效果/局部变量/分支混用
+    assert.strictEqual(WS.set("world.weather", "rainy", { state: s, source: "story", save: false }).ok, true);
+    st = SE.start(s, "test.story.state", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(SE.getActive(s).nodeId, "gate");
+    assert.strictEqual(WS.get("story.flags.gate_seen", { state: s }).value, true, "进入 gate 首次执行节点 effects");
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.cardType, "text");
+    res = SE.continueNode(s, card.guard);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.nodeId, "choose");
+    card = SE.getCard(s).card;
+    assert.strictEqual(card.cardType, "choice");
+    assert.deepStrictEqual(J(card.content.options.map((o) => o.id)), ["tea"], "不满足 when 的选项不显示");
+    const choiceGuard = card.guard;
+    assert.strictEqual(SE.selectOption(s, "locked", choiceGuard).code, "OPTION_UNAVAILABLE", "隐藏选项即使直接调用也必须拒绝");
+    assert.strictEqual(WS.get("story.flags.locked_taken", { state: s }).exists, false);
+
+    // 造一个失败选项：效果越界时不能选、不能写变量/choices/跳转
+    const badOptPack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.badopt", packName: "失败选项", packVersion: "1.0.0", entryNodeId: "start", variables: {},
+      nodes: [
+        {
+          id: "start", type: "choice", body: "坏选择",
+          options: [{
+            id: "bad", title: "越界",
+            effects: [
+              { path: "relationship[colleague].affection", operation: "add", value: 500 },
+              { path: "story.flags.bad_opt_ran", operation: "set", value: true }
+            ],
+            setVariables: { picked: "bad" }, nextNodeId: "end"
+          }],
+          nextNodeId: "end"
+        },
+        { id: "end", type: "end", title: "完" }
+      ]
+    };
+    assert.strictEqual((await SE.previewImport(badOptPack)).ok, true, "静态校验允许 add，运行期再判越界");
+    await SE.importPack(badOptPack);
+    const badStart = SE.start(s, "test.story.badopt", { force: true });
+    assert.strictEqual(badStart.ok, true, JSON.stringify(badStart));
+    const badCard = SE.getCard(s).card;
+    const badRes = SE.selectOption(s, "bad", badCard.guard);
+    assert.strictEqual(badRes.ok, false);
+    assert.strictEqual(badRes.code, "STATE_EFFECT_FAILED", JSON.stringify(badRes));
+    assert.strictEqual(SE.getActive(s).nodeId, "start", "选项效果失败必须停在原节点");
+    assert.strictEqual(SE.getActive(s).variables.picked, undefined, "选项效果失败不能写 setVariables");
+    assert.strictEqual(SE.getActive(s).choices.start, undefined, "选项效果失败不能记录 choice");
+    assert.strictEqual(s.charStats.colleague.affection, 12, "越界 add 应整批回滚");
+    assert.strictEqual(WS.get("story.flags.bad_opt_ran", { state: s }).exists, false, "同批后续效果不能残留");
+    assert.ok(!SE.getActive(s).completedNodes.includes("start"));
+    assert.strictEqual(SE.getActive(s).error, "", "失败不应给 run 写入 error 导致后续被当成坏档");
+
+    // 回到正常剧情继续：选项效果成功写入并走 combo 分支
+    assert.strictEqual(SE.start(s, "test.story.state", { force: true }).ok, true);
+    card = SE.getCard(s).card;
+    SE.continueNode(s, card.guard);
+    card = SE.getCard(s).card;
+    const chooseRes = SE.selectOption(s, "tea", card.guard);
+    assert.strictEqual(chooseRes.ok, true, JSON.stringify(chooseRes));
+    assert.strictEqual(chooseRes.nodeId, "after");
+    assert.strictEqual(WS.get("relationship[colleague].affection", { state: s }).value, 17, "选项效果 +5");
+    assert.strictEqual(WS.get("story.flags.choice_made", { state: s }).value, "tea");
+    assert.strictEqual(SE.getActive(s).variables.picked, "tea", "选项 setVariables 照常生效");
+    assert.strictEqual(SE.getActive(s).choices.choose, "tea", "选项 choices 照常记录");
+    assert.strictEqual(SE.getActive(s).choices.choose_route, undefined);
+    hist = WS.getHistory({ source: "story", nodeId: "choose" }, s);
+    assert.ok(hist.some((h) => h.choiceId === "tea" && h.path === "relationship[colleague].affection" && h.before === 12 && h.after === 17));
+    const afterCard = SE.getCard(s).card;
+    const endRes = SE.continueNode(s, afterCard.guard);
+    assert.strictEqual(endRes.ok, true);
+    assert.strictEqual(endRes.nodeId, "rainy_end", "branches 支持世界状态条件并与旧局部变量条件混用");
+    assert.strictEqual(endRes.status, "ended");
+
+    // 节点效果失败：start 失败并恢复 active，状态整批回滚
+    const badNodePack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.badnode", packName: "失败节点", packVersion: "1.0.0", entryNodeId: "start",
+      nodes: [{
+        id: "start", type: "text", body: "进不去",
+        effects: [
+          { path: "world.weather", operation: "set", value: "sunny" },
+          { path: "relationship[colleague].affection", operation: "add", value: 1000 }
+        ],
+        nextNodeId: "end"
+      }, { id: "end", type: "end" }]
+    };
+    assert.strictEqual((await SE.previewImport(badNodePack)).ok, true);
+    await SE.importPack(badNodePack);
+    const startFail = SE.start(s, "test.story.badnode", { force: true });
+    assert.strictEqual(startFail.ok, false);
+    assert.strictEqual(startFail.code, "STATE_EFFECT_FAILED", JSON.stringify(startFail));
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "rainy", "世界状态效果失败必须回滚");
+    assert.strictEqual(WS.get("world.day", { state: s }).value, 1);
+    assert.strictEqual(SE.isActive(s), false, "开场失败不能留下运行中的剧情");
+
+    // 无 fallback 的节点条件不满足 / 占位符缺上下文 / fallback 循环
+    const noFbPack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.nofb", packName: "无兜底", packVersion: "1.0.0", entryNodeId: "start",
+      nodes: [{ id: "start", type: "text", body: "x", when: { path: "world.weather", op: "eq", value: "snowy" }, nextNodeId: "end" }, { id: "end", type: "end" }]
+    };
+    await SE.importPack(noFbPack);
+    assert.strictEqual(SE.start(s, "test.story.nofb", { force: true }).code, "NODE_UNAVAILABLE");
+
+    const placeholderPack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.placeholder", packName: "占位符", packVersion: "1.0.0", entryNodeId: "start",
+      nodes: [{ id: "start", type: "text", body: "x", when: { path: "relationship[self].affection", op: "gte", value: 0 }, nextNodeId: "end" }, { id: "end", type: "end" }]
+    };
+    const phPr = await SE.previewImport(placeholderPack);
+    assert.strictEqual(phPr.ok, true, "静态校验允许关系占位符");
+    await SE.importPack(placeholderPack);
+    const phStart = SE.start(s, "test.story.placeholder", { force: true });
+    assert.strictEqual(phStart.code, "CONDITION_ERROR", "运行期缺角色上下文应明确报条件错误");
+
+    const loopPack = {
+      schemaVersion: 1, packType: "story", packId: "test.story.loop", packName: "回退环", packVersion: "1.0.0", entryNodeId: "start",
+      nodes: [
+        { id: "start", type: "text", body: "x", when: { path: "world.weather", op: "eq", value: "snowy" }, fallbackNodeId: "start", nextNodeId: "end" },
+        { id: "end", type: "end" }
+      ]
+    };
+    const loopPr = await SE.previewImport(loopPack);
+    assert.strictEqual(loopPr.ok, true, "回退环静态允许：" + JSON.stringify(loopPr.errors));
+    assert.strictEqual((await SE.importPack(loopPack)).ok, true);
+    const loopStart = SE.start(s, "test.story.loop", { force: true });
+    assert.strictEqual(loopStart.code, "CONDITION_LOOP", JSON.stringify(loopStart));
+
+    // 导入静态拒绝：非法路径/只读字段/越权字段/非法值/坏条件/坏选项效果/坏 fallback
+    function badStory(mutate) {
+      const p = {
+        schemaVersion: 1, packType: "story", packId: "test.story.badcheck", packName: "坏校验", packVersion: "1.0.0", entryNodeId: "a",
+        nodes: [
+          { id: "a", type: "text", body: "正文", nextNodeId: "end" },
+          { id: "end", type: "end" }
+        ]
+      };
+      mutate(p);
+      return p;
+    }
+    const cases = [
+      ["无效条件路径", (p) => { p.nodes[0].when = { path: "world.noSuch", op: "eq", value: 1 }; }, "未注册"],
+      ["无效条件操作符", (p) => { p.nodes[0].when = { path: "world.weather", op: "like", value: "x" }; }, "操作符非法"],
+      ["条件缺 value", (p) => { p.nodes[0].when = { path: "world.weather", op: "eq" }; }, "缺少 value"],
+      ["只读字段效果", (p) => { p.nodes[0].effects = [{ path: "world.time", operation: "set", value: "09:00" }]; }, "只读"],
+      ["越权字段效果", (p) => { p.nodes[0].effects = [{ path: "world.day", operation: "set", value: 2 }]; }, "无权"],
+      ["非法值效果", (p) => { p.nodes[0].effects = [{ path: "world.weather", operation: "set", value: "hail" }]; }, "不在可选值"],
+      ["结构对象效果", (p) => { p.nodes[0].effects = [{ path: "player.outfit", operation: "set", value: {} }]; }, "专用接口"],
+      ["选项无效效果路径", (p) => {
+        p.nodes[0] = { id: "a", type: "choice", body: "选", options: [{ id: "x", title: "X", effects: [{ path: "world.noSuch", operation: "set", value: 1 }], nextNodeId: "end" }], nextNodeId: "end" };
+      }, "未注册"],
+      ["fallback 缺 when", (p) => { p.nodes[0].fallbackNodeId = "end"; }, "when"],
+      ["fallback 目标不存在", (p) => { p.nodes[0].when = { path: "world.weather", op: "eq", value: "rainy" }; p.nodes[0].fallbackNodeId = "ghost"; }, "不存在"]
+    ];
+    for (const [label, mutate, expected] of cases) {
+      const prBad = await SE.previewImport(badStory(mutate));
+      assert.strictEqual(prBad.ok, false, label + " 应校验失败");
+      assert.ok(prBad.errors.some((e) => e.includes(expected)), label + " 错误信息应包含「" + expected + "」：" + JSON.stringify(prBad.errors));
+    }
+  });
+
+  /* ---------- T56 双池：内容包校验 + 状态条件 + 评分字段 ---------- */
+  await test("T56 双池接入：stateConditions/scoreFields/requiresFields 导入校验与运行期过滤计分，缺字段明确报告，旧包不回归", async () => {
+    const { env, G, s } = await setupContentEnv();
+    const CP = G.ContentPacks, IE = G.InteractionEvents, ACT = G.Actions, WS = G.WorldState;
+    const reg1 = WS.registerField({
+      id: "world.testEnergy", name: "测试精力", scope: "world", type: "number", default: 50, min: 0, max: 100,
+      writeRoles: ["system", "story", "event", "action"], eventScoring: true, actionScoring: true
+    });
+    const reg2 = WS.registerField({
+      id: "world.testMood", name: "测试情绪", scope: "world", type: "enum", default: "calm", options: ["calm", "tense"],
+      writeRoles: ["system", "story", "event", "action"], eventScoring: true, actionScoring: false
+    });
+    assert.strictEqual(reg1.ok && reg2.ok, true);
+
+    function stateEventPack(overrides, wrapper) {
+      return testEventPack([testEvent(Object.assign({
+        id: "user.state.ev",
+        stateConditions: {
+          require: [{ path: "world.weather", op: "eq", value: "rainy" }],
+          exclude: [{ path: "relationship[self].affection", op: "gte", value: 60 }]
+        },
+        scoreFields: [{ path: "world.testEnergy", weight: 2, min: 0, max: 100 }],
+        requiresFields: ["world.testEnergy", "relationship[self].affection"]
+      }, overrides || {}))], Object.assign({ packId: "user.state-events", packName: "状态事件包" }, wrapper || {}));
+    }
+    function stateActionPack(overrides, wrapper) {
+      return testActionPack([testAction(Object.assign({
+        id: "user.state.act", category: "daily",
+        stateConditions: { require: [{ path: "world.weather", op: "eq", value: "rainy" }], exclude: [{ path: "player.appearance.hairColor", op: "eq", value: "silver" }] },
+        scoreFields: [{ path: "world.testEnergy", weight: 1, min: 0, max: 100 }],
+        requiresFields: ["world.testEnergy"]
+      }, overrides || {}))], Object.assign({ packId: "user.state-actions", packName: "状态动作包" }, wrapper || {}));
+    }
+
+    // 静态校验拒绝
+    let pr = await CP.previewImport(stateEventPack({}, { packId: "user.bad.cond", events: [testEvent({ id: "user.bad.cond.ev", stateConditions: { require: [{ path: "world.noSuch", op: "eq", value: 1 }] } })] }));
+    assert.strictEqual(pr.ok, false, "无效状态条件路径应拒绝");
+    assert.ok(pr.errors.some((e) => e.includes("未注册")));
+
+    pr = await CP.previewImport(stateEventPack({}, { packId: "user.bad.score", events: [testEvent({ id: "user.bad.score.ev", scoreFields: [{ path: "world.weather", weight: 1 }] })] }));
+    assert.strictEqual(pr.ok, false);
+    assert.ok(pr.errors.some((e) => e.includes("eventScoring")), "未声明 eventScoring 的字段不能用于事件评分");
+
+    pr = await CP.previewImport(stateEventPack({}, { packId: "user.bad.weight", events: [testEvent({ id: "user.bad.weight.ev", scoring: { base: 26, weights: Object.assign({}, FULL_EVENT_WEIGHTS, { stateFit: 0.2 }) }, scoreFields: undefined })] }));
+    assert.strictEqual(pr.ok, false);
+    assert.ok(pr.errors.some((e) => e.includes("stateFit")), "没有 scoreFields 时不能声明 stateFit 权重");
+
+    pr = await CP.previewImport(stateEventPack({}, { packId: "user.bad.req", events: [testEvent({ id: "user.bad.req.ev", requiresFields: ["world.missingField"] })], requiresFields: ["world.missingTop"] }));
+    assert.strictEqual(pr.ok, false);
+    assert.ok(pr.errors.some((e) => e.includes("world.missingField")));
+    assert.ok(pr.errors.some((e) => e.includes("world.missingTop")), "顶层 requiresFields 也要校验");
+
+    pr = await CP.previewImport(stateActionPack({}, { packId: "user.bad.actscore", actions: [testAction({ id: "user.bad.actscore.act", scoreFields: [{ path: "world.testMood", weight: 1 }] })] }));
+    assert.strictEqual(pr.ok, false);
+    assert.ok(pr.errors.some((e) => e.includes("actionScoring")), "未声明 actionScoring 的字段不能用于动作评分");
+
+    pr = await CP.previewImport(stateActionPack({}, { packId: "user.bad.actcond", actions: [testAction({ id: "user.bad.actcond.act", stateConditions: { require: [{ path: "world.weather", op: "like", value: "x" }] } })] }));
+    assert.strictEqual(pr.ok, false);
+    assert.ok(pr.errors.some((e) => e.includes("操作符")));
+
+    // 合法包通过，且新字段不产生“未识别字段”警告
+    pr = await CP.previewImport(stateEventPack());
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr.errors));
+    assert.ok(!pr.warnings.some((w) => /stateConditions|scoreFields|requiresFields/.test(w)), "新 schema 字段不应被当作未识别字段：" + JSON.stringify(pr.warnings));
+    let imp = await CP.importPack(stateEventPack());
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp));
+    pr = await CP.previewImport(stateActionPack());
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr.errors));
+    imp = await CP.importPack(stateActionPack());
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp));
+
+    const eventDef = IE.byId("user.state.ev");
+    assert.ok(eventDef && eventDef.stateConditions && eventDef.scoreFields.length === 1);
+    assert.ok(eventDef.scoring.weights.stateFit > 0, "声明 scoreFields 但未写 stateFit 时运行期自动补默认权重");
+
+    function evalEvent() {
+      return IE.evaluate(s, { turn: 0, presentIds: ["colleague"], ignoreActive: true });
+    }
+    // 状态条件 require/exclude
+    WS.set("world.weather", "sunny", { state: s, source: "story", save: false });
+    WS.set("world.testEnergy", 100, { state: s, source: "story", save: false });
+    s.charStats.colleague.affection = 30;
+    let row = eventRow(evalEvent(), "user.state.ev");
+    assert.ok(row && row.ok === false && row.reasons.some((x) => x.includes("状态条件不满足")), "天气不满足应排除");
+
+    WS.set("world.weather", "rainy", { state: s, source: "story", save: false });
+    row = eventRow(evalEvent(), "user.state.ev");
+    assert.strictEqual(row.ok, true, "状态条件满足应通过：" + JSON.stringify(row.reasons));
+    assert.strictEqual(row.features.stateFit, 1);
+    assert.ok(row.stateFitDetails && row.stateFitDetails[0].path === "world.testEnergy" && row.stateFitDetails[0].value === 100);
+    assert.ok(row.weights.stateFit > 0, "评分权重包含 stateFit");
+    assert.ok(!row.reasons.some((x) => x.includes("状态条件") || x.includes("评分参考字段")));
+
+    WS.set("world.testEnergy", 0, { state: s, source: "story", save: false });
+    const rowLow = eventRow(evalEvent(), "user.state.ev");
+    assert.strictEqual(rowLow.ok, true);
+    assert.strictEqual(rowLow.features.stateFit, 0);
+    assert.ok(row.baseScore > rowLow.baseScore, "评分参考字段应影响最终评分：" + row.baseScore + " vs " + rowLow.baseScore);
+
+    WS.set("world.testEnergy", 50, { state: s, source: "story", save: false });
+    s.charStats.colleague.affection = 70;
+    row = eventRow(evalEvent(), "user.state.ev");
+    assert.strictEqual(row.ok, false);
+    assert.ok(row.reasons.some((x) => x.includes("命中排除状态条件")), "exclude 条件命中应排除");
+    s.charStats.colleague.affection = 30;
+
+    // 缺失评分参考字段明确报告
+    const energyBefore = WS.get("world.testEnergy", { state: s }).value;
+    delete s.worldState.values["world.testEnergy"];
+    row = eventRow(evalEvent(), "user.state.ev");
+    assert.strictEqual(row.ok, false);
+    assert.ok(row.reasons.some((x) => x.includes("评分参考字段") && x.includes("缺少")), "缺字段应写入明确原因：" + JSON.stringify(row.reasons));
+    WS.set("world.testEnergy", energyBefore, { state: s, source: "story", save: false });
+
+    // 动作池运行期
+    const actionDef = ACT.validateLibrary(CP.activeActions()).actions.find((x) => x.id === "user.state.act");
+    assert.ok(actionDef && actionDef.stateConditions && actionDef.scoreFields.length === 1);
+    assert.ok(actionDef.considerations.stateFit > 0, "动作声明 scoreFields 后 considerations 自动补 stateFit");
+    const interaction = { eventId: "fake.ev", status: "active", actionCategories: ["daily", "emotion"] };
+    function evalAct() {
+      return ACT.evaluate(s, "colleague", { mode: "action", presentIds: ["colleague"], turn: 1, interaction });
+    }
+    WS.set("world.weather", "rainy", { state: s, source: "story", save: false });
+    WS.set("world.testEnergy", 100, { state: s, source: "story", save: false });
+    WS.set("player.appearance.hairColor", "black", { state: s, source: "system", save: false });
+    let arow = actionRow(evalAct(), "user.state.act");
+    assert.strictEqual(arow.ok, true, "动作状态条件满足应通过：" + JSON.stringify(arow.reasons));
+    assert.strictEqual(arow.breakdown.stateFit, 1);
+    assert.ok(arow.stateFitDetails && arow.stateFitDetails[0].path === "world.testEnergy");
+    assert.ok(arow.weights.stateFit > 0);
+    WS.set("world.testEnergy", 0, { state: s, source: "story", save: false });
+    const arowLow = actionRow(evalAct(), "user.state.act");
+    assert.strictEqual(arowLow.ok, true);
+    assert.strictEqual(arowLow.breakdown.stateFit, 0);
+    assert.ok(arow.baseScore > arowLow.baseScore);
+
+    WS.set("world.testEnergy", 50, { state: s, source: "story", save: false });
+    WS.set("player.appearance.hairColor", "silver", { state: s, source: "system", save: false });
+    arow = actionRow(evalAct(), "user.state.act");
+    assert.strictEqual(arow.ok, false);
+    assert.ok(arow.reasons.some((x) => x.includes("命中排除状态条件")));
+
+    WS.set("player.appearance.hairColor", "black", { state: s, source: "system", save: false });
+    WS.set("world.weather", "sunny", { state: s, source: "story", save: false });
+    arow = actionRow(evalAct(), "user.state.act");
+    assert.strictEqual(arow.ok, false);
+    assert.ok(arow.reasons.some((x) => x.includes("状态条件不满足")));
+
+    WS.set("world.weather", "rainy", { state: s, source: "story", save: false });
+    delete s.worldState.values["world.testEnergy"];
+    arow = actionRow(evalAct(), "user.state.act");
+    assert.strictEqual(arow.ok, false);
+    assert.ok(arow.reasons.some((x) => x.includes("评分参考字段") && x.includes("缺少")));
+
+    // 旧内置动作/事件没有新字段时不出现 stateFit 维度
+    const builtinRow = actionRow(ACT.evaluate(s, "colleague", { mode: "action", presentIds: ["colleague"], turn: 1, interaction }), "share_memory");
+    assert.ok(builtinRow, "旧内置动作仍应参与评估");
+    assert.ok(!("stateFit" in builtinRow.weights) && builtinRow.breakdown.stateFit === undefined, "旧动作不应凭空多出 stateFit");
+  });
+
+  /* ---------- T57 旧模块接入回归 ---------- */
+  await test("T57 模块接入：档案批量保存走单次 WorldState 事务、CharacterContext/调度器读写统一状态并记录来源", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    let saveCalls = 0;
+    const origSave = ST.save;
+    ST.save = function () { saveCalls += 1; return origSave.apply(ST, arguments); };
+
+    // 批量保存：旧字段 + 新字段一次事务，内部不单独保存
+    let r = ST.setPlayerStatsBatch([
+      { key: "name", value: "阿青" },
+      { key: "stamina", value: 90 },
+      { fieldId: "player.appearance.hairColor", value: "silver" },
+      { fieldId: "player.body.waist", value: 64 }
+    ], "手动修改");
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(saveCalls, 0, "批量事务内部不应自行保存，由调用方统一保存一次");
+    assert.strictEqual(r.changed.length, 4);
+    assert.strictEqual(s.playerStats.name, "阿青");
+    assert.strictEqual(s.playerStats.stamina, 90);
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "silver");
+    assert.strictEqual(WS.get("player.body.waist", { state: s }).value, 64);
+    const hist = WS.getHistory({ source: "system" }, s);
+    assert.strictEqual(hist.length, 4, "批量保存的每个变更都记入 WorldState 历史");
+    assert.ok(hist.every((h) => h.reason.includes("手动修改")));
+    ST.save();
+    assert.strictEqual(saveCalls, 1);
+    await ST.flush();
+
+    // 失败整批回滚：枚举非法 / 越界
+    const histLen = WS.getHistory({ all: true }, s).length;
+    r = ST.setPlayerStatsBatch([{ fieldId: "player.appearance.hairColor", value: "neon" }, { key: "name", value: "别人" }], "手动修改");
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(s.playerStats.name, "阿青");
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "silver");
+
+    r = ST.setPlayerStatsBatch([{ fieldId: "player.appearance.hairColor", value: "blue" }, { fieldId: "player.body.waist", value: 999 }], "手动修改");
+    assert.strictEqual(r.ok, false);
+    assert.ok(String(r.reason).includes("不能大于 200"), "错误原因应清楚：" + r.reason);
+    assert.strictEqual(WS.get("player.appearance.hairColor", { state: s }).value, "silver", "事务失败后前面的字段必须回滚");
+    assert.strictEqual(WS.get("player.body.waist", { state: s }).value, 64);
+    assert.strictEqual(WS.getHistory({ all: true }, s).length, histLen, "失败批量保存不产生历史");
+
+    r = ST.setPlayerStatsBatch([{ key: "stamina", value: "abc" }], "手动修改");
+    assert.strictEqual(r.ok, false);
+    r = ST.setPlayerStatsBatch([{ key: "outfit", value: "新外套" }], "手动修改");
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(s.playerStats.outfit, "新外套", "旧穿着文本通过批量保存写入旧位置");
+    assert.strictEqual(WS.get("player.outfit.legacyText", { state: s }).value, "新外套");
+
+    // CharacterContext 读取统一关系值
+    assert.strictEqual(WS.set("relationship[colleague].affection", 77, { state: s, source: "system", save: false }).ok, true);
+    assert.strictEqual(WS.set("relationship[colleague].trust", 66, { state: s, source: "system", save: false }).ok, true);
+    const cc = G.CharacterContext.getContext(s, "colleague");
+    assert.strictEqual(cc.affection, 77);
+    assert.strictEqual(cc.trust, 66);
+
+    // 调度器事件结算：来源标记 event + sourceId/eventId/reason
+    const beforeEvt = WS.getHistory({ all: true }, s).length;
+    G.Scheduler.applyEffect(s, { stats: { stamina: -5 }, charStats: { colleague: { affection: 3 } } }, "测试事件", { id: "evt-src", title: "来源测试" });
+    const evtHist = WS.getHistory({ all: true }, s).slice(beforeEvt);
+    assert.ok(evtHist.length >= 2, "事件结算应产生玩家与角色两条状态历史");
+    assert.ok(evtHist.some((h) => h.path === "player.stamina" && h.source === "event" && h.sourceId === "evt-src" && h.eventId === "evt-src" && h.reason.includes("来源测试")));
+    assert.ok(evtHist.some((h) => h.path === "relationship[colleague].affection" && h.source === "event" && h.eventId === "evt-src" && h.characterId === "colleague"));
+    assert.strictEqual(s.playerStats.stamina, 85);
+    assert.strictEqual(s.charStats.colleague.affection, 80);
+
+    // 调度器时段推进：通过 WorldState 写 world.slot，带 scheduler 来源历史
+    s.day = 1; s.slotIndex = 0; s.place = "home";
+    s.active = []; s.queue = []; s.activeInteraction = null; s.actionUsed = false; s.lastEndAt = 0;
+    const beforeAdv = WS.getHistory({ all: true }, s).length;
+    const ended = G.Scheduler.endScene(s);
+    assert.strictEqual(ended.ok, true, JSON.stringify(ended));
+    assert.strictEqual(s.slotIndex, 1, "早→午时段应推进");
+    assert.strictEqual(WS.get("world.slot", { state: s }).value, "noon");
+    assert.strictEqual(WS.get("world.time", { state: s }).value, "13:40");
+    const advHist = WS.getHistory({ all: true }, s).slice(beforeAdv);
+    assert.ok(advHist.some((h) => h.path === "world.slot" && h.source === "scheduler" && h.sourceId === "next_slot" && h.reason === "时段推进"), JSON.stringify(advHist));
+
+    // 调度器旅行：写 world.place 并记录历史
+    s.active = []; s.queue = []; s.activeInteraction = null; s.actionUsed = false; s.place = "home";
+    const beforeTravel = WS.getHistory({ all: true }, s).length;
+    const moved = G.Scheduler.travel(s, "cafe");
+    assert.strictEqual(moved.ok, true, JSON.stringify(moved));
+    assert.strictEqual(s.place, "cafe");
+    assert.strictEqual(WS.get("world.place", { state: s }).value, "cafe");
+    const travelHist = WS.getHistory({ all: true }, s).slice(beforeTravel);
+    assert.ok(travelHist.some((h) => h.path === "world.place" && h.source === "scheduler" && h.sourceId === "cafe"), JSON.stringify(travelHist));
+
+    ST.save = origSave;
+    await ST.flush();
+  });
+
+  /* ---------- T58 条件系统与关系占位符 ---------- */
+  await test("T58 世界状态条件：eq/neq/gt/gte/lt/lte/in/contains/exists 与 all/any/not，关系占位符求值与写入", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const WS = G.WorldState, ST = G.State;
+    const s = ST.get();
+    assert.strictEqual(WS.registerFields([
+      { id: "world.testScore", scope: "world", type: "number", default: 5, min: 0, max: 10, writeRoles: ["system", "event"] },
+      { id: "world.testTags", scope: "world", type: "array", default: ["a"], itemType: "enum", itemOptions: ["a", "b", "c"], writeRoles: ["system", "event"] }
+    ]).ok, true);
+    WS.set("world.weather", "rainy", { state: s, source: "system", save: false });
+    WS.set("world.testScore", 5, { state: s, source: "system", save: false });
+    WS.set("world.testTags", ["a", "b"], { state: s, source: "system", save: false });
+    WS.set("story.flags.has_key", true, { state: s, source: "system", save: false });
+    WS.set("player.appearance.hairColor", "silver", { state: s, source: "system", save: false });
+    s.charStats.colleague.affection = 70;
+    s.charStats.colleague.trust = 20;
+    s.charStats.shopkeeper.trust = 66;
+
+    function ev(cond, ctx) {
+      const r = WS.evaluateCondition(cond, Object.assign({ state: s }, ctx || {}));
+      assert.strictEqual(r.ok, true, JSON.stringify(r.error || r.errors));
+      return r.value;
+    }
+    assert.strictEqual(ev({ path: "world.weather", op: "eq", value: "rainy" }), true);
+    assert.strictEqual(ev({ path: "world.weather", op: "ne", value: "sunny" }), true, "ne 应归一为 neq");
+    assert.strictEqual(ev({ path: "world.weather", op: "neq", value: "rainy" }), false);
+    assert.strictEqual(ev({ path: "world.testScore", op: "gt", value: 4.9 }), true);
+    assert.strictEqual(ev({ path: "world.testScore", op: "gte", value: 5 }), true);
+    assert.strictEqual(ev({ path: "world.testScore", op: "lt", value: 5 }), false);
+    assert.strictEqual(ev({ path: "world.testScore", op: "lte", value: 5 }), true);
+    assert.strictEqual(ev({ path: "world.testScore", op: "in", value: [1, 5, 9] }), true);
+    assert.strictEqual(ev({ path: "world.testScore", op: "in", value: [1, 2] }), false);
+    assert.strictEqual(ev({ path: "world.weather", op: "in", value: ["rainy", "snowy"] }), true);
+    assert.strictEqual(ev({ path: "world.testTags", op: "contains", value: "b" }), true);
+    assert.strictEqual(ev({ path: "world.testTags", op: "contains", value: "c" }), false);
+    assert.strictEqual(ev({ path: "world.testTags", op: "in", value: ["b", "x"] }), true, "数组对 in 表示存在任一交集");
+    assert.strictEqual(ev({ path: "world.weather", op: "contains", value: "ain" }), true, "字符串 contains 子串");
+    assert.strictEqual(ev({ path: "story.flags.has_key", op: "exists" }), true);
+    assert.strictEqual(ev({ path: "story.flags.no_key", op: "exists" }), false);
+    assert.strictEqual(ev({ path: "world.testScore", op: "eq", value: 7 }), false);
+    assert.strictEqual(ev({
+      all: [
+        { path: "world.weather", op: "eq", value: "rainy" },
+        { any: [{ path: "world.testScore", op: "lt", value: 3 }, { not: { path: "player.appearance.hairColor", op: "eq", value: "black" } }] }
+      ]
+    }), true, "all/any/not 嵌套求值");
+    assert.strictEqual(ev({ not: { path: "world.testTags", op: "contains", value: "b" } }), false);
+
+    // 类型不匹配明确报错，不能静默返回 false
+    const mismatch = WS.evaluateCondition({ path: "world.weather", op: "gt", value: 3 }, { state: s });
+    assert.strictEqual(mismatch.ok, false);
+    assert.strictEqual(mismatch.error.code, "TYPE_MISMATCH");
+
+    // 静态校验
+    function bad(cond, expected) {
+      const v = WS.validateCondition(cond, { allowPlaceholders: true });
+      assert.strictEqual(v.ok, false, JSON.stringify(cond) + " 应校验失败");
+      assert.ok(v.errors.some((e) => e.includes(expected)), "错误应包含「" + expected + "」：" + JSON.stringify(v.errors));
+    }
+    bad({}, "不能为空");
+    bad({ all: [] }, "非空数组");
+    bad({ all: [{ path: "world.weather", op: "eq", value: "rainy" }], path: "world.weather", op: "eq", value: "rainy" }, "不能同时包含其他键");
+    bad({ path: "world.weather", op: "like", value: "x" }, "操作符非法");
+    bad({ path: "world.weather", op: "eq" }, "缺少 value");
+    bad({ path: "story.flags.has_key", op: "exists", value: true }, "不需要 value");
+    bad({ path: "world.weather", op: "in", value: [] }, "1~100");
+    bad({ path: "world.weather", op: "gt", value: [1] }, "数字或字符串");
+    bad({ path: "world.weather", op: "eq", value: 1, extra: true }, "未知键");
+    bad({ path: "world.noSuch", op: "eq", value: 1 }, "未注册");
+
+    // 关系占位符：无上下文求值报 MISSING_CONTEXT；有上下文按对应角色读写
+    const selfCond = { path: "relationship[self].affection", op: "gte", value: 60 };
+    const noCtx = WS.evaluateCondition(selfCond, { state: s });
+    assert.strictEqual(noCtx.ok, false);
+    assert.strictEqual(noCtx.error.code, "MISSING_CONTEXT");
+    assert.strictEqual(ev(selfCond, { characterId: "colleague" }), true);
+    assert.strictEqual(ev({ path: "relationship[self].affection", op: "gte", value: 80 }, { characterId: "colleague" }), false);
+    assert.strictEqual(ev({ path: "relationship[focus].trust", op: "eq", value: 66 }, { focusCharId: "shopkeeper" }), true);
+    assert.strictEqual(ev({ path: "relationship[self].trust", op: "eq", value: 20 }, { characterId: "colleague" }), true);
+
+    // 占位符写入：带 characterId 时写到对应角色，并记录真实路径；无上下文整批拒绝
+    let w = WS.applyEffects([{ path: "relationship[self].affection", operation: "add", value: 2 }], { state: s, source: "event", characterId: "colleague", save: false });
+    assert.strictEqual(w.ok, true, JSON.stringify(w));
+    assert.strictEqual(s.charStats.colleague.affection, 72);
+    assert.strictEqual(w.applied[0].path, "relationship[colleague].affection");
+    assert.strictEqual(s.charStats.shopkeeper.affection, 0, "未指定的角色不受影响");
+    const beforeNoCtx = s.charStats.colleague.affection;
+    w = WS.applyEffects([{ path: "relationship[self].affection", operation: "add", value: 2 }], { state: s, source: "event", save: false });
+    assert.strictEqual(w.ok, false);
+    assert.strictEqual(w.error.code, "MISSING_CONTEXT");
+    assert.strictEqual(s.charStats.colleague.affection, beforeNoCtx, "缺上下文写入失败且不能改动状态");
   });
 
   /* ---------- 汇总 ---------- */

@@ -142,6 +142,56 @@
     if (!(sum > 0)) errors.push(where + " 权重和必须大于 0");
   }
 
+  function validateStateConditions(errors, warns, where, val) {
+    if (val == null) return;
+    if (!isObj(val)) { errors.push(where + " 必须是对象"); return; }
+    var keys = Object.keys(val);
+    if (!keys.length) { errors.push(where + " 不能为空"); return; }
+    keys.forEach(function (k) { if (k !== "require" && k !== "exclude") warns.push(where + " 未知字段 " + k); });
+    var any = false;
+    ["require", "exclude"].forEach(function (listKey) {
+      if (val[listKey] == null) return;
+      any = true;
+      if (!Array.isArray(val[listKey])) { errors.push(where + "." + listKey + " 必须是数组"); return; }
+      if (val[listKey].length > 20) errors.push(where + "." + listKey + " 条件过多（最多 20）");
+      val[listKey].forEach(function (cond, i) {
+        if (!window.Game || !Game.WorldState || !Game.WorldState.validateCondition) {
+          errors.push("世界状态模块未加载，无法校验 " + where);
+          return;
+        }
+        var vr = Game.WorldState.validateCondition(cond, { allowPlaceholders: true });
+        if (!vr.ok) errors.push(where + "." + listKey + "[" + i + "]：" + vr.errors.join("；"));
+      });
+    });
+    if (!any) errors.push(where + " 至少需要 require 或 exclude");
+  }
+
+  function validateScoreFields(errors, where, val, kind) {
+    if (val == null) return;
+    if (!window.Game || !Game.WorldState || !Game.WorldState.validateScoreFields) {
+      errors.push("世界状态模块未加载，无法校验 " + where);
+      return;
+    }
+    var vr = Game.WorldState.validateScoreFields(val, { kind: kind, allowPlaceholders: true });
+    if (!vr.ok) vr.errors.forEach(function (e) { errors.push(where + "：" + e); });
+  }
+
+  function validateRequiresFields(errors, where, val) {
+    if (val == null) return;
+    if (!Array.isArray(val)) { errors.push(where + " 必须是数组"); return; }
+    if (val.length > 40) errors.push(where + " 字段过多（最多 40）");
+    val.forEach(function (item, i) {
+      if (typeof item !== "string" || !item.trim()) errors.push(where + "[" + i + "] 必须是非空字符串");
+    });
+    if (!window.Game || !Game.WorldState || !Game.WorldState.checkRequiredFields) {
+      errors.push("世界状态模块未加载，无法校验 " + where);
+      return;
+    }
+    var cr = Game.WorldState.checkRequiredFields(val, { allowPlaceholders: true, checkCharacters: false });
+    (cr.missing || []).forEach(function (x) { errors.push(where + " 引用了未注册字段：" + x); });
+    (cr.invalid || []).forEach(function (x) { errors.push(where + " 含非法字段声明：" + x); });
+  }
+
   function validateEventEntry(errors, warns, entry, idx) {
     var tag = "events[" + idx + "]" + (entry && entry.id ? "(" + entry.id + ")" : "");
     if (!isObj(entry)) { errors.push(tag + " 必须是对象"); return; }
@@ -182,14 +232,18 @@
         });
       }
     }
+    var hasScoreFieldsEv = Array.isArray(entry.scoreFields) && entry.scoreFields.length > 0;
     if (entry.scoring != null) {
       if (!isObj(entry.scoring)) errors.push(tag + ".scoring 必须是对象");
       else {
         if (entry.scoring.base != null) checkNumberField(errors, tag + ".scoring.base", entry.scoring.base, 0, 100, false);
-        if (entry.scoring.weights != null) validateWeights(errors, tag + ".scoring.weights", entry.scoring.weights, DIMS);
+        if (entry.scoring.weights != null) validateWeights(errors, tag + ".scoring.weights", entry.scoring.weights, hasScoreFieldsEv ? DIMS.concat(["stateFit"]) : DIMS);
         Object.keys(entry.scoring).forEach(function (k) { if (k !== "base" && k !== "weights") warns.push(tag + ".scoring 未知字段 " + k); });
       }
     }
+    validateStateConditions(errors, warns, tag + ".stateConditions", entry.stateConditions);
+    validateScoreFields(errors, tag + ".scoreFields", entry.scoreFields, "event");
+    validateRequiresFields(errors, tag + ".requiresFields", entry.requiresFields);
     if (entry.duration != null) {
       if (!isObj(entry.duration)) errors.push(tag + ".duration 必须是对象");
       else {
@@ -229,7 +283,7 @@
     checkUnitMap(errors, tag + ".signalAffinity", entry.signalAffinity, { allowed: SIGS });
     checkUnitMap(errors, tag + ".signalAvoid", entry.signalAvoid, { allowed: SIGS });
     validateAffinity(errors, warns, tag + ".characterAffinity", entry.characterAffinity);
-    var known = ["id", "title", "category", "enabled", "background", "theme", "potentialDirections", "narrativeIntent", "narrativeGuidance", "eligible", "scoring", "duration", "actionCategories", "endConditions", "cooldown", "moodAffinity", "personalityPref", "signalAffinity", "signalAvoid", "characterAffinity"];
+    var known = ["id", "title", "category", "enabled", "background", "theme", "potentialDirections", "narrativeIntent", "narrativeGuidance", "eligible", "scoring", "stateConditions", "scoreFields", "requiresFields", "duration", "actionCategories", "endConditions", "cooldown", "moodAffinity", "personalityPref", "signalAffinity", "signalAvoid", "characterAffinity"];
     Object.keys(entry).forEach(function (k) { if (!inList(known, k)) warns.push(tag + " 含未识别字段 " + k + "（将保留在导出中，运行时不使用）"); });
   }
 
@@ -259,8 +313,12 @@
         Object.keys(entry.requirements).forEach(function (k) { if (!inList(["minAffection", "minTrust", "maxAffection", "maxTrust"], k)) warns.push(tag + ".requirements 未知字段 " + k); });
       }
     }
-    if (entry.considerations != null) validateWeights(errors, tag + ".considerations", entry.considerations, ADIMS);
+    var hasScoreFieldsAct = Array.isArray(entry.scoreFields) && entry.scoreFields.length > 0;
+    if (entry.considerations != null) validateWeights(errors, tag + ".considerations", entry.considerations, hasScoreFieldsAct ? ADIMS.concat(["stateFit"]) : ADIMS);
     else warns.push(tag + " 未声明 considerations，将使用默认六维权重");
+    validateStateConditions(errors, warns, tag + ".stateConditions", entry.stateConditions);
+    validateScoreFields(errors, tag + ".scoreFields", entry.scoreFields, "action");
+    validateRequiresFields(errors, tag + ".requiresFields", entry.requiresFields);
     if (entry.context != null) {
       if (!isObj(entry.context)) errors.push(tag + ".context 必须是对象");
       else {
@@ -288,7 +346,7 @@
         Object.keys(entry.effects).forEach(function (k) { if (!inList(["onInitiate", "onAccepted", "onRejected"], k)) warns.push(tag + ".effects 未识别字段 " + k); });
       }
     }
-    var known = ["id", "name", "category", "enabled", "description", "intent", "narrativeIntent", "narrativeGuidance", "interaction", "requirements", "considerations", "context", "characterAffinity", "cooldownTurns", "repeatPenalty", "personalityPref", "emotionFit", "signalAffinity", "signalAvoid", "effects"];
+    var known = ["id", "name", "category", "enabled", "description", "intent", "narrativeIntent", "narrativeGuidance", "interaction", "requirements", "stateConditions", "scoreFields", "requiresFields", "considerations", "context", "characterAffinity", "cooldownTurns", "repeatPenalty", "personalityPref", "emotionFit", "signalAffinity", "signalAvoid", "effects"];
     Object.keys(entry).forEach(function (k) { if (!inList(known, k)) warns.push(tag + " 含未识别字段 " + k + "（将保留在导出中，运行时不使用）"); });
   }
 
@@ -309,6 +367,7 @@
     checkStr(errors, warnings, "packVersion", raw.packVersion, { required: true, max: R.MAX_STRINGS.packVersion, pattern: /^[0-9A-Za-z][0-9A-Za-z._+-]*$/ });
     if (raw.description != null) checkStr(errors, warnings, "description", raw.description, { max: R.MAX_STRINGS.description });
     if (raw.enabled != null && typeof raw.enabled !== "boolean") errors.push("enabled 必须是布尔值");
+    validateRequiresFields(errors, "requiresFields", raw.requiresFields);
     var key = packEntriesKey(type);
     var entries = key ? raw[key] : null;
     if (!Array.isArray(entries)) errors.push(key + " 必须是数组");
@@ -326,7 +385,7 @@
         else if (type === "actions") validateActionEntry(errors, warnings, entry, i);
       });
     }
-    var knownTop = ["schemaVersion", "packType", "packId", "packName", "packVersion", "description", "enabled", "events", "actions"];
+    var knownTop = ["schemaVersion", "packType", "packId", "packName", "packVersion", "description", "enabled", "requiresFields", "events", "actions"];
     Object.keys(raw).forEach(function (k) { if (!inList(knownTop, k)) warnings.push("顶层含未识别字段 " + k + "（将保留在导出中，运行时不使用）"); });
     if (errors.length > 30) { errors = errors.slice(0, 30); errors.push("……还有更多错误已省略"); }
     return {

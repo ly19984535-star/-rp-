@@ -3,8 +3,13 @@
  * 严格边界：
  *   - 本模块不碰 DOM、不写 CSS、不拼 HTML；只产出结构化卡片描述（getCard）。
  *   - 模型不能决定剧情跳转：跳转只由脚本的 nextNodeId / branches / option.nextNodeId 与条件系统决定。
- *   - 条件系统只解释声明式 JSON 对象（eq / ne / exists / all / any / not），绝不 eval 任意字符串。
- *   - 剧情变量与正式游戏状态分开：variables.* 是剧情变量；player.* 才写入统一玩家资料（State.setPlayerStat）。
+ *   - 条件系统只解释声明式 JSON 对象：
+ *       · 旧局部变量条件：{ var, op: eq/ne, value } / { var, exists } / all / any / not
+ *       · 世界状态条件：{ path, op: eq/neq/gt/gte/lt/lte/in/contains/exists, value }（交给 WorldState 统一求值）
+ *     两种条件可互相嵌套，绝不 eval 任意字符串。
+ *   - 剧情变量与正式游戏状态分开：variables.* 是剧情局部变量；player.* 通过 WorldState 事务写入统一玩家资料。
+ *   - 节点 when / fallbackNodeId、节点 effects、选项 when / effects 统一由 WorldState 校验/执行；
+ *     选项 effects 失败时不能选、不写变量；节点效果失败时不进入节点（跨引擎非全局原子事务）。
  *   - 进度保存在 state.story（随存档保存/导出，随“重开”清空）；剧情包与媒体资源独立持久化，不随重开删除。
  *
  * 数据结构版本：
@@ -108,6 +113,15 @@ Game.StoryEngine = (function () {
       validateCondition(cond["not"], path + ".not", errors, depth + 1);
       return;
     }
+    if ("path" in cond) {
+      if (!window.Game || !Game.WorldState || !Game.WorldState.validateCondition) {
+        errors.push(path + " 世界状态模块未加载，无法校验世界状态条件");
+        return;
+      }
+      var wv = Game.WorldState.validateCondition(cond, { allowPlaceholders: true, checkCharacters: false });
+      if (!wv.ok) wv.errors.forEach(function (e) { errors.push(path + "：" + e); });
+      return;
+    }
     if ("var" in cond) {
       if (typeof cond.var !== "string" || !VAR_KEY_RE.test(cond.var)) {
         errors.push(path + ".var 必须是合法变量名");
@@ -133,7 +147,20 @@ Game.StoryEngine = (function () {
       if (extraVar.length) errors.push(path + " 有多余字段：" + extraVar.join("、"));
       return;
     }
-    errors.push(path + " 条件无法识别：需要 {var, op, value} / {var, exists} / {all} / {any} / {not}");
+    errors.push(path + " 条件无法识别：需要 {var, op, value} / {var, exists} / {path, op, value} / {path, op:\"exists\"} / {all} / {any} / {not}");
+  }
+
+  function validateEffectList(raw, path, errors) {
+    if (raw === undefined) return;
+    if (!Array.isArray(raw)) { errors.push(path + " 必须是数组，例如 [{path, operation, value}]"); return; }
+    if (raw.length > 32) { errors.push(path + " 一次最多 32 条世界状态效果"); return; }
+    if (!raw.length) return;
+    if (!window.Game || !Game.WorldState || !Game.WorldState.validateEffectsStatic) {
+      errors.push("世界状态模块未加载，无法校验 " + path);
+      return;
+    }
+    var vr = Game.WorldState.validateEffectsStatic(raw, { source: "story", allowPlaceholders: true, checkCharacters: false });
+    if (!vr.ok) vr.errors.forEach(function (e) { errors.push(path + "：" + e); });
   }
 
   function validateBranches(raw, path, errors, nodeIdSet) {
@@ -257,6 +284,12 @@ Game.StoryEngine = (function () {
       nodeTypes.push(n.type);
       if (n.presentation !== undefined && !isObj(n.presentation)) errors.push(p + ".presentation 必须是对象");
       validateSetVariables(n.setVariables, p + ".setVariables", errors);
+      if (n.when !== undefined) validateCondition(n.when, p + ".when", errors, 0);
+      if (n.fallbackNodeId !== undefined) {
+        if (n.when === undefined) errors.push(p + ".fallbackNodeId 只有在节点声明 when 条件时才有意义");
+        if (typeof n.fallbackNodeId !== "string" || !nodeIdSet[n.fallbackNodeId]) errors.push(p + ".fallbackNodeId 指向不存在的节点：" + n.fallbackNodeId);
+      }
+      validateEffectList(n.effects, p + ".effects", errors);
 
       if (n.type === "text") {
         var body = n.body !== undefined ? n.body : n.text;
@@ -329,6 +362,7 @@ Game.StoryEngine = (function () {
             validateSetVariables(o.setVariables, op + ".setVariables", errors);
             if (o.when !== undefined) validateCondition(o.when, op + ".when", errors, 0);
             else unconditional++;
+            validateEffectList(o.effects, op + ".effects", errors);
             var target = o.nextNodeId !== undefined && o.nextNodeId !== null && o.nextNodeId !== "" ? o.nextNodeId : n.nextNodeId;
             if (!o.nextNodeId && !n.nextNodeId) errors.push(op + " 缺少 nextNodeId（选项自己或节点上必须指定跳转目标）");
             else if (o.nextNodeId && (typeof o.nextNodeId !== "string" || !nodeIdSet[o.nextNodeId])) errors.push(op + ".nextNodeId 指向不存在的节点：" + o.nextNodeId);
@@ -387,6 +421,7 @@ Game.StoryEngine = (function () {
         if (!isObj(cur)) continue;
         var targets = [];
         if (typeof cur.nextNodeId === "string") targets.push(cur.nextNodeId);
+        if (typeof cur.fallbackNodeId === "string") targets.push(cur.fallbackNodeId);
         if (Array.isArray(cur.branches)) cur.branches.forEach(function (b) { if (isObj(b) && typeof b.nextNodeId === "string") targets.push(b.nextNodeId); });
         if (cur.type === "choice" && Array.isArray(cur.options)) cur.options.forEach(function (o, oi) {
           if (!isObj(o)) return;
@@ -431,6 +466,11 @@ Game.StoryEngine = (function () {
     if ("all" in c) return { all: c.all.map(canonCondition) };
     if ("any" in c) return { any: c.any.map(canonCondition) };
     if ("not" in c) return { not: canonCondition(c["not"]) };
+    if ("path" in c) {
+      var out = { path: c.path, op: c.op === "ne" ? "neq" : c.op };
+      if (Object.prototype.hasOwnProperty.call(c, "value")) out.value = clone(c.value);
+      return out;
+    }
     if ("exists" in c) return { var: c.var, exists: !!c.exists };
     return { var: c.var, op: c.op, value: c.value };
   }
@@ -465,6 +505,9 @@ Game.StoryEngine = (function () {
       if (n.presentation !== undefined) out.presentation = clone(n.presentation);
       var sv = canonSetVars(n.setVariables);
       if (sv) out.setVariables = sv;
+      if (n.when !== undefined) out.when = canonCondition(n.when);
+      if (n.fallbackNodeId !== undefined) out.fallbackNodeId = trimStr(n.fallbackNodeId);
+      if (n.effects !== undefined) out.effects = clone(n.effects);
 
       if (n.type === "text") {
         out.title = typeof n.title === "string" ? n.title : "";
@@ -511,6 +554,7 @@ Game.StoryEngine = (function () {
           var osv = canonSetVars(o.setVariables);
           if (osv) oo.setVariables = osv;
           if (o.when !== undefined) oo.when = canonCondition(o.when);
+          if (o.effects !== undefined) oo.effects = clone(o.effects);
           return oo;
         });
       } else if (n.type === "media") {
@@ -543,6 +587,7 @@ Game.StoryEngine = (function () {
   function hasVar(vars, key) {
     return !!vars && Object.prototype.hasOwnProperty.call(vars, key) && vars[key] !== undefined && vars[key] !== null;
   }
+  /* 兼容旧测试/外部调用的局部变量条件求值（保持原语义与原签名） */
   function evalCondition(cond, vars) {
     if (!isObj(cond)) return false;
     if (Array.isArray(cond.all)) {
@@ -560,6 +605,73 @@ Game.StoryEngine = (function () {
     if (cond.op === "eq") return cur === cond.value;
     if (cond.op === "ne") return cur !== cond.value;
     return false;
+  }
+
+  /* 剧情条件统一求值：兼容旧 {var,...}，支持新 {path,...} 世界状态条件与 all/any/not 混用。
+   * 返回 {ok:true, value} 或 {ok:false, error}，字段不存在/未注册会明确报错，不静默当成 0。 */
+  function evalStoryCondition(cond, s, vars) {
+    if (!isObj(cond)) return { ok: true, value: false };
+    if (Array.isArray(cond.all)) {
+      for (var i = 0; i < cond.all.length; i++) {
+        var r = evalStoryCondition(cond.all[i], s, vars);
+        if (!r.ok) return r;
+        if (!r.value) return { ok: true, value: false };
+      }
+      return { ok: true, value: true };
+    }
+    if (Array.isArray(cond.any)) {
+      for (var j = 0; j < cond.any.length; j++) {
+        var r2 = evalStoryCondition(cond.any[j], s, vars);
+        if (!r2.ok) return r2;
+        if (r2.value) return { ok: true, value: true };
+      }
+      return { ok: true, value: false };
+    }
+    if ("not" in cond) {
+      var rn = evalStoryCondition(cond["not"], s, vars);
+      if (!rn.ok) return rn;
+      return { ok: true, value: !rn.value };
+    }
+    if ("path" in cond) {
+      if (!window.Game || !Game.WorldState || !Game.WorldState.evaluateCondition) {
+        return { ok: false, error: err("STATE_MODULE_MISSING", "世界状态模块未加载，无法判断条件：" + JSON.stringify(cond)) };
+      }
+      var wr = Game.WorldState.evaluateCondition(cond, { state: s });
+      if (!wr.ok) {
+        var msg = (wr.error && wr.error.message) || (wr.errors && wr.errors[0]) || "世界状态条件求值失败";
+        return { ok: false, error: err("CONDITION_ERROR", msg) };
+      }
+      return { ok: true, value: !!wr.value };
+    }
+    return { ok: true, value: evalCondition(cond, vars) };
+  }
+
+  function applyStoryEffects(s, run, effects, extraCtx) {
+    if (!Array.isArray(effects) || !effects.length) return { ok: true, applied: [] };
+    if (!window.Game || !Game.WorldState || !Game.WorldState.applyEffects) {
+      return err("STATE_MODULE_MISSING", "世界状态模块未加载，无法执行剧情状态效果");
+    }
+    var ctx = Object.assign({
+      state: s,
+      source: "story",
+      sourceId: run.runId,
+      runId: run.runId,
+      packId: run.packId,
+      reason: "剧情《" + run.packName + "》"
+    }, extraCtx || {});
+    ctx.save = false; // 由剧情引擎在跳转/开场完成时统一调用 State.save
+    var res = Game.WorldState.applyEffects(effects, ctx);
+    if (!res.ok) {
+      var msg = (res.error && res.error.message) || "未知错误";
+      if (res.error && res.error.index != null) msg = "effects[" + res.error.index + "] " + msg;
+      return err("STATE_EFFECT_FAILED", "世界状态效果执行失败：" + msg, {
+        errors: (res.errors || []).map(function (x) {
+          return (x.index != null ? "effects[" + x.index + "] " : "") + (x.message || String(x));
+        }),
+        effectError: res.error || null
+      });
+    }
+    return res;
   }
   function applySetVariables(run, setVars) {
     if (!isObj(setVars)) return [];
@@ -865,12 +977,43 @@ Game.StoryEngine = (function () {
     return applySetVariables(run, node.setVariables);
   }
 
-  function enterNode(s, run, targetId, opts) {
+  function enterNode(s, run, targetId, opts, depth) {
     opts = opts || {};
+    depth = depth || 0;
+    if (depth > 16) {
+      return err("CONDITION_LOOP", "节点条件回退超过 16 层，可能存在循环：" + targetId, { nodeId: targetId });
+    }
     var node = nodeById(run.packSnapshot, targetId);
     if (!node) {
-      run.error = "找不到剧情节点：" + targetId;
-      return err("NODE_NOT_FOUND", run.error, { nodeId: targetId });
+      return err("NODE_NOT_FOUND", "找不到剧情节点：" + targetId, { nodeId: targetId });
+    }
+    if (node.when !== undefined) {
+      var wr = evalStoryCondition(node.when, s, run.variables || {});
+      if (!wr.ok) {
+        var wmsg = (wr.error && wr.error.message) || "节点条件求值失败";
+        return err("CONDITION_ERROR", "节点 " + node.id + " 条件求值失败：" + wmsg, { nodeId: node.id, errors: (wr.error && wr.error.errors) || [wmsg] });
+      }
+      if (!wr.value) {
+        if (typeof node.fallbackNodeId === "string" && node.fallbackNodeId) {
+          return enterNode(s, run, node.fallbackNodeId, opts, depth + 1);
+        }
+        return err("NODE_UNAVAILABLE", "节点条件不满足：" + node.id, { nodeId: node.id });
+      }
+    }
+    // 节点级世界状态效果：只在本次 run 首次进入该节点时执行；失败时不改 run / 不写变量
+    var firstEnter = !Array.isArray(run.enteredNodes) || run.enteredNodes.indexOf(node.id) < 0;
+    if (firstEnter && Array.isArray(node.effects) && node.effects.length) {
+      var er = applyStoryEffects(s, run, node.effects, {
+        nodeId: node.id,
+        reason: "进入剧情节点：" + (node.title || node.id)
+      });
+      if (!er.ok) {
+        return err(er.code || "STATE_EFFECT_FAILED", er.message, {
+          nodeId: node.id,
+          errors: er.errors || [er.message],
+          effectError: er.effectError || null
+        });
+      }
     }
     run.nodeId = node.id;
     run.visitSeq = (Number(run.visitSeq) || 0) + 1;
@@ -957,18 +1100,29 @@ Game.StoryEngine = (function () {
     return { ok: true, run: run, s: s };
   }
 
-  function resolveNext(node, run, option) {
+  function resolveNext(s, node, run, option) {
     if (option) {
-      if (typeof option.nextNodeId === "string" && option.nextNodeId) return option.nextNodeId;
+      if (typeof option.nextNodeId === "string" && option.nextNodeId) return { ok: true, nodeId: option.nextNodeId };
     }
     if (node && Array.isArray(node.branches)) {
       for (var i = 0; i < node.branches.length; i++) {
         var b = node.branches[i];
-        if (b && evalCondition(b.when, run.variables)) return b.nextNodeId;
+        if (!b) continue;
+        var br = evalStoryCondition(b.when, s, run.variables || {});
+        if (!br.ok) {
+          var msg = (br.error && br.error.message) || "分支条件求值失败";
+          return {
+            ok: false,
+            result: err("CONDITION_ERROR", "节点 " + node.id + " 的分支条件求值失败：" + msg, {
+              nodeId: node.id, branchIndex: i, errors: (br.error && br.error.errors) || [msg]
+            })
+          };
+        }
+        if (br.value) return { ok: true, nodeId: b.nextNodeId };
       }
     }
-    if (node && typeof node.nextNodeId === "string" && node.nextNodeId) return node.nextNodeId;
-    return null;
+    if (node && typeof node.nextNodeId === "string" && node.nextNodeId) return { ok: true, nodeId: node.nextNodeId };
+    return { ok: true, nodeId: null };
   }
 
   function markCompleted(run, id) {
@@ -1004,9 +1158,10 @@ Game.StoryEngine = (function () {
     if (node.type !== "text" && node.type !== "media") return err("WRONG_NODE_TYPE", "当前节点类型不能直接继续：" + node.type);
     markCompleted(run, node.id);
     run.updatedAt = now();
-    var next = resolveNext(node, run, null);
-    if (!next) return err("NO_NEXT", "节点 " + node.id + " 没有可跳转的下一个节点");
-    return finishTransition(chk.s, run, next);
+    var nr = resolveNext(chk.s, node, run, null);
+    if (!nr.ok) return nr.result;
+    if (!nr.nodeId) return err("NO_NEXT", "节点 " + node.id + " 没有可跳转的下一个节点");
+    return finishTransition(chk.s, run, nr.nodeId);
   }
 
   function validateInputValues(node, values) {
@@ -1051,12 +1206,38 @@ Game.StoryEngine = (function () {
       writes.push({ field: f, target: parsed, value: valRes.values[f.id] });
     }
 
+    // 玩家资料写入统一作为一次 WorldState 事务（来源 story，失败不改 run / 不写变量）
+    var playerEffects = [];
+    writes.forEach(function (it) {
+      if (it.target.scope !== "player") return;
+      if (window.Game && Game.WorldState && Game.WorldState.ensureLegacyPlayerField) Game.WorldState.ensureLegacyPlayerField(it.target.key);
+      playerEffects.push({
+        path: it.target.key === "outfit" ? "player.outfit.legacyText" : "player." + it.target.key,
+        operation: "set",
+        value: it.value
+      });
+    });
+    if (playerEffects.length) {
+      if (window.Game && Game.WorldState && Game.WorldState.applyEffects) {
+        var wr = applyStoryEffects(chk.s, run, playerEffects, {
+          nodeId: node.id,
+          reason: "剧情输入：" + run.packName
+        });
+        if (!wr.ok) return err("PLAYER_WRITE_FAILED", wr.message, { errors: wr.errors || [wr.message] });
+      } else {
+        for (var pw = 0; pw < writes.length; pw++) {
+          var pit = writes[pw];
+          if (pit.target.scope !== "player") continue;
+          var pr = Game.State.setPlayerStat(pit.target.key, pit.value, "剧情输入：" + run.packName);
+          if (!pr || !pr.ok) return err("PLAYER_WRITE_FAILED", (pr && pr.reason) || ("写入玩家资料失败：" + pit.target.key));
+        }
+      }
+    }
+
     var written = [];
     for (var w = 0; w < writes.length; w++) {
       var it = writes[w];
       if (it.target.scope === "player") {
-        var r = Game.State.setPlayerStat(it.target.key, it.value, "剧情输入：" + run.packName);
-        if (!r || !r.ok) return err("PLAYER_WRITE_FAILED", (r && r.reason) || ("写入玩家资料失败：" + it.target.key));
         written.push("player." + it.target.key);
       } else {
         run.variables[it.target.key] = it.value;
@@ -1066,9 +1247,10 @@ Game.StoryEngine = (function () {
     run.inputs[node.id] = valRes.values;
     markCompleted(run, node.id);
     run.updatedAt = now();
-    var next = resolveNext(node, run, null);
-    if (!next) return err("NO_NEXT", "节点 " + node.id + " 没有可跳转的下一个节点");
-    var res = finishTransition(chk.s, run, next);
+    var nr = resolveNext(chk.s, node, run, null);
+    if (!nr.ok) return nr.result;
+    if (!nr.nodeId) return err("NO_NEXT", "节点 " + node.id + " 没有可跳转的下一个节点");
+    var res = finishTransition(chk.s, run, nr.nodeId);
     if (res.ok) res.written = written;
     return res;
   }
@@ -1085,16 +1267,39 @@ Game.StoryEngine = (function () {
       if (node.options[i].id === String(optionId)) { opt = node.options[i]; break; }
     }
     if (!opt) return err("OPTION_NOT_FOUND", "没有这个选项：" + optionId);
-    if (opt.when !== undefined && !evalCondition(opt.when, run.variables)) {
-      return err("OPTION_UNAVAILABLE", "这个选项当前不可选：" + opt.title);
+    if (opt.when !== undefined) {
+      var owr = evalStoryCondition(opt.when, chk.s, run.variables || {});
+      if (!owr.ok) {
+        var omsg = (owr.error && owr.error.message) || "选项条件求值失败";
+        return err("CONDITION_ERROR", "选项「" + opt.title + "」条件求值失败：" + omsg, {
+          optionsErrors: (owr.error && owr.error.errors) || [omsg], errors: [omsg]
+        });
+      }
+      if (!owr.value) return err("OPTION_UNAVAILABLE", "这个选项当前不可选：" + opt.title);
     }
+    var nr = resolveNext(chk.s, node, run, opt);
+    if (!nr.ok) return nr.result;
+    if (!nr.nodeId) return err("NO_NEXT", "选项没有可跳转的下一个节点");
+
+    // 选项世界状态效果：事务执行，失败时不能选、不写 setVariables / choices / 跳转
+    if (Array.isArray(opt.effects) && opt.effects.length) {
+      var er = applyStoryEffects(chk.s, run, opt.effects, {
+        nodeId: node.id,
+        choiceId: opt.id,
+        reason: "剧情选项：" + (opt.title || opt.id)
+      });
+      if (!er.ok) {
+        return err(er.code || "STATE_EFFECT_FAILED", er.message, {
+          nodeId: node.id, choiceId: opt.id, errors: er.errors || [er.message], effectError: er.effectError || null
+        });
+      }
+    }
+
     if (opt.setVariables) applySetVariables(run, opt.setVariables);
     run.choices[node.id] = opt.id;
     markCompleted(run, node.id);
     run.updatedAt = now();
-    var next = resolveNext(node, run, opt);
-    if (!next) return err("NO_NEXT", "选项没有可跳转的下一个节点");
-    return finishTransition(chk.s, run, next);
+    return finishTransition(chk.s, run, nr.nodeId);
   }
 
   /* 产出当前节点的结构化卡片描述。卡片系统只消费这个结构，不需要了解剧情规则。 */
@@ -1142,7 +1347,10 @@ Game.StoryEngine = (function () {
     } else if (node.type === "choice") {
       var visible = [];
       (node.options || []).forEach(function (o) {
-        if (o.when !== undefined && !evalCondition(o.when, run.variables)) return;
+        if (o.when !== undefined) {
+          var ores = evalStoryCondition(o.when, s, run.variables || {});
+          if (!ores.ok || !ores.value) return;
+        }
         visible.push({ id: o.id, title: o.title, description: o.description || "" });
       });
       content = {

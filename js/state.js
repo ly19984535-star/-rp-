@@ -133,7 +133,9 @@ Game.State = (function () {
       lastEndAt: 0,
       lastSettle: null,   // 上一次「结束本场」到底改了什么（调试面板用）
       lastSkip: null,     // 上一次因 duration 跳过时段时记下的信息
-      story: { version: 1, active: null, history: [] } // 通用剧情进度（独立于剧情包/媒体库，随重开回滚）
+      story: { version: 1, active: null, history: [] }, // 通用剧情进度（独立于剧情包/媒体库，随重开回滚）
+      // 世界状态新容器（旧字段仍留在原位置作为唯一权威，见 js/world-state.js）
+      worldState: (window.Game && Game.WorldState && Game.WorldState.createState) ? Game.WorldState.createState() : null
     };
   }
 
@@ -403,6 +405,8 @@ Game.State = (function () {
     if (window.Game && Game.InteractionEvents && Game.InteractionEvents.normalizeState) Game.InteractionEvents.normalizeState(p);
     // 通用剧情进度（旧存档没有 story 字段时补空；version 1 独立于存档 schema 版本）
     if (window.Game && Game.StoryEngine && Game.StoryEngine.normalizeState) Game.StoryEngine.normalizeState(p);
+    // 世界状态（扩展开关字段、穿着、历史；旧字段仍留在原物理位置，不复制权威数据）
+    if (window.Game && Game.WorldState && Game.WorldState.normalizeState) Game.WorldState.normalizeState(p);
     // 本场摘要已停用：旧存档里可能残留草稿，直接清掉，不再弹窗也不参与剧情
     delete p.summaryDraft;
     return p;
@@ -641,13 +645,21 @@ Game.State = (function () {
     return [lo, hi];
   }
 
-  /* 唯一改【玩家数值】的入口（事件 / 行动用）。
-   * 只接受 rules.playerStats 里声明过、且 type 是 number 的字段；
-   * 来源不明的键会被拒绝，并记录到调试日志。下限 / 上限按每个字段自己的 min / max。 */
-  function applyStats(delta, source) {
+  /* 兼容旧调用方的来源参数：已知角色映射；其余（如“手动修改”“事件：xxx”）按受信任的 system 处理 */
+  function legacyRole(source) {
+    var s = String(source == null ? "" : source);
+    if (["system", "story", "scheduler", "event", "action"].indexOf(s) >= 0) return s;
+    return "system";
+  }
+
+  /* 唯一改【玩家数值】的入口（兼容包装）：仍按旧规则夹取范围，实际写入转发 WorldState 并记历史。
+   * 只接受 rules.playerStats 里声明过、且 type 是 number 的字段；来源不明的键会被拒绝并记录日志。 */
+  function applyStats(delta, source, opts) {
     if (!delta) return [];
+    if (!state) return [];
     if (!state.playerStats) state.playerStats = defaultPlayerStats();
     var changed = [];
+    var effects = [];
 
     Object.keys(delta).forEach(function (key) {
       var def = playerDef(key);
@@ -655,24 +667,43 @@ Game.State = (function () {
         console.warn("未知的玩家数值字段被忽略：", key, "来源：", source);
         return;
       }
+      var inc = Number(delta[key]);
+      if (!isFinite(inc)) return;
       var range = numRange(def);
       var before = Number(state.playerStats[key]) || 0;
-      var after = clamp(before + Number(delta[key]), range[0], range[1]);
+      var after = clamp(before + inc, range[0], range[1]);
       if (after === before) return;
-      state.playerStats[key] = after;
       changed.push({ scope: "player", key: key, before: before, after: after, source: source });
+      effects.push({ path: "player." + key, operation: "set", value: after });
     });
 
+    if (effects.length && window.Game && Game.WorldState && Game.WorldState.applyEffects) {
+      Object.keys(delta).forEach(function (key) { if (playerDefs()[key]) Game.WorldState.ensureLegacyPlayerField(key); });
+      var ctx = Object.assign({}, opts || {}, {
+        state: state,
+        source: (opts && opts.role && legacyRole(opts.role)) || legacyRole(source),
+        reason: (opts && opts.reason) || ("数值变化（" + (source || "system") + "）"),
+        save: false
+      });
+      var res = Game.WorldState.applyEffects(effects, ctx);
+      if (!res.ok) {
+        console.warn("玩家数值更新被世界状态拒绝：", res.error && res.error.message);
+        return [];
+      }
+    } else if (effects.length) {
+      effects.forEach(function (e) { state.playerStats[e.path.slice("player.".length)] = e.value; });
+    }
     logChanges(changed, source);
     return changed;
   }
 
-  /* 唯一改【角色关系数值】的入口。
-   * deltas 形如 { colleague: { affection: +2, trust: +1 } }；每个角色只改自己的那份。 */
-  function applyCharStats(deltas, source) {
+  /* 唯一改【角色关系数值】的入口（兼容包装）：deltas 形如 { colleague: { affection: +2, trust: +1 } }。 */
+  function applyCharStats(deltas, source, opts) {
     if (!deltas) return [];
+    if (!state) return [];
     if (!state.charStats) state.charStats = defaultCharStats();
     var changed = [];
+    var effects = [];
 
     Object.keys(deltas).forEach(function (cid) {
       var char = charById(cid);
@@ -688,29 +719,52 @@ Game.State = (function () {
           console.warn("未知的角色数值字段被忽略：", key, "来源：", source);
           return;
         }
+        var inc = Number(delta[key]);
+        if (!isFinite(inc)) return;
         var range = numRange(def);
         var before = Number(state.charStats[cid][key]) || 0;
-        var after = clamp(before + Number(delta[key]), range[0], range[1]);
+        var after = clamp(before + inc, range[0], range[1]);
         if (after === before) return;
-        state.charStats[cid][key] = after;
         changed.push({ scope: "character", charId: cid, key: key, before: before, after: after, source: source });
+        effects.push({ path: "relationship[" + cid + "]." + key, operation: "set", value: after });
       });
     });
 
+    if (effects.length && window.Game && Game.WorldState && Game.WorldState.applyEffects) {
+      Object.keys(deltas).forEach(function (cid) {
+        Object.keys(deltas[cid] || {}).forEach(function (key) {
+          if (charDef(key)) Game.WorldState.ensureLegacyCharField(key);
+        });
+      });
+      var ctx = Object.assign({}, opts || {}, {
+        state: state,
+        source: (opts && opts.role && legacyRole(opts.role)) || legacyRole(source),
+        reason: (opts && opts.reason) || ("关系数值变化（" + (source || "system") + "）"),
+        save: false
+      });
+      var res = Game.WorldState.applyEffects(effects, ctx);
+      if (!res.ok) {
+        console.warn("角色关系数值更新被世界状态拒绝：", res.error && res.error.message);
+        return [];
+      }
+    } else if (effects.length) {
+      effects.forEach(function (e) {
+        var mm = /^relationship\[([^\]]+)\]\.(.+)$/.exec(e.path);
+        if (mm) {
+          if (!state.charStats[mm[1]]) state.charStats[mm[1]] = {};
+          state.charStats[mm[1]][mm[2]] = e.value;
+        }
+      });
+    }
     logChanges(changed, source);
     return changed;
   }
 
-  /* 手动设置某个玩家数值（「我的档案」面板用；类型按 rules 声明校验）。
-   * 以后新增 number / text / tags / bool 字段，这一入口直接可用。 */
-  function setPlayerStat(key, value, source) {
+  function normalizePlayerStatInput(key, value) {
     var def = playerDef(key);
     if (!def) return { ok: false, reason: "没有这个玩家数值：" + key };
-    if (!state.playerStats) state.playerStats = defaultPlayerStats();
     var type = def.type || "number";
-    var before = state.playerStats[key];
     var after;
-
     if (type === "number") {
       after = Number(value);
       if (!isFinite(after)) return { ok: false, reason: statLabel(key) + " 要填数字" };
@@ -726,13 +780,108 @@ Game.State = (function () {
     } else {
       after = value;
     }
+    return { ok: true, after: after };
+  }
 
-    var same = JSON.stringify(before) === JSON.stringify(after);
-    if (same) return { ok: true, changed: false };
-    state.playerStats[key] = after;
-    var rec = { scope: "player", key: key, before: before, after: after, source: source || "手动修改" };
-    logChanges([rec], source || "手动修改");
-    return { ok: true, changed: true, before: before, after: after };
+  function normalizeWorldFieldInput(fieldId, value) {
+    if (!window.Game || !Game.WorldState || !Game.WorldState.hasField(fieldId)) {
+      return { ok: false, reason: "没有这个世界状态字段：" + fieldId };
+    }
+    var f = Game.WorldState.getField(fieldId);
+    var t = f.type, after;
+    if (t === "number" || t === "integer") {
+      after = Number(value);
+      if (!isFinite(after)) return { ok: false, reason: (f.name || fieldId) + " 要填数字" };
+      if (t === "integer" && Math.floor(after) !== after) return { ok: false, reason: (f.name || fieldId) + " 要填整数" };
+    } else if (t === "boolean") {
+      after = value === true || value === "true" || value === 1 || value === "1";
+    } else if (t === "enum") {
+      after = value;
+      if (!f.options || f.options.indexOf(after) < 0) {
+        var matched = false;
+        for (var i = 0; f.options && i < f.options.length; i++) {
+          if (String(f.options[i]) === String(value)) { after = f.options[i]; matched = true; break; }
+        }
+        if (!matched) return { ok: false, reason: (f.name || fieldId) + " 的取值不在可选范围内" };
+      }
+    } else if (t === "array") {
+      if (Array.isArray(value)) after = value.slice();
+      else after = String(value == null ? "" : value).split(/[、,，]/).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (f.itemType === "number" || f.itemType === "integer") {
+        after = after.map(function (x) { return Number(x); });
+        for (var j = 0; j < after.length; j++) {
+          if (!isFinite(after[j])) return { ok: false, reason: (f.name || fieldId) + " 只能填数字" };
+          if (f.itemType === "integer" && Math.floor(after[j]) !== after[j]) return { ok: false, reason: (f.name || fieldId) + " 只能填整数" };
+        }
+      }
+      if (f.itemOptions) {
+        for (var k = 0; k < after.length; k++) {
+          if (f.itemOptions.indexOf(after[k]) < 0) return { ok: false, reason: (f.name || fieldId) + " 的取值不在可选范围内" };
+        }
+      }
+    } else if (t === "string" || t === "date" || t === "time") {
+      after = String(value == null ? "" : value).trim();
+    } else {
+      return { ok: false, reason: "该字段类型暂不支持在档案中直接编辑：" + t };
+    }
+    return { ok: true, field: f, after: after };
+  }
+
+  /* 「我的档案」批量保存：先全部校验，再作为一次 WorldState 事务提交（要么全成，要么全不变）。
+   * 条目可用 { key, value }（旧 rules.playerStats），也可用 { fieldId, value }（WorldState 玩家字段）。 */
+  function setPlayerStatsBatch(updates, source) {
+    if (!state) return { ok: false, reason: "没有可用的游戏状态" };
+    if (!state.playerStats) state.playerStats = defaultPlayerStats();
+    var label = source || "手动修改";
+    var list = Array.isArray(updates) ? updates : [];
+    var changed = [];
+    var effects = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i] || {};
+      if (it.fieldId) {
+        var wf = normalizeWorldFieldInput(it.fieldId, it.value);
+        if (!wf.ok) return { ok: false, reason: wf.reason };
+        var wget = window.Game && Game.WorldState ? Game.WorldState.get(it.fieldId, { state: state }) : { ok: false };
+        var wb = wget.ok ? wget.value : wf.field.default;
+        if (JSON.stringify(wb) === JSON.stringify(wf.after)) continue;
+        changed.push({ scope: "worldState", fieldId: it.fieldId, path: it.fieldId, before: wb, after: wf.after, source: label });
+        effects.push({ path: it.fieldId, operation: "set", value: wf.after });
+        continue;
+      }
+      var key = it.key;
+      var norm = normalizePlayerStatInput(key, it.value);
+      if (!norm.ok) return { ok: false, reason: norm.reason };
+      var before = state.playerStats[key];
+      if (JSON.stringify(before) === JSON.stringify(norm.after)) continue;
+      changed.push({ scope: "player", key: key, before: before, after: norm.after, source: label });
+      effects.push({
+        path: key === "outfit" ? "player.outfit.legacyText" : "player." + key,
+        operation: "set", value: norm.after
+      });
+    }
+    if (!changed.length) return { ok: true, changed: [] };
+    if (window.Game && Game.WorldState && Game.WorldState.applyEffects) {
+      changed.forEach(function (c) {
+        if (c.scope === "player" && c.key !== "outfit" && Game.WorldState.ensureLegacyPlayerField) Game.WorldState.ensureLegacyPlayerField(c.key);
+      });
+      var res = Game.WorldState.applyEffects(effects, {
+        state: state, source: legacyRole(source), reason: "手动修改（" + label + "）", save: false
+      });
+      if (!res.ok) return { ok: false, reason: res.error && res.error.message ? res.error.message : "保存失败" };
+    } else {
+      changed.forEach(function (c) { if (c.scope === "player") state.playerStats[c.key] = c.after; });
+    }
+    logChanges(changed, label);
+    return { ok: true, changed: changed };
+  }
+
+  /* 手动设置单个玩家数值（兼容旧接口；内部走批量事务） */
+  function setPlayerStat(key, value, source) {
+    var res = setPlayerStatsBatch([{ key: key, value: value }], source);
+    if (!res.ok) return { ok: false, reason: res.reason };
+    if (!res.changed.length) return { ok: true, changed: false };
+    var c = res.changed[0];
+    return { ok: true, changed: true, before: c.before, after: c.after };
   }
 
   /* 一次读出所有角色的关系数值（界面「我的档案」/调试面板用） */
@@ -1111,6 +1260,7 @@ Game.State = (function () {
     applyStats: applyStats,
     applyCharStats: applyCharStats,
     setPlayerStat: setPlayerStat,
+    setPlayerStatsBatch: setPlayerStatsBatch,
     charStatsOf: charStatsOf,
     statLabel: statLabel,
     playerDef: playerDef,

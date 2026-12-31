@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
-> 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`、`docs/内容包规范.md` 与 `docs/数据结构说明.md`；剧情卡片/媒体/表现层看 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
-> 最后核验：2027-01-01，自动测试 53 项、浏览器冒烟测试 139 项全部通过。
+> 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`、`docs/世界状态系统.md`、`docs/内容包规范.md` 与 `docs/数据结构说明.md`；剧情卡片/媒体/表现层看 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
+> 最后核验：2027-01-01，自动测试 **64 项**、浏览器冒烟测试 **146 项**全部通过（世界状态系统加入后；此前基线 53/139）。
 
 ## 1. 项目一句话
 
@@ -9,16 +9,17 @@
 
 ## 2. 开始工作前必须做
 
-1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节；涉及事件包/动作包/角色行为画像时再读 `docs/内容包规范.md`；涉及剧情卡片/媒体库/表现层时再读 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
+1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节；涉及世界状态/自定义属性/剧情效果/双池状态评分时必读 `docs/世界状态系统.md`；涉及事件包/动作包/角色行为画像时再读 `docs/内容包规范.md`；涉及剧情卡片/媒体库/表现层时再读 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
 2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 53 项）
-   - `node tests\browser-smoke.js`（Edge 无头，当前 139 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 64 项）
+   - `node tests\browser-smoke.js`（Edge 无头，当前 146 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
+   注：项目没有构建系统，不存在 `tools/build.py`，不要执行/声称执行过 `python tools/build.py --check`。
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
 4. 不确定的现有实现先读源码，不要凭本文件猜测细节。
 
 ## 3. 当前状态（改代码前先看）
 
-- 存档版本：`SAVE_VERSION = 6`（`js/state.js`）；旧 v5 自动迁移。2027-01-01 起新增增量字段 `state.story`（`version:1`，`active/history`）与 `playerStats.name`，旧档缺失由 `StoryEngine.normalizeState` / `State.normalize` 自动补齐，不升存档版本号。
+- 存档版本：`SAVE_VERSION = 6`（`js/state.js`）；旧 v5 自动迁移。2027-01-01 起新增增量字段 `state.story`（`version:1`，`active/history`）与 `playerStats.name`，旧档缺失由 `StoryEngine.normalizeState` / `State.normalize` 自动补齐，不升存档版本号；同日新增 `state.worldState`（`version:1`，`values / characters / flags / outfit:{slots,items} / history / historySeq`），旧档缺失由 `WorldState.createState()/normalizeState()` 补齐，旧 `playerStats / charStats / day / slotIndex / place` 仍是唯一权威值，WorldState 只做映射/别名，不复制第二份；`State.reset()` 清空世界进度但保留字段定义。
 - IndexedDB 版本：**`DB_VERSION = 3`**（`js/store.js`）；`saves` 保持原结构，依次新增独立对象仓库 `contentPacks`、`storyPacks`、`media`；升级只建缺失仓库，不删库不清档。localStorage 回退：存档键 `textgame.save.v2`，内容库 `textgame.contentpacks.v1`，剧情库 `textgame.stories.v1`，媒体库 `textgame.media.v1`。
 - 阶段八已实现：
   - **大世界自然文本回复**：不加任何标记，不要求 `【可见】/【心理】`；提示词为正向自然叙述说明 + 自然示例。
@@ -44,13 +45,20 @@
     - `js/story-cards.js`：文本/输入/单选/图片/GIF/视频/结束七类卡片渲染与交互转发；输入校验错误内联；防连点；图片 contain/cover；视频 `controls` 不默认自动播放；媒体加载失败占位与对象 URL 释放；所有文本转义；卡片不读变量、不决定分支、不直接改状态。
     - `js/story-ui.js`：独立 `#story-layer` 全屏剧情层、顶栏「继续剧情」、刷新自动恢复 `running` 剧情、结束卡（`status:"ended"` 仍渲染一次，返回聊天关闭后不再自动弹出）、最小化/关闭释放媒体 URL、设置页「剧情与媒体资源」→「剧情与媒体库」面板（剧情 JSON 预览/同 ID 冲突保留或替换/查看/启停/开始试玩/导出/卸载；媒体导入/用量配额/预览/引用二次确认删除）；`examples/story-demo.json` 最小示例。
     - 重开：`State.reset()` 清空 `state.story.active/history` 与 `playerStats.name`，保留模型配置、角色卡（含世界书）、头像、内容包、剧情包与媒体资源库；导出/导入存档不含剧情包与媒体库。
+  - **世界状态系统与可扩展属性架构（2027-01-01 新增）**：
+    - `data/world-fields.js` 集中声明 `worldFields / worldFieldOverrides / outfitSlots / worldSlotClock`：世界 `world.day(别名 date) / slot / time(派生只读) / place / weather / season`、`story.flags`（开放命名空间，键正则限制并禁原型污染键）、玩家外观 `player.appearance.hairStyle/hairColor/eyeColor`、身体 `player.body.bust/waist/hips`、`player.outfit`（虚拟结构）与 `player.outfit.legacyText`、旧字段元数据覆写（`player.name`、`stamina/stress/height/weight`、`relationship.affection/trust`）。
+    - `js/world-state.js`（`Game.WorldState`）：9 类字段（string/number/integer/boolean/enum/date/time/array/object）注册表与校验；来源 `system/story/scheduler/event/action/model`，`model` 不可直接写；`get/getMany/set/add/remove/applyEffects/validateEffectsStatic/proposeChanges`（模型建议仅 `allowModelSuggest` 且 dry-run 不落盘）；事务快照回滚、全成或全不变、`save:false` 批量只保存一次、`dryRun` 不写历史、历史上限 500、`getHistory` 多条件筛选；`validateCondition/evaluateCondition`（`eq/neq/gt/gte/lt/lte/in/contains/exists` + `all/any/not`，支持 `relationship[self]/[focus]`，缺上下文 `MISSING_CONTEXT`）；`getModelContext` 防泄漏（仅 `modelReadable` + `modelVisibleTo` 匹配，关系只读自己）；穿着 10 槽位（`jewelry/accessory` 多件）`defineOutfitItem/equipItem/unequipSlot/getOutfit/getOutfitSummary`（无结构化穿着回退旧 `playerStats.outfit`）；评分字段 `validateScoreFields/computeScoreFields`。
+    - 接入：`js/state.js` 初始化/规范化 worldState，旧 `applyStats/applyCharStats/setPlayerStat/setPlayerStatsBatch` 转发 WorldState 并保留旧夹取与 `statLog`，批量保存支持旧 `key` 与新 `fieldId` 混合；`js/model.js` 的 `relationStateLine/playerContextBlock` 改读 `getModelContext`（姓名空仍不输出【玩家资料】）；`js/scheduler.js` 结算与时段/地点写入带来源；`js/character-context.js` 关系统一读取；`js/ui.js`「我的档案」自动渲染玩家 `worldValue` 可编辑字段并走一次批量事务，越界 toast 拒绝。
+    - 剧情引擎：节点 `when/fallbackNodeId/effects`、选项 `when/effects`；`evalStoryCondition` 支持旧变量条件与新 `{path}` 条件混用，错误码 `CONDITION_ERROR / NODE_UNAVAILABLE / CONDITION_LOOP / STATE_EFFECT_FAILED / OPTION_UNAVAILABLE / PLAYER_WRITE_FAILED`；节点/选项效果为事务，失败整批回滚、不写变量/choices/不跳转；`writeTo:"player.*"` 走 story 事务（`outfit` 映射 `player.outfit.legacyText`）；旧示例/旧变量剧情兼容。
+    - 双池：事件/动作条目支持 `stateConditions:{require,exclude}`、`scoreFields`、`requiresFields`（顶层与条目级）；评分字段须字段声明 `eventScoring/actionScoring`；声明 `scoreFields` 时权重允许 `stateFit`，未写运行期自动补 `0.15` 再归一；缺字段/未授权/条件不满足写入排除 reasons；旧包完全兼容。
+    - 文档：新增 `docs/世界状态系统.md`；同步 `README.md`、`AGENTS.md`、`docs/开发说明书.md`、`docs/数据结构说明.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/剧情节点执行规则.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-023）。
   - 文档：`docs/开发说明书.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/卡片类型说明.md`、`docs/剧情节点执行规则.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`、`docs/如何新增卡片类型.md`、`docs/如何编写剧情JSON.md`、`docs/如何导入和测试剧情包.md`、`docs/数据结构说明.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
   - 世界书关键词触发引擎（只有 `worldbook` 空槽位与 `character_book` 数据保存）；
   - 具体 Tavo 风格正则/高级渲染规则、把 `extensions.shiguang.renderRules` 自动加载进渲染管线；
   - 酒馆 V3 图片/资产解析、压缩 `iTXt` PNG 角色卡读取；
   - 将角色渲染规则产生的 `visibility` 反馈给记忆隔离（目前 `visibility` 只是分段元数据）；
-  - 事件/动作的 `effects` 数值/剧情结算（好感、flag 等后续接入）；真实大模型 API 的元数据输出稳定性尚未实测（当前只用模拟/桩/无头浏览器验证）；
+  - 事件/动作条目自定义的 `effects` 自动结算（WorldState 事务/条件/`stateFit` 评分已接入，条目 `effects` 仍只是兼容保留字段）；`requiresFields` 目前只做导入期依赖校验、不做运行期缺值排除；真实大模型 API 的元数据输出稳定性尚未实测（当前只用模拟/桩/无头浏览器验证）；
   - 内容包编辑界面（当前只有导入/预览/导出/启停/卸载/查看，不能在 UI 里新增条目或直接改内嵌 JSON）；从网络 URL 拉取内容包（当前只接受本地 JSON 文件）；内容包签名/版本升级迁移（只按 `packId` 整包替换）。
   - 剧情/表现层视觉设置：气泡透明度调节、自定义聊天背景、按发言人自动切换背景、角色专属主题、毛玻璃/渐变/动画效果、完整聊天界面改版（目前只建立 `Presentation` 数据接口与主题/背景解析约定，未实现用户设置或实际切换）。
   - 剧情包完整 ZIP 分享打包（已预留 `MediaStore.getBytes / exportManifest` 与剧情 JSON 导出，未实现打包/解包 UI）；可视化剧情编辑器（剧情 JSON 仅支持文件导入，面板可查看节点/试玩，不能在线编辑节点）；多选 `choice`（`multiSelect:true` 明确拒绝）；真实大模型按剧情脚本自然语言演出的端到端实测未做（目前为模拟/浏览器链路测试）。
@@ -60,7 +68,7 @@
 
 ```
 （仓库根目录；本地文件夹名通常为 text-game/）
-├─ index.html            页面结构 + 脚本加载顺序（data/prompts.js → data/render-rules.js → … → data/characters.js → data/actions.js → data/interaction-events.js → … → js/store.js → js/ccard.js → js/presentation.js → js/state.js → js/media-store.js → js/story-engine.js → js/story-cards.js → … → js/ui.js → js/story-ui.js → js/main.js）
+├─ index.html            页面结构 + 脚本加载顺序（… data/rules.js → data/world-fields.js → … → js/presentation.js → js/world-state.js → js/state.js → … → js/ui.js → js/story-ui.js → js/main.js）
 ├─ css/style.css         全部样式（末尾含剧情卡片/媒体库 `.story-*` / `.lib-*` 样式）
 ├─ examples/
 │  └─ story-demo.json    最小可运行剧情包示例（demo.first-step，8 节点，不带媒体）
@@ -76,10 +84,12 @@
 │  ├─ 如何新增卡片类型.md 新卡片类型改动清单与兼容要求
 │  ├─ 如何编写剧情JSON.md
 │  ├─ 如何导入和测试剧情包.md
-│  ├─ 数据结构说明.md    存储分层、state.story、storyPacks/media、表现信封
+│  ├─ 世界状态系统.md   字段/类型/权限/读写 API/事务/历史/条件/模型上下文/穿着/双池/扩展方式
+│  ├─ 数据结构说明.md    存储分层、state.story/worldState、storyPacks/media、表现信封
 │  ├─ CHANGELOG.md       阶段七/阶段八/剧情卡片改动记录
 │  └─ 决策记录.md        关键设计决策（无标记、渲染空位、原生 V2、五层分离等）
 ├─ data/
+│  ├─ world-fields.js    世界状态字段定义/旧字段元数据覆写/穿着槽位/时段时钟（2027-01-01）
 │  ├─ rules.js           玩家数值库（2027-01-01 新增文本字段 `name` 玩家姓名）/ 角色数值库（好感/信任）/ 行动消耗 / 分模式 reply.maxTokens
 │  ├─ places.js          地点与各时段氛围
 │  ├─ characters.js      默认角色（原生酒馆 V2 卡）；默认数据不要原地改
@@ -94,7 +104,8 @@
 │  ├─ store.js           IndexedDB v3（saves + contentPacks + storyPacks + media）/ localStorage 回退（各库独立键）
 │  ├─ ccard.js           酒馆角色卡规范化/宏/JSON/PNG tEXt/CRC32/Base64/UTF-8
 │  ├─ presentation.js    表现信封/主题注册/背景解析/卡片表现元数据（不操作 DOM）
-│  ├─ state.js           存档 v6（含 state.story 增量与 playerStats.name）、charCards、charAvatars、charStats、playerStats、迁移
+│  ├─ world-state.js    WorldState：字段注册表、统一读写、效果事务/回滚/历史、条件、模型上下文、结构化穿着、评分字段（2027-01-01）
+│  ├─ state.js           存档 v6（含 state.story 与 state.worldState 增量）、旧档迁移、旧数值接口委托 WorldState、玩家档案批量事务
 │  ├─ media-store.js     媒体资源库：格式识别、大小限制、去重、索引/存储、引用保护、URL 释放、预留导出
 │  ├─ story-engine.js    剧情包校验/导入/启停/卸载/导出；节点执行、条件、变量、guard、进度持久化、modelContext
 │  ├─ story-cards.js     七类剧情卡片渲染/绑定/媒体加载/错误占位/URL 释放
@@ -116,8 +127,8 @@
 │  ├─ debug.js           调试面板（数值、记忆视角、互动调度双池区块含停用包与行为画像、调用列表、存档等）
 │  └─ main.js            启动入口（State → ContentPacks → MediaStore → StoryEngine → Scheduler/UI/StoryUI）
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，53 项）
-   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（139 项）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，64 项）
+   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（146 项）
 ```
 
 ## 5. 核心不变量（不要破坏）
@@ -151,6 +162,16 @@
 - 存储兼容：`DB_VERSION=3` 升级只新增 `storyPacks`、`media` 仓库，保留 `saves`/`contentPacks`；`state.story` 为带版本增量，旧档缺字段自动补齐，坏 active 清理不崩；重开/存档导出不得删除或带走剧情包与媒体资源库。
 - 表现层当前只提供数据接口（`Presentation`），**不要**声称已实现透明气泡、自定义聊天背景、角色背景自动切换、毛玻璃或渐变效果；未来视觉改版只改表现层/设置层/CSS，不改剧情脚本与引擎。
 
+### 世界状态系统（2027-01-01）
+- 旧字段唯一权威：`playerStats / charStats / state.day·slotIndex·place` 仍存原位置，`WorldState` 只做映射/别名/校验/历史，不得在 `worldState.values` 复制旧值；`world.time` 为只读派生，`player.outfit` 为虚拟结构，禁止直接 set。
+- `state.worldState` 始终由 `createState()/normalizeState()` 初始化；旧档自动补默认、非法值回退默认、重复规范化幂等；`State.reset()` 清空世界进度（回默认）但字段定义保留；历史最多 500 条。
+- 所有写入必须带合法来源 `system/story/scheduler/event/action`；`model` 永远不可直接写；`proposeChanges` 只允许 `allowModelSuggest` 非只读字段并 dry-run，不落盘不写历史不保存；越界/超限/只读/未知字段明确报错，不能静默夹取或忽略（旧 `applyStats/applyCharStats` 保留旧夹取仅作用于数字玩家/角色旧数值）。
+- `applyEffects` 全成或全不变：失败恢复快照、不写历史、不保存；`save:false` 时整批最后只保存一次；`dryRun` 不写历史不保存；损坏/越权效果不得部分生效。
+- 模型上下文只输出 `modelReadable` 且 `modelVisibleTo` 匹配的字段（关系仅 `self`，其他角色关系不得泄漏）；`player.stamina/stress/body.*/outfit.legacyText` 不进入模型；姓名空时不注入【玩家资料】。
+- 剧情 `when/fallbackNodeId/effects` 与选项 `effects` 必须静态校验；运行期条件/效果错误返回明确错误码且不改 `run`（效果失败不写变量/choices/不跳转）；`fallbackNodeId` 必须伴随 `when` 且目标存在；`when` 链深度上限 16。
+- 双池只对显式声明 `scoreFields` 的条目启用 `stateFit`（未写权重补 0.15 再归一）；评分字段必须带对应 `eventScoring/actionScoring`；缺字段在导入/运行期明确报错并排除，不能用 0 代替；旧包无这些字段时行为与维度不变。
+- 档案 UI 只自动渲染 `scope:"player"`、`storage.type:"worldValue"`、可编辑、非 object 的字段；保存必须走一次 `State.setPlayerStatsBatch` 事务并 `State.save()`，失败整批不改。
+
 ### 记忆与隔离
 - 记忆记录类型：`say` / `narrator` / `summary` / `inner`；`inner` 仅为旧记录兼容，新回复不产生。
 - 大世界回复统一走 `Memory.appendWorldReply`：整段为一条 `say`，`witnesses` 为在场全部；不再自动拆内心。
@@ -175,7 +196,8 @@
 - 规则返回的 `visibility` 当前只是元数据，不会自动改变记忆隔离，别在文档/回复里声称已隔离。
 
 ### 测试
-- Node 测试加载顺序在 `tests/run-tests.js` 的 `LOAD_FILES`，必须和 `index.html` 依赖顺序一致（注意 `js/ccard.js → js/presentation.js → js/state.js → js/media-store.js → js/story-engine.js → js/story-cards.js`，以及 `js/content-rules.js` → `js/character-context.js` → `js/actions.js` → `js/interaction-events.js` → `js/content-packs.js` 顺序）。
+- Node 测试加载顺序在 `tests/run-tests.js` 的 `LOAD_FILES`，必须和 `index.html` 依赖顺序一致（`data/world-fields.js` 在 `data/rules.js` 之后、`js/world-state.js` 在 `js/presentation.js` 与 `js/state.js` 之间；以及 `js/ccard.js → js/presentation.js → js/world-state.js → js/state.js → js/media-store.js → js/story-engine.js → js/story-cards.js`、`js/content-rules.js → js/character-context.js → js/actions.js → js/interaction-events.js → js/content-packs.js` 顺序）。
+- 世界状态测试：T48–T58 覆盖字段/边界/旧权威/权限/模型建议/事务回滚/保存次数/dryRun/历史上限/旧档迁移/重开/story.flags/穿着/模型上下文/剧情 effects 与 fallback/双池条件评分；浏览器 B17 覆盖真实刷新持久化、档案面板渲染/保存/越界拒绝、页面内剧情条件节点效果。
 - 测试里 `require` 的是 vm 沙盒里的对象：比较对象用 `J(x)` 转纯 JSON；跨 realm RegExp 用 `Object.prototype.toString.call(v) === "[object RegExp]"` 判断。
 - `tests/browser-smoke.js` 中打开 `textgame` IndexedDB 的版本断言需与 `DB_VERSION` 保持一致（当前 3，仓库为 `saves/contentPacks/storyPacks/media`）；Windows 下测试用临时 profile 名（`textgame-smoke-`）清理无头 Edge 进程树，避免残留实例复用端口导致 IndexedDB 串档；不要误杀用户正常浏览器。
 - 跑 `tests/run-tests.js` 若旧断言失败，先判断是行为变更还是 bug；行为变更要同步改断言并说明原因。
@@ -204,16 +226,17 @@
 - 不要把 `存档备份/`、zip 或个人存档上传到代码仓库。
 - 导入 PNG 角色卡只支持未压缩 `tEXt` 的 `chara/ccv3`；遇到 `iTXt` 应明确报错而不是覆盖。
 - 内置包的 `packId` 以 `builtin.` 开头，导出 JSON 直接再导入会被校验拒绝；若要做自定义包，复制导出 JSON 后改一个新的 `packId`。
-- 剧情/媒体改动后要同时核对 `tests/run-tests.js` 的 `LOAD_FILES` 和 `index.html` 脚本顺序；`presentation.js` 必须在 `state.js`/`story-engine.js` 之前，`media-store.js` 在 `story-engine.js` 之前，`story-ui.js` 在 `ui.js` 之后、`main.js` 之前。
+- 剧情/媒体/世界状态改动后要同时核对 `tests/run-tests.js` 的 `LOAD_FILES` 和 `index.html` 脚本顺序；`data/world-fields.js` 在 `data/rules.js` 之后，`world-state.js` 在 `presentation.js` 之后、`state.js` 之前；`media-store.js` 在 `story-engine.js` 之前，`story-ui.js` 在 `ui.js` 之后、`main.js` 之前。
+- 世界状态改动后同时跑两套测试；`python tools/build.py --check` 不存在，不能当作验收命令。
 - 剧情结束卡渲染依赖 `StoryUI.renderActive()` 允许 `status === "ended"` 的当前运行；`StoryEngine.isActive` 仍然只对 `running` 为真（刷新不自动弹已结束剧情），改这里别把结束卡一起隐藏。
 - 浏览器测试的 B16 用 `canvas.captureStream + MediaRecorder` 生成真实 WebM（失败才退回假 MP4）；若测试报 `ui_photo` 已存在或导入被复用，先确认没有上次残留的无头 Edge 占着 9333 端口/旧 profile（脚本已按临时 profile 清理，但手动调试脚本也要清理）。
 - 媒体对象 URL 必须成对释放；`tests/browser-smoke.js` 断言 `MediaStore.activeUrlCount()`，修改卡片/面板加载逻辑后要重新验证无泄漏。
 
 ## 8. 每次交付清单
 
-- [ ] 测试通过：`node tests\run-tests.js`（53）、`node tests\browser-smoke.js`（139）
+- [ ] 测试通过：`node tests\run-tests.js`（64）、`node tests\browser-smoke.js`（146）
 - [ ] 新/改行为有对应测试
-- [ ] `README.md`、`docs/` 已同步（内容包/画像改动同步 `docs/内容包规范.md`；剧情/媒体/表现层改动同步对应文档与 `docs/数据结构说明.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`）
+- [ ] `README.md`、`docs/` 已同步（世界状态改动同步 `docs/世界状态系统.md` 与 `docs/数据结构说明.md`；内容包/画像改动同步 `docs/内容包规范.md`；剧情/媒体/表现层改动同步对应文档与 `docs/CHANGELOG.md`、`docs/决策记录.md`）
 - [ ] 没有遗留调试代码、密钥、个人存档
 - [ ] 已按要求提交并推送 GitHub `main`（若用户本轮要求；本轮项目长期约定每次改动完成同步推送）
 - [ ] 给用户“点哪一步、看什么”的验收路径

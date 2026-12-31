@@ -2,13 +2,34 @@
 
 纯前端，双击就能玩；接真实模型时多一个可选的小转发脚本（只在你自己电脑上跑）。
 
-> **当前版本变更（2027-01-01，最新）**：按《拾光剧情卡片系统与界面表现层基础架构委托书 v1.0》新增 **通用剧情卡片系统 + 独立剧情引擎 + 媒体资源库 + 表现层解耦**。支持文本、输入、单选、图片、GIF、视频、结束七类卡片；剧情通过独立 JSON 剧情包导入，节点跳转/条件分支/变量/进度由 `StoryEngine` 控制，不依赖模型决定；玩家输入可把姓名写入统一玩家资料 `playerStats.name` 并进入大世界/微信模型上下文；图片/GIF/视频存独立媒体库（IndexedDB `media`，按文件头识别、大小限制、去重、引用保护、对象 URL 释放），剧情 JSON 只写 `assetId`；`Presentation` 表现信封把消息/卡片数据与视觉样式分离并预留主题/背景接口（本次不实现透明气泡、自定义背景或自动切换）。管理入口在设置页「剧情与媒体资源」；新增 `examples/story-demo.json` 最小示例。当前测试：自动 **53 项**、浏览器冒烟 **139 项**全部通过（新增 T40–T47、B16）。详见 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
+> **当前版本变更（2027-01-01，最新）**：新增 **《拾光》世界状态系统与可扩展属性架构**。`data/world-fields.js` 集中声明世界（天数/时段/时钟/地点/天气/季节/剧情标记）、玩家外观（发型/发色/瞳色）、身体（胸围/腰围/臀围）、旧穿着文本、关系与结构化穿着槽位；`js/world-state.js`（`Game.WorldState`）提供统一字段注册表、读写/条件/效果事务与回滚、500 条变更历史、dry-run 与模型建议预览、防泄漏的模型上下文、剧情 `story.flags` 与穿着 API。旧 `playerStats / charStats / state.day·slotIndex·place` 仍是唯一权威值，通过存储映射与别名适配，不复制第二份。玩家新字段可在「我的档案」自动显示并一次事务保存；剧情节点/选项新增 `when / fallbackNodeId / effects` 与效果回滚；事件包/动作包新增 `stateConditions / scoreFields / requiresFields` 与 `stateFit` 维度（默认权重 0.15）；新增 `docs/世界状态系统.md`。存档仍 `SAVE_VERSION = 6`、`state.worldState.version = 1`，旧档自动补默认且幂等。当前测试：自动 **64 项**、浏览器冒烟 **146 项**全部通过（新增 T48–T58、B17）。详见 `docs/世界状态系统.md`。
+
+> 上一版（2027-01-01）：按《拾光剧情卡片系统与界面表现层基础架构委托书 v1.0》新增 **通用剧情卡片系统 + 独立剧情引擎 + 媒体资源库 + 表现层解耦**。支持文本、输入、单选、图片、GIF、视频、结束七类卡片；剧情通过独立 JSON 剧情包导入，节点跳转/条件分支/变量/进度由 `StoryEngine` 控制，不依赖模型决定；玩家输入可把姓名写入统一玩家资料 `playerStats.name` 并进入大世界/微信模型上下文；图片/GIF/视频存独立媒体库（IndexedDB `media`，按文件头识别、大小限制、去重、引用保护、对象 URL 释放），剧情 JSON 只写 `assetId`；`Presentation` 表现信封把消息/卡片数据与视觉样式分离并预留主题/背景接口（本次不实现透明气泡、自定义背景或自动切换）。管理入口在设置页「剧情与媒体资源」；新增 `examples/story-demo.json` 最小示例。当前测试：自动 **53 项**、浏览器冒烟 **139 项**全部通过（新增 T40–T47、B16）。详见 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
 
 > 上一版（2026-12-31）：新增 **内容包管理与角色行为画像**。事件包（`interaction-events`）和动作包（`actions`）可在设置页「事件与动作内容库」预览、导入、导出、启用/停用、卸载；内容包独立持久化（IndexedDB `contentPacks` 对象仓库 / localStorage 独立键），不随存档或重开清除；同 `packId` 冲突必须明确选择取消 / 保留 / 替换，条目 ID 全局冲突校验，写入失败不破坏现有内容；进行中的互动会保存事件快照，停用或卸载事件包后仍能跑完当前互动。角色卡可在 `data.extensions.shiguang.behaviorProfile` 声明七维行为画像（主动性、身体亲密偏好、情绪表达、社交偏好、新鲜事物接受度、情感开放度、关系推进速度），事件/动作的性格分与动作的关系推进速度会读取画像做软评分，硬性准入与玩家拒绝优先，画像不绕过同意/门槛，NPC 间严格隔离；默认角色不预填画像，未声明时全为中性 0.5，旧行为不变。同时重开了的互动/动作快照与历史保留规则、行为画像调试展示。当时测试：自动 45 项、浏览器冒烟 103 项全部通过（T35–T39、B15）。详见 `docs/内容包规范.md`。
 
 > 上一版（2026-12-31）：动作系统升级为 **「互动事件池 + 动作池」双机制**。事件与动作各自走「硬性准入 + 动态评分 + 重复惩罚 + 高分候选窗口（默认 5）+ 加权随机」，模型不选动作 id，只在回复末尾上报 `playerSignals`；不增加任何模型调用，元数据不进入正文和记忆；动作不直接改好感/信任/时间/事件，微信私聊不注入事件或动作。**「本场摘要」已停用**，「重开 / 重新开始」只回滚游戏内容并保留模型配置（接口/模型/密钥/采样参数/模式）、角色卡（含世界书）和自定义头像。
 
-## 通用剧情卡片系统与表现层基础架构（2027-01-01 最新）
+## 世界状态系统与可扩展属性架构（2027-01-01 最新）
+
+| 项目 | 现在怎么做 |
+|---|---|
+| 字段与注册表 | `data/world-fields.js` 声明 `worldFields / worldFieldOverrides / outfitSlots / worldSlotClock`；`js/world-state.js` 注册字段（9 种类型：`string / number / integer / boolean / enum / date / time / array / object`），校验默认值、范围、枚举、长度、数组上限；注册冲突明确报错，运行期 `registerField` 同样生效 |
+| 内置字段 | `world.day/slot/time/place/weather/season`、`story.flags`、`player.appearance.hairStyle/hairColor/eyeColor`、`player.body.bust/waist/hips`、`player.outfit`（虚拟结构）与 `player.outfit.legacyText`、`player.name`、`relationship.affection/trust`；旧数值字段旧位置唯一权威，WorldState 用映射/别名适配，不复制 |
+| 权限与来源 | 来源 `system / story / scheduler / event / action / model`；`model` 不可直接写（`MODEL_WRITE_FORBIDDEN`）；只读/受保护/虚拟字段受 `writeRoles` 限制；模型建议走 `proposeChanges`（仅 `allowModelSuggest` 字段，dry-run 不落盘） |
+| 事务与历史 | `applyEffects` 单次最多 64 条，全成或全不变（快照回滚）；失败不写历史不保存；成功逐条写历史（最多 500 条，支持 `limit/path/fieldId/source/operation/characterId/sinceSeq/all/nodeId/choiceId` 筛选）；`dryRun/validateOnly` 不写历史不保存；`save:false` 批量操作只统一保存一次 |
+| 条件与占位符 | `OPS = eq / neq / gt / gte / lt / lte / in / contains / exists`，`all / any / not` 可嵌套；支持 `relationship[self].*` / `relationship[focus].*`，缺上下文明确报 `MISSING_CONTEXT`，未注册路径/类型不符不静默当 false |
+| 剧情接入 | 节点新增 `when / fallbackNodeId / effects`，选项新增 `effects`；`when` 不满足走 fallback（最多 16 层，超限 `CONDITION_LOOP`，无 fallback `NODE_UNAVAILABLE`）；节点/选项效果失败 `STATE_EFFECT_FAILED` 并回滚，不写变量/不跳转；`writeTo:"player.*"` 走 story 事务；旧局部变量条件与新 `{path}` 条件可混用，求值错误 `CONDITION_ERROR` |
+| 双池接入 | 事件/动作条目新增可选 `stateConditions.require/exclude`、`scoreFields`、`requiresFields`；声明 `scoreFields` 时权重允许 `stateFit`，未写时运行期自动补 `0.15` 再归一；评分字段须字段声明 `eventScoring/actionScoring`；缺字段/未授权/条件不满足写入排除 reasons；旧包完全兼容 |
+| 模型上下文与穿着 | `getModelContext(charId)` 只输出 `modelReadable` 且 `modelVisibleTo` 匹配的字段，关系只读自己（`self`）；`model.js` 大世界/微信共用，姓名空仍不注入【玩家资料】；结构化穿着 10 槽位（`jewelry/accessory` 多件槽），`equipItem / unequipSlot / defineOutfitItem / getOutfitSummary`，无结构化穿着回退旧 `playerStats.outfit` |
+| 状态与 UI | 存档 `version:6` 不升版，新增 `state.worldState = {version:1, values, characters, flags, outfit:{slots,items}, history, historySeq}`；旧档自动补默认、幂等、重开清空世界进度保留字段定义；「我的档案」自动渲染玩家 `worldValue` 可编辑字段（数字/枚举/布尔/文本/日期/时间/数组），批量保存走一次事务（旧 `key` 与新 `fieldId` 可混合），越界 toast 拒绝 |
+| 扩展方式 | 新增自定义属性只需在 `data/world-fields.js` 的 `worldFields` 加字段定义（或运行期 `registerField`）：自动默认/校验/持久化、可选模型可见、可选双池评分权限、档案面板自动出现；无需改 `state.js / model.js / story-engine.js / ui.js`。详见 `docs/世界状态系统.md` 第 11 节 |
+| 测试 | 自动 **64 项**（新增 T48–T58：字段类型/边界/旧权威、权限/模型建议、事务回滚/保存次数/dryRun/历史上限、旧档迁移/重开、story.flags、穿着、模型上下文与动态注册、剧情 when/fallback/effects/回滚、双池条件评分、模块接入、条件操作符/关系占位符）；浏览器冒烟 **146 项**（新增 B17：真实 `file://` 页面刷新持久化、档案新字段渲染/保存/越界拒绝、页面内剧情条件与节点效果链路）；全部通过 |
+| 文档 | 新增 `docs/世界状态系统.md`；同步 `README.md`、`AGENTS.md`、`docs/开发说明书.md`、`docs/数据结构说明.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/剧情节点执行规则.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-023） |
+
+> 已知边界：项目无构建脚本，`python tools/build.py --check` 不存在、无法执行；剧情效果与节点跳转不是跨引擎全局原子事务（效果事务失败会回滚，但效果成功后进入目标节点失败不会回滚已生效效果）；`state.flags`（旧事件运行标记）与 `story.flags` 并存不迁移；剧情运行期关系占位符需要角色上下文，当前未绑定会明确报 `CONDITION_ERROR`；档案 UI 只自动渲染玩家 `worldValue` 可编辑字段，不直接编辑 `object` 类型。
+
+## 通用剧情卡片系统与表现层基础架构（2027-01-01）
 
 | 项目 | 现在怎么做 |
 |---|---|
@@ -166,8 +187,8 @@ calls: [ … 一条记录新增 channel: "phone"|"scene", chatType, chatLabel ]
 ### 自动测试（阶段二验收也写成了脚本）
 
 ```
-node tests/run-tests.js        # 当前 53 项全部通过（T1–T47）
-node tests/browser-smoke.js    # 当前 139 项通过（含全部界面、内容库、剧情卡片/媒体库与流程断言）
+node tests/run-tests.js        # 当前 64 项全部通过（T1–T58）
+node tests/browser-smoke.js    # 当前 146 项通过（含全部界面、内容库、剧情卡片/媒体库、世界状态与流程断言）
 ```
 
 阶段二新增的 5 项：
@@ -242,7 +263,7 @@ chats: []   // 手机里的会话（阶段二才用，先留空壳）
 node tests/run-tests.js
 ```
 
-阶段一的 7 项 + 阶段二的 5 项，**12 项全部通过** ✔（这是阶段一的历史记录；当前全套自动测试为 **53 项**）。最关键的那一项 **T1 就是验收本身**：晚上咖啡店，两人都在场 → 私下跟同事说「蓝鲸不要回头」→ 群里说一句 → 结束本场（不再生成摘要）→ 转头去跟店主说话，又给店主塞了 15 条旧事触发长期记忆压缩 → 断言：
+阶段一的 7 项 + 阶段二的 5 项，**12 项全部通过** ✔（这是阶段一的历史记录；当前全套自动测试为 **64 项**）。最关键的那一项 **T1 就是验收本身**：晚上咖啡店，两人都在场 → 私下跟同事说「蓝鲸不要回头」→ 群里说一句 → 结束本场（不再生成摘要）→ 转头去跟店主说话，又给店主塞了 15 条旧事触发长期记忆压缩 → 断言：
 
 - 给店主的**对话 / 记忆压缩**调用的完整请求里都搜不到「蓝鲸 / 暗号」；
 - 假接口**真正收到**的店主侧请求体里也搜不到（不只信记录）；
@@ -252,7 +273,7 @@ node tests/run-tests.js
 其余的：T2「你刚听到的」只放本场且带时间地点；T3 压缩只压最旧的 3 条、剩 12 条原文、`log` 一条没删；T3b 模拟模式本地压缩不产生调用；T4 旧档 v1 → v6、旧原文与旧摘要记录不变、残留草稿清理、新档写到新位置；T5 保存失败报错 + 重试恢复；T6 调用记录完整、不含密钥、只留最近 30 条。
 
 > 还有一份可选的真浏览器冒烟测试（用本机 Edge 无头模式打开真正的 `index.html`，走一遍界面）：
-> `node tests/browser-smoke.js` —— 当前 **139 项**通过（IndexedDB 在 `file://` 下可用、旧档迁移、结束本场不弹摘要且原话按 witnesses 留档、调试筛选、重开只回滚游戏内容并保留配置/角色卡/世界书/头像、互动事件动作轮的提示/动作入账/流式隐藏元数据/调试区块、微信无事件动作注入、内容库管理、剧情卡片与媒体资源库全链路、保存失败横幅、手机聊天界面走一遍）。
+> `node tests/browser-smoke.js` —— 当前 **146 项**通过（IndexedDB 在 `file://` 下可用、旧档迁移、结束本场不弹摘要且原话按 witnesses 留档、调试筛选、重开只回滚游戏内容并保留配置/角色卡/世界书/头像、互动事件动作轮的提示/动作入账/流式隐藏元数据/调试区块、微信无事件动作注入、内容库管理、剧情卡片与媒体资源库全链路、世界状态刷新持久化/档案保存/剧情效果、保存失败横幅、手机聊天界面走一遍）。
 
 ### 手动验证（关掉旧标签页、重新打开 `index.html`）
 
@@ -471,10 +492,12 @@ node tests/run-tests.js
 │  ├─ events.js        21 条正式事件（第一章 19 条剧情 + 2 条系统）
 │  ├─ events.test.js   测试事件（默认关闭）
 │  ├─ tasks.js         任务数据（占位空数组；角色邀约的定义仍写在 events.js 里）
+│  ├─ world-fields.js  世界状态新字段、旧字段元数据覆写、穿着槽位、时段时钟（2027-01-01）
 │  └─ rules.js         行动消耗、数值上限、数值是否隐藏
 ├─ js/
 │  ├─ store.js         存储层：IndexedDB → localStorage → 内存 三级回退
-│  ├─ state.js         状态与存档 v6：迁移旧版、异步存盘队列、失败通知
+│  ├─ world-state.js   WorldState：字段注册表、统一读写/条件/效果事务/历史/模型上下文/穿着/评分字段（2027-01-01）
+│  ├─ state.js         状态与存档 v6：迁移旧版、worldState 增量、统一数值入口、异步存盘队列、失败通知
 │  ├─ memory.js        流水账 + 按角色裁视图（本场听到 / 最近 12 条 / 压缩摘要 / 某聊天最近对话；旧版 summary 记录兼容）
 │  ├─ pool-engine.js   双池通用引擎：权重建模、硬筛/评分/重复惩罚、高分窗口、加权随机、可复现随机数
 │  ├─ interaction-events.js 互动事件池：准入/评分/抽取/生命周期/提示词信息/调试快照
@@ -487,8 +510,8 @@ node tests/run-tests.js
 │  ├─ ui.js            界面（顶栏、地图热点、场景插画与信息、频道列表、大世界对话区、微信私聊、日志/任务/调试/设置弹窗）
 │  └─ main.js          异步装配（先等 State.load 再启动界面）
 └─ tests/
-   ├─ run-tests.js     自动测试（纯 Node，53 项）
-   └─ browser-smoke.js 可选：Edge 无头浏览器冒烟（139 项）
+   ├─ run-tests.js     自动测试（纯 Node，64 项）
+   └─ browser-smoke.js 可选：Edge 无头浏览器冒烟（146 项）
 ```
 
 ## 存档
@@ -517,6 +540,7 @@ node tests/run-tests.js
 - 任务系统目前只做到"邀约的变体"：`type:"invite"` 事件发出任务、接受/拒绝/先不回、过期/爽约/赴约结算、顶栏任务面板和调试区块；任务还不向角色提示词注入内容（`Tasks.promptBlock` 返回空），也不发奖励、不做进度条；`data/tasks.js` 仍是空数组，以后要加"不挂在事件上的普通任务"再往里放。
 - 删窗口只删聊天列表里的那一项；「连记忆一起删」才会删流水账与相关压缩块——如果某个压缩块里混着别的记录，整个块会被丢掉，下次那个角色开口时按剩下的原文重新压出来。
 - 阶段一里 `chats` 还是空壳，手机只有原来的邀约列表；多私聊/群聊在阶段二做（已完成）。
+- 世界状态边界：剧情节点效果与跳转不是跨引擎全局原子事务（效果事务失败会回滚，但效果成功后进入目标节点失败不会回滚已生效效果）；旧事件运行标记 `state.flags` 与新的 `story.flags` 并存不迁移；剧情运行期关系占位符需要角色上下文，当前未绑定会报 `CONDITION_ERROR`；「我的档案」只自动渲染玩家 `worldValue` 可编辑字段（数字/枚举/布尔/文本/日期/时间/数组），`object` 类型不在面板直接编辑；项目没有构建系统，`python tools/build.py --check` 不存在、无法执行。详见 `docs/世界状态系统.md` 第 12 节。
 
 ## 常见报错怎么读
 

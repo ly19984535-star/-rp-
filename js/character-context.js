@@ -108,6 +108,16 @@
     }
     if (!traits) traits = {};
     var stats = (s && s.charStats && s.charStats[charId]) || {};
+    function relationValue(key) {
+      if (Game.WorldState && Game.WorldState.get) {
+        try {
+          var res = Game.WorldState.get("relationship[" + charId + "]." + key, { state: s });
+          if (res && res.ok && res.exists) return res.value;
+          if (res && res.ok) return 0;
+        } catch (e) { /* 回退旧读取 */ }
+      }
+      return stats[key] == null ? 0 : stats[key];
+    }
     var turn = (opts && opts.turn != null) ? opts.turn : ((s && s.actionState && s.actionState.turn) || 0);
     var signals = { list: [], agg: {}, byType: {} };
     var emotion = null;
@@ -135,8 +145,8 @@
       profileExplicit: p.explicit,
       profileIssues: p.issues,
       traits: traits,
-      affection: clamp(finiteNum(stats.affection, 0), 0, 100),
-      trust: clamp(finiteNum(stats.trust, 0), 0, 100),
+      affection: clamp(finiteNum(relationValue("affection"), 0), 0, 100),
+      trust: clamp(finiteNum(relationValue("trust"), 0), 0, 100),
       turn: turn,
       emotion: emotion,
       signals: signals,

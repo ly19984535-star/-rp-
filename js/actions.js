@@ -124,6 +124,41 @@ Game.Actions = (function () {
     return out;
   }
 
+  function normalizeStateConditions(raw, issues, id) {
+    if (raw == null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      issues.push("动作 " + id + " 的 stateConditions 不是对象，已忽略");
+      return null;
+    }
+    var out = {};
+    ["require", "exclude"].forEach(function (k) {
+      if (raw[k] == null) return;
+      if (!Array.isArray(raw[k])) { issues.push("动作 " + id + " 的 stateConditions." + k + " 不是数组，已忽略"); return; }
+      if (raw[k].length) out[k] = raw[k].map(function (c) { return JSON.parse(JSON.stringify(c)); });
+    });
+    return (out.require || out.exclude) ? out : null;
+  }
+
+  function normalizeScoreFields(raw, issues, id) {
+    if (raw == null) return [];
+    if (!Array.isArray(raw)) { issues.push("动作 " + id + " 的 scoreFields 不是数组，已忽略"); return []; }
+    var out = [];
+    raw.forEach(function (sf) {
+      if (!sf || typeof sf !== "object" || Array.isArray(sf) || typeof sf.path !== "string" || !sf.path.trim()) {
+        issues.push("动作 " + id + " 的 scoreFields 含非法项，已忽略");
+        return;
+      }
+      var w = finiteNum(sf.weight, NaN);
+      if (!isFinite(w) || w <= 0) { issues.push("动作 " + id + " 的 scoreFields.weight 非法，已忽略：" + sf.path); return; }
+      var item = { path: sf.path.trim(), weight: w };
+      if (sf.match !== undefined) item.match = sf.match;
+      if (sf.min != null && isFinite(Number(sf.min))) item.min = Number(sf.min);
+      if (sf.max != null && isFinite(Number(sf.max))) item.max = Number(sf.max);
+      out.push(item);
+    });
+    return out;
+  }
+
   function normalizeDef(raw, issues, seen) {
     if (!raw || typeof raw !== "object") {
       issues.push("动作定义不是对象，已跳过");
@@ -134,19 +169,51 @@ Game.Actions = (function () {
     if (seen[id]) { issues.push("动作 id 重复，已跳过后一个：" + id); return null; }
     seen[id] = true;
 
+    var stateConditions = normalizeStateConditions(raw.stateConditions, issues, id);
+    var scoreFields = normalizeScoreFields(raw.scoreFields, issues, id);
     var rawWeights = (raw.considerations && typeof raw.considerations === "object") ? raw.considerations : null;
     var weights = {}, sum = 0, badWeight = false;
-    DIMS.forEach(function (d) {
-      var v = rawWeights ? finiteNum(rawWeights[d], NaN) : NaN;
-      if (!isFinite(v) || v < 0) { badWeight = true; v = 0; }
-      weights[d] = v;
-      sum += v;
-    });
-    if (!isFinite(sum) || sum <= 0) {
-      badWeight = true;
-      weights = defaultWeights();
+    if (scoreFields.length) {
+      if (rawWeights) {
+        DIMS.concat(["stateFit"]).forEach(function (d) {
+          var v;
+          if (d === "stateFit") v = rawWeights.stateFit != null ? finiteNum(rawWeights.stateFit, NaN) : 0.15;
+          else v = finiteNum(rawWeights[d], NaN);
+          if (!isFinite(v) || v < 0) { badWeight = true; v = 0; }
+          weights[d] = v;
+          sum += v;
+        });
+        if (!isFinite(sum) || sum <= 0) {
+          badWeight = true;
+          weights = defaultWeights();
+          weights.stateFit = 0.15;
+          sum = 0;
+          Object.keys(weights).forEach(function (d) { sum += weights[d]; });
+          Object.keys(weights).forEach(function (d) { weights[d] = weights[d] / sum; });
+        } else {
+          Object.keys(weights).forEach(function (d) { weights[d] = weights[d] / sum; });
+        }
+      } else {
+        badWeight = true;
+        weights = defaultWeights();
+        weights.stateFit = 0.15;
+        sum = 0;
+        Object.keys(weights).forEach(function (d) { sum += weights[d]; });
+        Object.keys(weights).forEach(function (d) { weights[d] = weights[d] / sum; });
+      }
     } else {
-      DIMS.forEach(function (d) { weights[d] = weights[d] / sum; });
+      DIMS.forEach(function (d) {
+        var v = rawWeights ? finiteNum(rawWeights[d], NaN) : NaN;
+        if (!isFinite(v) || v < 0) { badWeight = true; v = 0; }
+        weights[d] = v;
+        sum += v;
+      });
+      if (!isFinite(sum) || sum <= 0) {
+        badWeight = true;
+        weights = defaultWeights();
+      } else {
+        DIMS.forEach(function (d) { weights[d] = weights[d] / sum; });
+      }
     }
     if (badWeight) issues.push("动作六维权重非法或缺失，已安全归一：" + id);
 
@@ -185,6 +252,8 @@ Game.Actions = (function () {
       enabled: raw.enabled !== false,
       interaction: interaction,
       requirements: req,
+      stateConditions: stateConditions,
+      scoreFields: scoreFields,
       cooldownTurns: clamp(intNum(raw.cooldownTurns, 2), 0, 20),
       repeatPenalty: clamp(finiteNum(raw.repeatPenalty, CONFIG.repeatPenaltyDefault), 0, 1),
       considerations: weights,
@@ -483,10 +552,20 @@ Game.Actions = (function () {
   }
 
   function statsFor(s, charId) {
-    var st = (Game.State && Game.State.charStatsOf) ? Game.State.charStatsOf(charId) : ((s && s.charStats) || {})[charId] || {};
+    var stateArg = s || (Game.State && Game.State.get ? Game.State.get() : null);
+    function rel(key) {
+      if (Game.WorldState && Game.WorldState.get) {
+        try {
+          var res = Game.WorldState.get("relationship[" + charId + "]." + key, { state: stateArg });
+          if (res && res.ok) return res.exists ? res.value : 0;
+        } catch (e) { /* 回退旧读取 */ }
+      }
+      var st = (stateArg && stateArg.charStats && stateArg.charStats[charId]) || {};
+      return st[key] == null ? 0 : st[key];
+    }
     return {
-      affection: clamp(finiteNum(st.affection, 0), 0, 100),
-      trust: clamp(finiteNum(st.trust, 0), 0, 100)
+      affection: clamp(finiteNum(rel("affection"), 0), 0, 100),
+      trust: clamp(finiteNum(rel("trust"), 0), 0, 100)
     };
   }
 
@@ -577,9 +656,17 @@ Game.Actions = (function () {
   }
 
   function emotionProfile(s, charId, decayed) {
-    var ps = (s && s.playerStats) || {};
-    var stress = clamp(finiteNum(ps.stress, 20) / 100, 0, 1);
-    var stamina = clamp(finiteNum(ps.stamina, 70) / 100, 0, 1);
+    function playerVal(key, fb) {
+      if (Game.WorldState && Game.WorldState.get) {
+        try {
+          var r = Game.WorldState.get("player." + key, { state: s });
+          if (r && r.ok && r.exists) return r.value;
+        } catch (e) { /* 回退旧读取 */ }
+      }
+      return (s && s.playerStats && s.playerStats[key] != null) ? s.playerStats[key] : fb;
+    }
+    var stress = clamp(finiteNum(playerVal("stress", 20), 20) / 100, 0, 1);
+    var stamina = clamp(finiteNum(playerVal("stamina", 70), 70) / 100, 0, 1);
     var agg = (decayed && decayed.agg) || {};
     var g = function (k) { return clamp01(agg[k], 0); };
     var neg = Math.max(g("rejection"), g("distance"), g("conflict"), g("pause"), g("leave"));
@@ -690,6 +777,35 @@ Game.Actions = (function () {
     return false;
   }
 
+  function describeStateCond(c) {
+    if (!c || typeof c !== "object") return String(c);
+    if (Array.isArray(c.all)) return "all(" + c.all.map(describeStateCond).join(" 且 ") + ")";
+    if (Array.isArray(c.any)) return "any(" + c.any.map(describeStateCond).join(" 或 ") + ")";
+    if (c.not) return "not(" + describeStateCond(c.not) + ")";
+    var val = c.value === undefined ? "" : " " + JSON.stringify(c.value);
+    return String(c.path || "") + " " + String(c.op || "") + val;
+  }
+
+  function addStateConditionReasons(s, charId, def, reasons) {
+    var sc = def.stateConditions;
+    if (!sc) return;
+    if (!Game.WorldState || !Game.WorldState.evaluateCondition) {
+      reasons.push("世界状态模块未加载，无法判断状态条件");
+      return;
+    }
+    var ctx = { state: s, characterId: charId, focusCharId: charId };
+    (sc.require || []).forEach(function (cond) {
+      var r = Game.WorldState.evaluateCondition(cond, ctx);
+      if (!r.ok) reasons.push("状态条件出错：" + ((r.error && r.error.message) || (r.errors && r.errors[0]) || "未知错误"));
+      else if (!r.value) reasons.push("状态条件不满足：" + describeStateCond(cond));
+    });
+    (sc.exclude || []).forEach(function (cond) {
+      var r = Game.WorldState.evaluateCondition(cond, ctx);
+      if (!r.ok) reasons.push("状态条件出错：" + ((r.error && r.error.message) || (r.errors && r.errors[0]) || "未知错误"));
+      else if (r.value) reasons.push("命中排除状态条件：" + describeStateCond(cond));
+    });
+  }
+
   function hardFilter(s, charId, def, presentIds, turn, mode, interaction, st) {
     var reasons = [];
     var stats = statsFor(s, charId);
@@ -708,6 +824,7 @@ Game.Actions = (function () {
     if (req.minTrust != null && stats.trust < req.minTrust) reasons.push("信任未达到 " + req.minTrust);
     if (req.maxAffection != null && stats.affection > req.maxAffection) reasons.push("好感超过上限 " + req.maxAffection);
     if (req.maxTrust != null && stats.trust > req.maxTrust) reasons.push("信任超过上限 " + req.maxTrust);
+    addStateConditionReasons(s, charId, def, reasons);
     if (hasPendingAction(s, charId, def.id, turn)) reasons.push("该行为正在等待玩家回应");
     if (def.category === "intimacy" || def.category === "relationship") {
       var rej = recentRejection(s, charId, turn);
@@ -775,10 +892,28 @@ Game.Actions = (function () {
       };
       var fr = freshnessInfo(def, charId, turn, recent);
       breakdown.freshness = fr.score;
+      var stateFitDetails = null;
+      if (def.scoreFields && def.scoreFields.length) {
+        if (Game.WorldState && Game.WorldState.computeScoreFields) {
+          var sf = Game.WorldState.computeScoreFields(def.scoreFields, {
+            state: s || {}, kind: "action", characterId: charId, focusCharId: charId
+          });
+          if (!sf.ok) {
+            sf.errors.forEach(function (msg) { reasons.push("评分参考字段：" + msg); });
+            breakdown.stateFit = 0;
+          } else {
+            breakdown.stateFit = clamp01(sf.score, 0);
+            stateFitDetails = sf.details;
+          }
+        } else {
+          reasons.push("世界状态模块未加载，无法计算评分参考字段");
+          breakdown.stateFit = 0;
+        }
+      }
       var scoring = { base: CONFIG.defaultBase, weights: def.considerations || defaultWeights() };
       var sc = PE ? PE.computeScore(scoring, breakdown) : (function () {
         var ssum = 0;
-        DIMS.forEach(function (d) { ssum += (breakdown[d] || 0) * ((def.considerations || defaultWeights())[d] || 0); });
+        Object.keys(scoring.weights).forEach(function (d) { ssum += (breakdown[d] || 0) * (scoring.weights[d] || 0); });
         return { score: CONFIG.defaultBase + ssum * 100, features: breakdown };
       })();
       var penaltyPoints = clamp(fr.penalty * 100, 0, 100);
@@ -801,6 +936,7 @@ Game.Actions = (function () {
         sameActionPenalty: fr.sameActionPenalty,
         categoryPenalty: fr.categoryPenalty,
         categoryRecent: fr.categoryRecent,
+        stateFitDetails: stateFitDetails,
         characterAffinity: affRes ? { score: affRes.score, declared: affRes.declared } : null,
         packId: def.packId || null,
         selected: false

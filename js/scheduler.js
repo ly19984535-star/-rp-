@@ -583,6 +583,13 @@ Game.Scheduler = (function () {
 
   function applyEffect(s, eff, source, ev) {
     if (!eff) return;
+    var legacySource = "事件 " + source;
+    var effectOpts = {
+      role: "event",
+      sourceId: ev && ev.id ? ev.id : String(source || ""),
+      eventId: ev && ev.id ? ev.id : null,
+      reason: "事件结算：" + (ev && ev.title ? ev.title : source)
+    };
     if (eff.stats) {
       var playerDelta = {};
       var legacyDelta = {};
@@ -592,14 +599,14 @@ Game.Scheduler = (function () {
         else playerDelta[k] = eff.stats[k];
       });
       if (Object.keys(playerDelta).length) {
-        Game.State.applyStats(playerDelta, "事件 " + source);
+        Game.State.applyStats(playerDelta, legacySource, effectOpts);
       }
       if (Object.keys(legacyDelta).length) {
         var ids = effectTargets(s, ev);
         if (ids.length) {
           var byChar = {};
           ids.forEach(function (id) { byChar[id] = Object.assign({}, legacyDelta); });
-          Game.State.applyCharStats(byChar, "事件 " + source);
+          Game.State.applyCharStats(byChar, legacySource, effectOpts);
         }
       }
     }
@@ -616,7 +623,7 @@ Game.Scheduler = (function () {
           });
         });
       });
-      if (Object.keys(expanded).length) Game.State.applyCharStats(expanded, "事件 " + source);
+      if (Object.keys(expanded).length) Game.State.applyCharStats(expanded, legacySource, effectOpts);
     }
     if (eff.flags) eff.flags.forEach(function (f) { s.flags[f] = true; });
     if (eff.clearFlags) eff.clearFlags.forEach(function (f) { delete s.flags[f]; });
@@ -633,7 +640,10 @@ Game.Scheduler = (function () {
   function applyAction(s, kind) {
     var delta = GameData.rules.actions[kind];
     if (!delta) return;
-    Game.State.applyStats(delta, kind === "travel" ? "行动：前往" : "行动：原地停留");
+    var label = kind === "travel" ? "行动：前往" : "行动：原地停留";
+    Game.State.applyStats(delta, label, {
+      role: "action", sourceId: kind, reason: label
+    });
     checkCrossings(s);
   }
 
@@ -762,10 +772,30 @@ Game.Scheduler = (function () {
     var canSkip = !!skip && s.slotIndex !== 2;   // 晚上不顺延到第二天
     var info = canSkip ? skipNextSlot(s) : null;
     var steps = canSkip ? 2 : 1;
-
+    var nextDay = s.day, nextIdx = s.slotIndex;
     for (var i = 0; i < steps; i++) {
-      s.slotIndex += 1;
-      if (s.slotIndex > 2) { s.slotIndex = 0; s.day += 1; }
+      nextIdx += 1;
+      if (nextIdx > 2) { nextIdx = 0; nextDay += 1; }
+    }
+    if (nextDay !== s.day || nextIdx !== s.slotIndex) {
+      if (Game.WorldState && Game.WorldState.applyEffects) {
+        var effects = [];
+        if (nextDay !== s.day) effects.push({ path: "world.day", operation: "set", value: nextDay });
+        if (nextIdx !== s.slotIndex) effects.push({ path: "world.slot", operation: "set", value: SLOTS[nextIdx] });
+        var res = Game.WorldState.applyEffects(effects, {
+          state: s, source: "scheduler", reason: "时段推进",
+          sourceId: info ? "skip_duration" : "next_slot", save: false
+        });
+        if (!res.ok) {
+          // 理论上不会失败：回退直接推进，避免卡死时间
+          console.warn("时段推进通过 WorldState 失败，已回退旧逻辑：", res.error && res.error.message);
+          s.day = nextDay;
+          s.slotIndex = nextIdx;
+        }
+      } else {
+        s.day = nextDay;
+        s.slotIndex = nextIdx;
+      }
     }
 
     startSlot(s);
@@ -782,7 +812,18 @@ Game.Scheduler = (function () {
     if (placeId === s.place) return { ok: false, reason: "你已经在这里了" };
 
     applyAction(s, "travel");
-    s.place = placeId;
+    if (Game.WorldState && Game.WorldState.set) {
+      var moved = Game.WorldState.set("world.place", placeId, {
+        state: s, source: "scheduler", reason: "前往地点：" + (Game.State.placeName(placeId) || placeId),
+        sourceId: placeId, save: false
+      });
+      if (!moved.ok) {
+        // 回退旧逻辑（极旧环境未加载 WorldState 时；正常情况下不会发生）
+        s.place = placeId;
+      }
+    } else {
+      s.place = placeId;
+    }
     s.actionUsed = true;
     startSceneAtPlace(s);
     Game.State.save();

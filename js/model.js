@@ -87,6 +87,19 @@ Game.Model = (function () {
   }
 
   function relationStateLine(s, char) {
+    // 统一走 WorldState 模型上下文：只允许当前角色看到自己的关系字段，数值隐私规则由字段定义控制
+    try {
+      if (Game.WorldState && Game.WorldState.getModelContext) {
+        var mc = Game.WorldState.getModelContext(char.id, { state: s });
+        var rels = (mc && mc.relationships) || [];
+        if (rels.length) {
+          var relParts = rels.map(function (r) {
+            return r.name + " " + r.value + (r.max != null ? "/" + r.max : "");
+          });
+          return "当前关系状态：" + relParts.join("，") + "（数字只用于把握你此刻对玩家的态度和亲近程度，不要直接说出数字）";
+        }
+      }
+    } catch (e) { /* 回退旧读取路径 */ }
     var defs = (window.GameData && GameData.rules && GameData.rules.characterStats) || {};
     var cs = (s && s.charStats && s.charStats[char.id]) || {};
     var parts = Object.keys(defs).map(function (k) {
@@ -98,19 +111,33 @@ Game.Model = (function () {
     return "当前关系状态：" + parts.join("，") + "（数字只用于把握你此刻对玩家的态度和亲近程度，不要直接说出数字）";
   }
 
-  /* 玩家姓名来自统一玩家资料；模型只读取这个明确的上下文接口，
-   * 不直接读取剧情内部变量（未来需要时由 StoryEngine.modelContext 显式白名单提供）。 */
-  function playerContextBlock(s) {
+  /* 玩家资料来自 WorldState 统一模型上下文（按字段 modelReadable / promptDisplay / modelVisibleTo 过滤）。
+   * 为兼容旧行为：玩家姓名为空时不注入【玩家资料】块；剧情内部变量默认不读取。 */
+  function playerContextBlock(s, char) {
     var name = "";
+    var lines = [];
     try {
-      if (Game.StoryEngine && Game.StoryEngine.modelContext) {
-        var mc = Game.StoryEngine.modelContext(s);
-        if (mc && mc.player && mc.player.name) name = String(mc.player.name).trim();
+      if (Game.WorldState && Game.WorldState.getModelContext) {
+        var mc = Game.WorldState.getModelContext(char ? char.id : null, { state: s });
+        if (mc) {
+          if (mc.fields && typeof mc.fields["player.name"] === "string") name = mc.fields["player.name"].trim();
+          lines = (mc.lines || []).filter(function (x) { return typeof x === "string" && x.trim(); });
+        }
       }
-    } catch (e) { name = ""; }
-    if (!name && s && s.playerStats && typeof s.playerStats.name === "string") name = s.playerStats.name.trim();
+    } catch (e) { name = ""; lines = []; }
     if (!name) return "";
-    return block("玩家资料", "玩家姓名：" + name + "。需要称呼玩家时，可以自然使用这个名字；不要生硬重复，也不要编造玩家没有提供的其他资料。");
+    // 玩家姓名行放最前，其余已授权展示的字段依次附后
+    var nameLine = "";
+    var others = [];
+    lines.forEach(function (ln) {
+      if (ln.indexOf("玩家姓名：") === 0) { if (!nameLine) nameLine = ln; }
+      else others.push(ln);
+    });
+    if (!nameLine) {
+      nameLine = "玩家姓名：" + name + "。需要称呼玩家时，可以自然使用这个名字；不要生硬重复，也不要编造玩家没有提供的其他资料。";
+    }
+    var all = [nameLine].concat(others);
+    return block("玩家资料", all.join("\n"));
   }
 
   function commonSystemLines(s, char) {
@@ -268,7 +295,7 @@ Game.Model = (function () {
       ? Game.State.presentChars().map(function (c) { return charNameOf(c) + (c.id === char.id ? "（你）" : ""); }).join("、")
       : "只有玩家"));
 
-    var playerBlock = playerContextBlock(s);
+    var playerBlock = playerContextBlock(s, char);
     if (playerBlock) blocks.push(playerBlock);
 
     var scenario = charField(char, "scenario", "");
@@ -354,7 +381,7 @@ Game.Model = (function () {
     blocks.push(block("场景：微信私聊",
       "你（" + charNameOf(char) + "）和玩家的手机微信，一对一。随时可以发，不消耗游戏里的时段。"));
 
-    var phonePlayerBlock = playerContextBlock(s);
+    var phonePlayerBlock = playerContextBlock(s, char);
     if (phonePlayerBlock) blocks.push(phonePlayerBlock);
 
     var pScenario = charField(char, "scenario", "");
