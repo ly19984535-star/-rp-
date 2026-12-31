@@ -91,7 +91,9 @@ async function main() {
         else res(msg.result);
       } else if (msg.method === "Runtime.exceptionThrown") {
         const d = msg.params.exceptionDetails;
-        exceptions.push((d.exception && d.exception.description) || d.text || "未知异常");
+        const base = (d.exception && d.exception.description) || d.text || "未知异常";
+        const loc = d.url ? " @ " + d.url + ":" + ((d.lineNumber || 0) + 1) + ":" + ((d.columnNumber || 0) + 1) : "";
+        exceptions.push(base + loc);
       }
     };
     const send = (method, params) => new Promise((res, rej) => {
@@ -147,13 +149,13 @@ async function main() {
           req.onsuccess = function(){
             var db = req.result;
             var g = db.transaction("saves","readonly").objectStore("saves").get("current");
-            g.onsuccess = function(){ db.close(); resolve(typeof g.result === "string" && JSON.parse(g.result).version === 5); };
+            g.onsuccess = function(){ db.close(); resolve(typeof g.result === "string" && JSON.parse(g.result).version === 6); };
             g.onerror = function(){ db.close(); resolve("error"); };
           };
           req.onerror = function(){ resolve("open-error"); };
         });
       })()`);
-      ok("B1 存档真的进了 IndexedDB（version 5）", inIdb === true, String(inIdb));
+      ok("B1 存档真的进了 IndexedDB（version 6）", inIdb === true, String(inIdb));
     }
 
     /* ---------- B2 旧存档迁移 ---------- */
@@ -195,7 +197,7 @@ async function main() {
     await waitFor("document.readyState === 'complete' && window.Game && Game.UI && !!Game.State.get() && document.getElementById('hud-day').textContent.indexOf('3') >= 0", 10000, "刷新后迁移完成");
     const mig = await evalJs("JSON.stringify({ v: Game.State.get().version, day: Game.State.get().day, info: Game.State.loadInfo(), legacySame: localStorage.getItem('textgame.save.v1'), chatId: Game.State.get().log[0].chatId, calls: Game.State.get().calls.length, hasReq: ('requests' in Game.State.get()) })");
     const m = JSON.parse(mig);
-    ok("B2 旧存档自动迁移成 v5（第 3 天保留，旧 stats 拆成两套数值）", m.v === 5 && m.day === 3 && m.chatId === "scene" && m.calls === 1 && m.hasReq === false, mig);
+    ok("B2 旧存档自动迁移成 v6（第 3 天保留，旧 stats 拆成两套数值）", m.v === 6 && m.day === 3 && m.chatId === "scene" && m.calls === 1 && m.hasReq === false, mig);
     ok("B2 loadInfo 标记迁移过", m.info.migratedFromV1 === true, mig);
     ok("B2 旧 localStorage 原文原样保留", m.legacySame === v1raw);
     if (mode === "indexeddb") {
@@ -819,21 +821,41 @@ async function main() {
     await evalJs("(function(){ Game.Model.call = window.__origModelCall2; Game.Scheduler.setChat(Game.State.get(), 'group'); return true; })()");
     await sleep(200);
 
-    /* ---------- B14 动作系统：流式隐藏元数据、记录干净、状态入账、调试面板区块、微信无动作块 ---------- */
+    /* ---------- B14 互动调度（事件池 + 动作池）：流式隐藏元数据、事件/动作提示、状态入账、无水印、调试面板、微信不注入 ---------- */
     await evalJs(`(function(){
       var s = Game.State.get();
       s.day = 1; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
       s.charStats.colleague.affection = 80; s.charStats.colleague.trust = 70;
-      Game.Scheduler.startSceneAtPlace(s);
-      Game.Scheduler.setChat(s, "private", "colleague");
+      s.charStats.shopkeeper.affection = 80; s.charStats.shopkeeper.trust = 70;
+      s.active = []; s.queue = []; s.scene = { turns: 0, said: "", startSeq: s.seq };
+      s.activeInteraction = null;
+      s.interactionState = { recent: [], lastDraw: null, lastEnded: null, lastTurn: null };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.chat = { mode: "private", target: "colleague" };
+      window.__origIEConfig = { triggerRate: Game.InteractionEvents.CONFIG.triggerRate, maxActionRate: Game.InteractionEvents.CONFIG.maxActionRate };
+      Game.InteractionEvents.CONFIG.triggerRate = 1;
+      Game.InteractionEvents.CONFIG.maxActionRate = 1;
+      var draw = Game.InteractionEvents.drawForScene(s, { forceTrigger: true, pickRoll: 0 });
+      var active = s.activeInteraction;
+      active.preferredActionRate = 1;
+      active.minTurns = 3;
+      active.maxTurns = 6;
+      var seed = 1;
+      for (; seed < 100000; seed++) {
+        var key = ["turn-mode", seed, s.day, s.slotIndex, s.place, active.eventId, active.startedTurn, 1, 1].join("|");
+        if (Game.PoolEngine.roll(key) < 0.7) break;
+      }
+      s.seed = seed;
+      window.__drawInfo = { ok: draw.ok, eventId: active.eventId, seed: seed };
       Game.UI.openChannel("world");
       window.__origModelCall3 = Game.Model.call;
       Game.Model.call = async function(req, opts){
         window.__lastActionReq = req;
-        var cands = req.actionCandidates || [];
-        window.__lastActionPick = cands.length ? cands[0].id : null;
+        var act = req.turnContext && req.turnContext.action;
+        window.__lastActionPick = act ? act.id : null;
+        window.__lastActionRequiresResponse = act ? !!act.requiresResponse : false;
         var metaJson = JSON.stringify({
-          version: 1, chosenActionId: window.__lastActionPick, actionIntent: "浏览器动作测试",
+          version: 1, chosenActionId: "hug", actionIntent: "浏览器动作测试",
           playerSignals: [{ type: "warmth", strength: 0.7 }]
         });
         var full = "浏览器动作正文第一段。" + "[[SHIGUANG_META]]" + metaJson + "[[/SHIGUANG_META]]";
@@ -848,38 +870,56 @@ async function main() {
       document.getElementById("btn-say").click();
       return true;
     })()`);
-    await waitFor("!!document.getElementById('live-content') && document.getElementById('live-content').textContent.indexOf('浏览器动作正文第一段') >= 0", 3000, "大世界动作回复流式正文");
+    await waitFor("!!document.getElementById('live-content') && document.getElementById('live-content').textContent.indexOf('浏览器动作正文第一段') >= 0", 3000, "大世界互动事件流式正文");
     const actMid = JSON.parse(await evalJs(`(function(){
       var live = document.getElementById('live-content');
       var dlg = document.getElementById('dialog');
       return JSON.stringify({ live: live ? live.textContent : "", dialog: dlg ? dlg.textContent : "" });
     })()`));
-    ok("B14 动作元数据流式分片不显示在正文（标记前缀被实时隐藏）",
+    ok("B14 信号元数据流式分片不显示在正文（标记前缀被实时隐藏）",
       actMid.live.indexOf("浏览器动作正文第一段") >= 0 && actMid.live.indexOf("SHI") < 0 && actMid.dialog.indexOf("SHIGUANG") < 0,
       JSON.stringify(actMid));
-    await waitFor("!document.querySelector('#dialog .inner-drama.live') && !document.getElementById('live-content') && document.getElementById('dialog').textContent.indexOf('浏览器动作正文第一段') >= 0", 4500, "动作回复落定");
+    await waitFor("!document.querySelector('#dialog .inner-drama.live') && !document.getElementById('live-content') && document.getElementById('dialog').textContent.indexOf('浏览器动作正文第一段') >= 0", 4500, "互动事件回复落定");
     const actAfter = JSON.parse(await evalJs(`(function(){
       var s = Game.State.get();
       var rec = s.log.filter(function(r){ return r.kind === "say" && r.speaker === "colleague"; }).pop();
+      var req = window.__lastActionReq || {};
+      var user = req.messages && req.messages[1] ? req.messages[1].content : "";
       return JSON.stringify({
+        draw: window.__drawInfo,
         lastPick: window.__lastActionPick,
-        reqHasCandBlock: window.__lastActionReq && window.__lastActionReq.messages[1].content.indexOf("【当前可考虑的行为（不是强制任务）】") >= 0,
+        lastRequiresResponse: !!window.__lastActionRequiresResponse,
+        reqActionId: req.action && req.action.id,
+        reqActionChar: req.turnContext && req.turnContext.actionCharId,
+        hasContext: user.indexOf("【当前互动情境】") >= 0,
+        hasActionBlock: user.indexOf("【本轮你会进行的动作】") >= 0,
+        hasMetaBlock: user.indexOf("【末尾信号元数据（不是台词）】") >= 0,
+        hasOldCandBlock: user.indexOf("【当前可考虑的行为") >= 0,
         dialogText: document.getElementById("dialog").textContent,
         recText: rec ? rec.text : "", recRaw: rec ? rec.raw : "", recWitnesses: rec ? rec.witnesses : [],
-        recent: s.actionState.recent, lastMeta: s.actionState.lastMeta.colleague || null,
-        signals: s.actionState.playerSignals.colleague || []
+        recent: s.actionState.recent,
+        lastMeta: s.actionState.lastMeta.colleague || null,
+        signals: s.actionState.playerSignals.colleague || [],
+        active: s.activeInteraction ? { eventId: s.activeInteraction.eventId, turnCount: s.activeInteraction.turnCount, lastTurnMode: s.activeInteraction.lastTurnMode, lastActionId: s.activeInteraction.lastActionId } : null,
+        actionTurn: s.actionState.turn,
+        lastSelection: s.actionState.lastSelection.colleague || null
       });
     })()`));
-    const actRecorded = actAfter.recent.filter(function(e){ return e.charId === "colleague"; });
-    ok("B14 带元数据回复：正文/记忆无标记，元数据校验通过且动作与玩家信号入账",
-      actAfter.reqHasCandBlock === true &&
+    const actRecorded = (actAfter.recent || []).filter(function(e){ return e.charId === "colleague"; });
+    ok("B14 互动事件动作轮：提示词含互动情境/动作块/信号元数据，JS 选定动作与玩家信号正确入账",
+      actAfter.draw && actAfter.draw.ok === true &&
+      actAfter.hasContext === true && actAfter.hasActionBlock === true && actAfter.hasMetaBlock === true && actAfter.hasOldCandBlock === false &&
+      actAfter.reqActionId && actAfter.reqActionId === actAfter.lastPick && actAfter.reqActionChar === "colleague" &&
       actAfter.dialogText.indexOf("SHIGUANG") < 0 && actAfter.dialogText.indexOf("[[") < 0 &&
       actAfter.recText === "浏览器动作正文第一段。" && actAfter.recRaw === "浏览器动作正文第一段。" &&
-      actAfter.lastPick && actRecorded.length === 1 && actRecorded[0].actionId === actAfter.lastPick &&
-      actRecorded[0].status === (["offer_hand","hug","attempt_kiss","confess_feelings"].indexOf(actAfter.lastPick) >= 0 ? "pending_response" : "initiated") &&
-      actAfter.lastMeta && actAfter.lastMeta.valid === true && actAfter.lastMeta.chosenActionId === actAfter.lastPick &&
+      JSON.stringify(actAfter.recWitnesses) === JSON.stringify(["colleague"]) &&
+      actRecorded.length === 1 && actRecorded[0].actionId === actAfter.lastPick &&
+      actRecorded[0].status === (actAfter.lastRequiresResponse ? "pending_response" : "initiated") &&
+      actAfter.lastMeta && actAfter.lastMeta.valid === true && actAfter.lastMeta.chosenActionId === null && actAfter.lastMeta.ignoredActionChoice === "hug" &&
       actAfter.signals.some(function(g){ return g.type === "warmth"; }) &&
-      JSON.stringify(actAfter.recWitnesses) === JSON.stringify(["colleague"]),
+      actAfter.active && actAfter.active.eventId === actAfter.draw.eventId && actAfter.active.turnCount === 1 &&
+      actAfter.active.lastTurnMode === "action" && actAfter.active.lastActionId === actAfter.lastPick &&
+      actAfter.actionTurn === 1 && actAfter.lastSelection && actAfter.lastSelection.actionId === actAfter.lastPick,
       JSON.stringify(actAfter));
 
     const phoneNoAction = JSON.parse(await evalJs(`(function(){
@@ -887,19 +927,36 @@ async function main() {
       var chat = Game.Phone.privateChatFor(s, "colleague") || Game.Phone.createPrivate(s, "colleague").chat;
       var req = Game.Model.buildPhoneRequest(s, Game.State.charById("colleague"), chat, "微信里问一句");
       var txt = req.messages[1].content;
-      return JSON.stringify({ hasCandidates: txt.indexOf("当前可考虑的行为") >= 0, hasMeta: txt.indexOf("SHIGUANG_META") >= 0 });
+      return JSON.stringify({
+        hasContext: txt.indexOf("当前互动情境") >= 0,
+        hasActionBlock: txt.indexOf("本轮你会进行的动作") >= 0,
+        hasMeta: txt.indexOf("SHIGUANG_META") >= 0
+      });
     })()`));
-    ok("B14 微信私聊请求不含动作候选与元数据协议", phoneNoAction.hasCandidates === false && phoneNoAction.hasMeta === false, JSON.stringify(phoneNoAction));
+    ok("B14 微信私聊请求不注入互动情境、动作块与信号元数据协议",
+      phoneNoAction.hasContext === false && phoneNoAction.hasActionBlock === false && phoneNoAction.hasMeta === false,
+      JSON.stringify(phoneNoAction));
 
     await evalJs("Game.UI.closeSheet(); document.getElementById('btn-debug').click(); true");
-    await waitFor("document.getElementById('sheet-body').textContent.indexOf('动作系统（大世界动作池 · 调试）') >= 0", 4000, "调试面板动作系统区块");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('互动调度（事件池与动作池 · 调试）') >= 0", 4000, "调试面板互动调度区块");
     const dbgAct = await evalJs("document.getElementById('sheet-body').textContent");
-    ok("B14 调试面板有动作系统区块：候选/六维/排除原因/最近动作/信号/元数据校验",
-      dbgAct.indexOf("动作系统（大世界动作池 · 调试）") >= 0 &&
-      dbgAct.indexOf("本轮候选") >= 0 && dbgAct.indexOf("六维：") >= 0 &&
-      dbgAct.indexOf("最近动作") >= 0 && dbgAct.indexOf("最近信号") >= 0 && dbgAct.indexOf("最近元数据") >= 0,
-      dbgAct.slice(dbgAct.indexOf("动作系统（大世界动作池 · 调试）"), dbgAct.indexOf("动作系统（大世界动作池 · 调试）") + 260));
-    await evalJs("Game.UI.closeSheet(); Game.Model.call = window.__origModelCall3; Game.Scheduler.setChat(Game.State.get(), 'group'); true");
+    ok("B14 调试面板有互动调度区块：当前互动/事件候选/本轮模式/动作六维/最近动作与信号/最近元数据",
+      dbgAct.indexOf("互动调度（事件池与动作池 · 调试）") >= 0 &&
+      dbgAct.indexOf("当前互动事件") >= 0 && dbgAct.indexOf("最近事件抽取") >= 0 &&
+      dbgAct.indexOf("事件候选") >= 0 && dbgAct.indexOf("本轮模式") >= 0 &&
+      dbgAct.indexOf("六维：") >= 0 && dbgAct.indexOf("最近动作记录") >= 0 &&
+      dbgAct.indexOf("已衰减信号") >= 0 && dbgAct.indexOf("最近玩家信号") >= 0,
+      dbgAct.slice(dbgAct.indexOf("互动调度（事件池与动作池 · 调试）"), dbgAct.indexOf("互动调度（事件池与动作池 · 调试）") + 300));
+    await evalJs(`(function(){
+      Game.UI.closeSheet();
+      Game.Model.call = window.__origModelCall3;
+      if (Game.InteractionEvents && window.__origIEConfig) {
+        Game.InteractionEvents.CONFIG.triggerRate = window.__origIEConfig.triggerRate;
+        Game.InteractionEvents.CONFIG.maxActionRate = window.__origIEConfig.maxActionRate;
+      }
+      Game.Scheduler.setChat(Game.State.get(), "group");
+      return true;
+    })()`);
     await sleep(150);
 
     /* ---------- B13 重开按钮：只回滚游戏内容，保留模型配置/角色卡（含世界书）/头像 ---------- */
@@ -946,11 +1003,13 @@ async function main() {
         stamina: s.playerStats.stamina, defaultStamina: Game.State.fresh().playerStats.stamina,
         affection: s.charStats.colleague.affection, defaultAffection: Game.State.fresh().charStats.colleague.affection,
         log: s.log.length, logHasOld: s.log.some(function(r){ return (r.text || '').indexOf('旧局') >= 0; }), chats: s.chats.length, tasks: s.tasks.length,
-        digest: Object.keys(s.memoryDigest || {}).length, calls: s.calls.length
+        digest: Object.keys(s.memoryDigest || {}).length, calls: s.calls.length,
+        activeInteraction: s.activeInteraction, interactionState: s.interactionState, actionState: s.actionState
       });
     })()`));
     ok("B13 重开后保留 API 配置、角色卡（含世界书）和头像", afterReset.endpoint === "http://keep.local/v1" && afterReset.model === "keep-browser-model" && afterReset.key === "sk-keep-browser-key" && afterReset.mock === false && afterReset.temp === 0.33 && afterReset.cardName === "林岸·重开保留" && afterReset.book === "重开后世界书仍在" && afterReset.avatar === "data:image/png;base64,AAAA", JSON.stringify(afterReset));
     ok("B13 重开后日期/地点/人物状态/记忆/聊天/任务/压缩/调用全部回到开局", afterReset.day === 1 && afterReset.slot === 0 && afterReset.place === "home" && afterReset.stamina === afterReset.defaultStamina && afterReset.affection === afterReset.defaultAffection && afterReset.log <= 1 && afterReset.logHasOld === false && afterReset.chats === 0 && afterReset.tasks === 0 && afterReset.digest === 0 && afterReset.calls === 0, JSON.stringify(afterReset));
+    ok("B13 重开后互动事件与动作池运行态/历史也清空回到开局", afterReset.activeInteraction === null && afterReset.interactionState && afterReset.interactionState.recent.length === 0 && (afterReset.interactionState.lastDraw === null || afterReset.interactionState.lastDraw.reason === "no_candidate") && afterReset.interactionState.lastEnded === null && afterReset.interactionState.lastTurn === null && afterReset.actionState && afterReset.actionState.turn === 0 && afterReset.actionState.recent.length === 0 && Object.keys(afterReset.actionState.playerSignals).length === 0 && Object.keys(afterReset.actionState.lastMeta).length === 0 && Object.keys(afterReset.actionState.lastSelection).length === 0, JSON.stringify({ activeInteraction: afterReset.activeInteraction, lastDraw: afterReset.interactionState && afterReset.interactionState.lastDraw && afterReset.interactionState.lastDraw.reason, interactionState: afterReset.interactionState && { recent: afterReset.interactionState.recent, lastEnded: afterReset.interactionState.lastEnded, lastTurn: afterReset.interactionState.lastTurn }, actionState: afterReset.actionState }));
 
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);

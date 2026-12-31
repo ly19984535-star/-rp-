@@ -40,6 +40,7 @@ const LOAD_FILES = [
   "data/places.js",
   "data/characters.js",
   "data/actions.js",
+  "data/interaction-events.js",
   "data/events.js",
   "data/events.test.js",
   "data/tasks.js",
@@ -47,7 +48,9 @@ const LOAD_FILES = [
   "js/ccard.js",
   "js/state.js",
   "js/memory.js",
+  "js/pool-engine.js",
   "js/actions.js",
+  "js/interaction-events.js",
   "js/tasks.js",
   "js/phone.js",
   "js/prompts.js",
@@ -388,7 +391,7 @@ async function main() {
   });
 
   /* ---------- T4 迁移 ---------- */
-  await test("T4 旧存档（localStorage v1）自动迁移到 v5：旧原文保留、新档写到新位置", async () => {
+  await test("T4 旧存档（localStorage v1）自动迁移到 v6：旧原文保留、新档写到新位置", async () => {
     const env = createEnv();
     const v1 = {
       version: 1, bootstrapped: true, day: 3, slotIndex: 1, place: "cafe",
@@ -425,7 +428,7 @@ async function main() {
     await env.G.State.load();
     const s = env.G.State.get();
 
-    assert.strictEqual(s.version, 5);
+    assert.strictEqual(s.version, 6);
     assert.strictEqual(s.day, 3);
     assert.ok(!("stats" in s), "旧 stats 字段迁移后应删除");
     assert.strictEqual(s.playerStats.stamina, 50);
@@ -454,7 +457,7 @@ async function main() {
     const migratedRaw = env.ls.getItem("textgame.save.v2");
     assert.ok(migratedRaw, "迁移后的新档应写到新位置 textgame.save.v2");
     const migrated = JSON.parse(migratedRaw);
-    assert.strictEqual(migrated.version, 5);
+    assert.strictEqual(migrated.version, 6);
     assert.strictEqual(migrated.day, 3);
 
     // 再次启动：直接从新档读，不会重复迁移、也不受旧档干扰
@@ -1324,7 +1327,7 @@ async function main() {
     }));
     await env2.G.State.load();
     const m = env2.G.State.get();
-    assert.strictEqual(m.version, 5);
+    assert.strictEqual(m.version, 6);
     assert.ok(!("stats" in m), "旧 stats 迁移后移除");
     assert.strictEqual(m.playerStats.stamina, 70);
     assert.strictEqual(m.playerStats.stress, 40);
@@ -1335,7 +1338,7 @@ async function main() {
     }, "旧全局 familiarity 分给每个角色作为初始好感");
     await env2.G.State.flush();
     const raw = env2.ls.getItem("textgame.save.v2");
-    assert.strictEqual(JSON.parse(raw).version, 5, "迁移后的新版本应写回存档");
+    assert.strictEqual(JSON.parse(raw).version, 6, "迁移后的新版本应写回存档");
 
     delete D.rules.playerStats.mood;
     await G.State.flush();
@@ -1651,8 +1654,8 @@ async function main() {
     await G.State.flush();
   });
 
-  /* ---------- T17 自然文本 + v4→v5 角色卡迁移 ---------- */
-  await test("T17 存档 v4→v5：旧 charOverrides 迁移为原生活跃 V2 角色卡，不丢旧修改", async () => {
+  /* ---------- T17 自然文本 + v4→v6 角色卡迁移 ---------- */
+  await test("T17 存档 v4→v6：旧 charOverrides 迁移为原生活跃 V2 角色卡，不丢旧修改", async () => {
     const env = createEnv();
     env.ls.setItem("textgame.save.v2", JSON.stringify({
       version: 4, bootstrapped: true, day: 1, slotIndex: 0, place: "company",
@@ -1672,7 +1675,7 @@ async function main() {
     }));
     await env.G.State.load();
     const s = env.G.State.get();
-    assert.strictEqual(s.version, 5);
+    assert.strictEqual(s.version, 6);
     assert.ok(!("charOverrides" in s), "旧 charOverrides 应迁移后移除");
     assert.ok(s.charCards && s.charCards.colleague, "应生成新角色卡覆盖");
     const card = env.G.State.charById("colleague");
@@ -2310,14 +2313,14 @@ async function main() {
       const raw = "{这不是合法JSON";
       env.ls.setItem("textgame.save.v2", raw);
       const s = await env.G.State.load();
-      assert.strictEqual(s.version, 5, "读不出来时新开一局（版本 5）");
+      assert.strictEqual(s.version, 6, "读不出来时新开一局（版本 6）");
       assert.ok(env.G.State.loadInfo().error.indexOf("读不出来") >= 0, "loadInfo 带明确错误提示");
       assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "原始坏档原文另存到恢复备份键");
       assert.strictEqual(await env.G.Store.readRecovery(), raw, "Store.readRecovery 可读回原文");
       env.G.State.save();
       await env.G.State.flush();
       const cur = env.ls.getItem("textgame.save.v2");
-      assert.ok(cur && cur !== raw && JSON.parse(cur).version === 5, "新局正常覆盖 current");
+      assert.ok(cur && cur !== raw && JSON.parse(cur).version === 6, "新局正常覆盖 current");
       assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "覆盖 current 后恢复备份仍保留原坏档");
     }
     // B 未知版本号
@@ -2326,7 +2329,7 @@ async function main() {
       const raw = JSON.stringify({ version: 99, log: [{ text: "旧未来档" }] });
       env.ls.setItem("textgame.save.v2", raw);
       const s = await env.G.State.load();
-      assert.strictEqual(s.version, 5, "未知版本也新开一局");
+      assert.strictEqual(s.version, 6, "未知版本也新开一局");
       assert.ok(env.G.State.loadInfo().error.indexOf("无法识别") >= 0, "提示版本无法识别");
       assert.strictEqual(env.ls.getItem("textgame.save.recovery"), raw, "未知版本原始文本也备份");
       env.G.State.save();
@@ -2351,7 +2354,7 @@ async function main() {
       env.G.State.allowSaveAfterRecovery();
       await env.G.State.flush();
       const cur = env.ls.getItem("textgame.save.v2");
-      assert.ok(cur !== raw && JSON.parse(cur).version === 5, "导出确认后才允许写入新局");
+      assert.ok(cur !== raw && JSON.parse(cur).version === 6, "导出确认后才允许写入新局");
       assert.strictEqual(await env.G.Store.readRecovery(), raw, "恢复原档仍可读回（会话内）");
     }
   });
@@ -2486,7 +2489,9 @@ async function main() {
     assert.strictEqual(rst.calls.length, 0, "调用记录应清空");
     assert.strictEqual(rst.seq, 0);
     assert.strictEqual(rst.scene.turns, 0);
-    assert.deepStrictEqual(J(rst.actionState), J({ turn: 0, recent: [], playerSignals: {}, lastMeta: {} }), "动作状态/信号/历史随重开清空");
+    assert.deepStrictEqual(J(rst.actionState), J({ turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} }), "动作状态/信号/历史随重开清空");
+    assert.strictEqual(rst.activeInteraction, null, "重开清空互动事件运行态");
+    assert.deepStrictEqual(J(rst.interactionState), J({ recent: [], lastDraw: null, lastEnded: null, lastTurn: null }), "重开清空互动事件历史");
 
     await G.State.flush();
     const env2 = createEnv();
@@ -2500,7 +2505,7 @@ async function main() {
   });
 
   /* ====================================================================== */
-  /* 动作系统（Action System）测试                                          */
+  /* 事件池（互动事件）+ 动作池 双机制测试                                   */
   /* ====================================================================== */
 
   const ACTION_IDS = [
@@ -2509,8 +2514,68 @@ async function main() {
     "test_feelings", "express_care", "show_jealousy", "suggest_next_date",
     "move_closer", "offer_hand", "hug", "attempt_kiss", "confess_feelings"
   ];
-  const RESPONSE_ACTION_IDS = ["offer_hand", "hug", "attempt_kiss", "confess_feelings"];
-  const INTIMATE_IDS = ["move_closer", "offer_hand", "hug", "attempt_kiss", "confess_feelings"];
+  const INTERACTION_EVENT_IDS = [
+    "cafe_rainy_talk", "cafe_daily_smalltalk", "cafe_evening_encounter",
+    "company_noon_break", "company_morning_greeting", "cafe_heart_talk"
+  ];
+
+  function resetPoolState(s) {
+    s.activeInteraction = null;
+    s.interactionState = { recent: [], lastDraw: null, lastEnded: null, lastTurn: null };
+    s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+  }
+
+  function setRel(s, cid, affection, trust) {
+    s.charStats[cid] = s.charStats[cid] || {};
+    s.charStats[cid].affection = affection;
+    s.charStats[cid].trust = trust;
+  }
+
+  function eventRow(evaluation, id) {
+    return evaluation.trace.filter(function (r) { return r.id === id; })[0];
+  }
+
+  function actionRow(evaluation, id) {
+    return evaluation.trace.filter(function (r) { return r.id === id; })[0];
+  }
+
+  function makeActiveInteraction(G, eventId, overrides) {
+    const def = G.InteractionEvents.byId(eventId);
+    assert.ok(def, "事件定义应存在：" + eventId);
+    return Object.assign({
+      eventId: def.id,
+      category: def.category,
+      startedTurn: 0,
+      startedAbs: 0,
+      startedDay: 1,
+      startedSlot: 2,
+      startedPlace: "cafe",
+      focusCharId: "colleague",
+      turnCount: 0,
+      minTurns: def.duration.minTurns,
+      maxTurns: def.duration.maxTurns,
+      preferredActionRate: def.duration.preferredActionRate,
+      actionCategories: def.actionCategories.slice(),
+      status: "active",
+      lastTurnMode: null,
+      lastActionId: null,
+      lastDecision: null,
+      lastResolvedDecisionId: null,
+      endReason: null
+    }, overrides || {});
+  }
+
+  function writeInteractionActive(s, G, eventId, overrides) {
+    const active = makeActiveInteraction(G, eventId, overrides);
+    s.activeInteraction = active;
+    const def = G.InteractionEvents.byId(eventId);
+    G.InteractionEvents.ensureState(s).recent.push({
+      eventId: def.id, category: def.category, place: s.place, slot: s.slotIndex, day: s.day,
+      participants: ["colleague", "shopkeeper"], startedTurn: active.startedTurn,
+      endedTurn: null, status: "active", endReason: null
+    });
+    return active;
+  }
 
   async function setupActionWorld(opts = {}) {
     const env = createEnv();
@@ -2524,6 +2589,7 @@ async function main() {
     s.slotIndex = opts.slotIndex != null ? opts.slotIndex : 2;
     s.place = opts.place || "cafe";
     G.Scheduler.startSceneAtPlace(s);
+    if (opts.keepDraw !== true) resetPoolState(s);
     return { env, G, D, s };
   }
 
@@ -2546,728 +2612,892 @@ async function main() {
     return res.id;
   }
 
-  function traceOf(ev, id) { return ev.trace.filter((r) => r.id === id)[0]; }
-  function recentOf(s, charId) { return s.actionState.recent.filter((e) => e.charId === charId); }
-  function signalListOf(s, charId) { return (s.actionState.playerSignals[charId] || []); }
-  function metaReq(candidates, turn) {
-    return { actionTurn: turn, actionCandidates: (candidates || []).map((id) => ({ id: id })) };
-  }
-
-  await test("T28 动作库：20 个动作、ID 唯一、六维权重归一、非法权重/重复/缺字段安全处理", async () => {
+  await test("T28 双池数据与通用引擎：20 动作 + 6 互动事件、权重归一、评分无 NaN、候选窗口与加权随机", async () => {
     const env = createEnv();
     const { G, D } = env;
-    const lib = G.Actions.validateLibrary(D.actions);
-    assert.strictEqual(lib.ok, true, "内置动作库应无问题：" + lib.issues.join("；"));
-    assert.strictEqual(lib.issues.length, 0);
-    assert.strictEqual(D.actions.length, 20, "动作库应有 20 个动作");
-    const ids = D.actions.map((a) => a.id);
-    assert.strictEqual(new Set(ids).size, 20, "动作 ID 必须唯一");
-    ACTION_IDS.forEach((id) => assert.ok(ids.includes(id), "缺少动作：" + id));
 
-    const catCount = {};
-    D.actions.forEach((a) => { catCount[a.category] = (catCount[a.category] || 0) + 1; });
-    assert.deepStrictEqual(J(catCount), { daily: 6, emotion: 5, relationship: 4, intimacy: 5 });
-
-    D.actions.forEach((raw) => {
-      const def = lib.actions.filter((a) => a.id === raw.id)[0];
-      assert.ok(def, "归一化后应有 " + raw.id);
-      assert.deepStrictEqual(J(Object.keys(def.considerations).sort()), J(G.Actions.DIMS.slice().sort()), raw.id + " 六维必须齐全");
+    const al = G.Actions.validateLibrary(D.actions);
+    assert.strictEqual(al.ok, true, "动作库应无问题：" + al.issues.join("；"));
+    assert.strictEqual(al.issues.length, 0);
+    assert.strictEqual(al.actions.length, 20, "动作库应有 20 个动作");
+    const actIds = al.actions.map((a) => a.id);
+    assert.strictEqual(new Set(actIds).size, 20, "动作 ID 必须唯一");
+    ACTION_IDS.forEach((id) => assert.ok(actIds.includes(id), "缺少动作：" + id));
+    al.actions.forEach((def) => {
+      assert.deepStrictEqual(J(Object.keys(def.considerations).sort()), J(G.Actions.DIMS.slice().sort()), def.id + " 六维权重应齐全");
       let sum = 0;
       G.Actions.DIMS.forEach((d) => {
-        assert.ok(Number.isFinite(def.considerations[d]) && def.considerations[d] >= 0, raw.id + " 权重非法：" + d);
+        assert.ok(Number.isFinite(def.considerations[d]) && def.considerations[d] >= 0, def.id + " 权重非法：" + d);
         sum += def.considerations[d];
       });
-      assert.ok(Math.abs(sum - 1) < 1e-9, raw.id + " 六维权重和必须为 1，实际 " + sum);
-      assert.ok(Array.isArray(def.effects.onInitiate) && Array.isArray(def.effects.onAccepted) && Array.isArray(def.effects.onRejected));
-      assert.ok(def.cooldownTurns >= 0 && def.repeatPenalty >= 0 && def.repeatPenalty <= 1);
-      assert.ok(def.name && def.description && def.intent, raw.id + " 缺少名称/描述/意图");
+      assert.ok(Math.abs(sum - 1) < 1e-9, def.id + " 六维权重和应为 1");
+      assert.ok(def.name && def.description && def.intent);
     });
 
-    const responseIds = lib.actions.filter((a) => a.interaction === "response").map((a) => a.id).sort();
-    assert.deepStrictEqual(J(responseIds), J(RESPONSE_ACTION_IDS.slice().sort()), "仅有四个接触/告白动作标记为需要玩家回应");
-    const byId = {};
-    lib.actions.forEach((a) => { byId[a.id] = a; });
-    ["apologize", "ask_personal", "show_concern", "listen_closely", "change_topic", "stay_silent"].forEach((id) => {
-      assert.ok(!byId[id].requirements.minAffection, id + " 不应把好感硬门槛写死");
+    const el = G.InteractionEvents.validateLibrary(D.interactionEvents);
+    assert.strictEqual(el.ok, true, "互动事件库应无问题：" + el.issues.join("；"));
+    assert.strictEqual(el.issues.length, 0);
+    assert.strictEqual(el.events.length, 6, "内置中性互动事件应有 6 条");
+    const evIds = el.events.map((e) => e.id);
+    assert.strictEqual(new Set(evIds).size, 6, "互动事件 ID 必须唯一");
+    INTERACTION_EVENT_IDS.forEach((id) => assert.ok(evIds.includes(id), "缺少互动事件：" + id));
+    el.events.forEach((def) => {
+      const wkeys = Object.keys(def.scoring.weights).sort();
+      assert.deepStrictEqual(J(wkeys), J(G.InteractionEvents.FEATURES.slice().sort()), def.id + " 评分特征键应完整");
+      let sum = 0;
+      Object.keys(def.scoring.weights).forEach((k) => { sum += def.scoring.weights[k]; });
+      assert.ok(Math.abs(sum - 1) < 1e-9, def.id + " 互动事件权重和应为 1");
+      assert.ok(Number.isFinite(def.scoring.base) && def.scoring.base >= 0 && def.scoring.base <= 100);
+      assert.ok(def.duration.minTurns >= 1 && def.duration.maxTurns >= def.duration.minTurns);
+      assert.ok(def.duration.preferredActionRate >= 0 && def.duration.preferredActionRate <= G.InteractionEvents.CONFIG.maxActionRate);
+      assert.ok(Array.isArray(def.actionCategories) && def.actionCategories.length > 0);
+      def.actionCategories.forEach((c) => assert.ok(["daily", "emotion", "relationship", "intimacy"].includes(c)));
+      assert.ok(def.eligible.places.length > 0, def.id + " 应有地点边界");
+      assert.ok(Array.isArray(def.eligible.slots), def.id + " 的时段边界应为数组（可为空数组=不限时段）");
+      assert.ok(def.title && def.background && Array.isArray(def.theme) && def.theme.length > 0);
+      assert.ok(Array.isArray(def.potentialDirections) && def.potentialDirections.length > 0);
+      assert.ok(def.cooldown.sameEventTurns > 0 && def.cooldown.sameCategoryTurns > 0);
     });
-    INTIMATE_IDS.forEach((id) => {
-      assert.ok(byId[id].requirements.minAffection > 0 && byId[id].requirements.minTrust > 0, id + " 应有关系硬门槛");
-    });
-    assert.ok(byId.confess_feelings.requirements.minAffection > byId.tease_gently.requirements.minAffection, "动作门槛应递进");
 
-    const bad = G.Actions.validateLibrary([
-      {
-        id: "bad_one", name: "坏权重动作",
-        considerations: { relationship: 2, context: -1, personality: NaN, emotion: "bad", playerSignal: null, freshness: undefined },
-        requirements: { minAffection: "x", minTrust: 2000 },
-        cooldownTurns: -5, repeatPenalty: "x"
-      },
-      { id: "bad_one", name: "重复 ID" },
-      { name: "没有 ID" },
-      null
-    ]);
-    assert.ok(bad.issues.length >= 3, "非法定义应记录问题");
-    assert.strictEqual(bad.actions.length, 1, "重复 ID / 无 ID / 非对象应跳过");
-    const b = bad.actions[0];
-    assert.ok(G.Actions.DIMS.every((d) => Number.isFinite(b.considerations[d]) && b.considerations[d] >= 0));
-    const bsum = G.Actions.DIMS.reduce((n, d) => n + b.considerations[d], 0);
-    assert.ok(Math.abs(bsum - 1) < 1e-9, "非法权重应回退等权并归一，实际 " + bsum);
-    assert.strictEqual(b.cooldownTurns, 0, "负冷却应夹到 0");
-    assert.strictEqual(b.repeatPenalty, 0.24, "非法重复惩罚应使用安全默认值");
-    assert.ok(!("minAffection" in b.requirements), "非法数值条件应忽略");
-    assert.strictEqual(b.requirements.minTrust, 100, "数值条件应夹到 0..100");
+    const PE = G.PoolEngine;
+    const nw = PE.normalizeWeights({ a: 2, b: 2, c: -1 }, { a: 1, b: 1, c: 1 }, [], "测试");
+    assert.ok(Math.abs(nw.a - 0.5) < 1e-9 && Math.abs(nw.b - 0.5) < 1e-9 && nw.c === 0, "权重应归一化并忽略负数");
+    const sc = PE.computeScore({ base: 20, weights: { a: 0.5, b: 0.5 } }, { a: 1, b: 0 });
+    assert.ok(Math.abs(sc.score - 70) < 1e-9, "score = base + 100 * Σ(feature × normalizedWeight)");
+    const scBad = PE.computeScore({ base: NaN, weights: { a: NaN, b: 0 } }, { a: NaN, b: 2 });
+    assert.ok(Number.isFinite(scBad.score), "坏输入不得产生 NaN");
 
-    const missingWeights = G.Actions.validateLibrary([{ id: "no_weights", name: "缺权重", considerations: {} }]);
-    assert.strictEqual(missingWeights.actions.length, 1);
-    const mwSum = G.Actions.DIMS.reduce((n, d) => n + missingWeights.actions[0].considerations[d], 0);
-    assert.ok(Math.abs(mwSum - 1) < 1e-9, "缺失全部权重应自动补等权并归一");
+    assert.strictEqual(PE.pickWeighted([], function () { return 0.5; }), null, "空候选返回 null");
+    const rows = [
+      { id: "a", finalScore: 90 }, { id: "b", finalScore: 80 }, { id: "c", finalScore: 70 },
+      { id: "d", finalScore: 60 }, { id: "e", finalScore: 50 }, { id: "f", finalScore: 40 }
+    ];
+    const top = PE.topN(rows, 5);
+    assert.strictEqual(top.length, 5, "候选窗口只保留前 5");
+    assert.deepStrictEqual(J(top.map((r) => r.id)), J(["a", "b", "c", "d", "e"]), "按最终分从高到低取窗口");
+    const wrows = [{ id: "first", weight: 50 }, { id: "second", weight: 10 }];
+    assert.strictEqual(PE.pickWeighted(wrows, function () { return 0; }).item.id, "first");
+    assert.strictEqual(PE.pickWeighted(wrows, function () { return 0.99; }).item.id, "second", "后位候选也有机会被抽中");
+    const sameA = PE.roll("same-key"), sameB = PE.roll("same-key");
+    assert.strictEqual(sameA, sameB, "同一种子键结果可复现");
   });
 
-  await test("T29 Utility 评分与硬筛选：在场/微信/无候选/固定随机/拒绝抑制/重复惩罚/信任解锁/性格差异", async () => {
-    const { env, G, D, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    assert.deepStrictEqual(J(G.State.presentIds()).sort(), ["colleague", "shopkeeper"]);
-
-    // 不在场：不返回任何候选
-    s.place = "company"; s.slotIndex = 0;
-    let evShop = G.Actions.evaluate(s, "shopkeeper", { turn: 0, rand: () => 0.5 });
-    assert.strictEqual(evShop.present, false);
-    assert.strictEqual(evShop.candidates.length, 0, "不在场角色不能有候选");
-    assert.ok(evShop.trace.every((r) => !r.ok && r.reasons.some((x) => x.includes("不在场"))));
-    s.place = "cafe"; s.slotIndex = 2;
-
-    // 手机私聊：不返回候选
-    const evPhone = G.Actions.evaluate(s, "colleague", { turn: 0, channel: "phone", rand: () => 0.5 });
-    assert.strictEqual(evPhone.mode, "phone");
-    assert.strictEqual(evPhone.candidates.length, 0, "phone 模式不能有动作候选");
-
-    // 固定随机源可复现、候选数量受限
-    s.charStats.colleague.affection = 30; s.charStats.colleague.trust = 30;
-    const evA = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
-    const evB = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
-    assert.ok(evA.candidates.length >= 1 && evA.candidates.length <= 4, "候选应为 1..4 个");
-    assert.deepStrictEqual(J(evA.candidates.map((c) => [c.id, c.score])), J(evB.candidates.map((c) => [c.id, c.score])), "固定随机源结果应一致");
-    assert.ok(evA.trace.length === 20, "trace 应包含全部动作");
-    assert.ok(evA.trace.every((r) => G.Actions.DIMS.every((d) => r.breakdown[d] >= 0 && r.breakdown[d] <= 1)), "六维分必须归一在 0..1");
-
-    // 无候选：动作库全部停用时返回空数组，不报错
-    const savedEnabled = D.actions.map((a) => a.enabled);
-    try {
-      D.actions.forEach((a) => { a.enabled = false; });
-      const evNone = G.Actions.evaluate(s, "colleague", { turn: 1, rand: () => 0.5 });
-      assert.strictEqual(evNone.candidates.length, 0, "全部停用时应无候选");
-      assert.ok(evNone.trace.every((r) => r.reasons.includes("动作已停用")));
-    } finally {
-      D.actions.forEach((a, i) => { a.enabled = savedEnabled[i]; });
-    }
-
-    // 好感不是唯一解锁：信任不足时亲密动作硬筛失败，信任满足后可解锁
-    s.charStats.colleague.affection = 95; s.charStats.colleague.trust = 5;
-    let ev = G.Actions.evaluate(s, "colleague", { turn: 2, rand: () => 0.5 });
-    let row = traceOf(ev, "offer_hand");
-    assert.strictEqual(row.ok, false);
-    assert.ok(row.reasons.some((x) => x.includes("信任未达到")));
-    s.charStats.colleague.trust = 70;
-    ev = G.Actions.evaluate(s, "colleague", { turn: 2, rand: () => 0.5 });
-    row = traceOf(ev, "offer_hand");
-    assert.strictEqual(row.ok, true, "信任满足后应通过硬筛");
-
-    // 玩家明确拒绝 → 亲密动作被排除；普通动作仍可作为候选
-    const r1 = G.Actions.applyMeta(s, "colleague", {
-      version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "rejection", strength: 0.8 }]
-    }, metaReq(["offer_hand", "hug", "attempt_kiss", "listen_closely"], 3), { turn: 3, replySeq: 10 });
-    assert.ok(r1.signalsAdded.length === 1 && r1.signalsAdded[0].type === "rejection");
-    ev = G.Actions.evaluate(s, "colleague", { turn: 4, rand: () => 0.5 });
-    INTIMATE_IDS.forEach((id) => {
-      const ir = traceOf(ev, id);
-      assert.strictEqual(ir.ok, false, "拒绝后 " + id + " 不应通过硬筛");
-      assert.ok(ir.reasons.some((x) => x.includes("拒绝") || x.includes("距离")), id + " 应写明拒绝原因");
-    });
-    assert.ok(ev.candidates.every((c) => !INTIMATE_IDS.includes(c.id)), "拒绝后候选里不能有亲密动作");
-    assert.strictEqual(traceOf(ev, "apologize").ok, true, "拒绝不应把所有普通动作一并封死");
-
-    // 连续重复动作降分，但冷却过后恢复、不是永久禁止
-    const w2 = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    w2.s.charStats.colleague.affection = 80; w2.s.charStats.colleague.trust = 70;
-    w2.G.Actions.applyMeta(w2.s, "colleague", { version: 1, chosenActionId: "tease_gently", actionIntent: "调侃", playerSignals: [] },
-      metaReq(["tease_gently"], 1), { turn: 1, replySeq: 11 });
-    const ev2 = w2.G.Actions.evaluate(w2.s, "colleague", { turn: 2, rand: () => 0.5 });
-    const ev8 = w2.G.Actions.evaluate(w2.s, "colleague", { turn: 8, rand: () => 0.5 });
-    const row2 = traceOf(ev2, "tease_gently"), row8 = traceOf(ev8, "tease_gently");
-    assert.ok(row2.repeatPenalty > 0, "冷却期内应扣重复惩罚");
-    assert.strictEqual(row2.ok, true, "重复只是降分，不是硬封禁");
-    assert.strictEqual(row8.repeatPenalty, 0, "冷却过后重复惩罚应归零");
-    assert.ok(row2.finalScore < row8.finalScore, "重复后最终分应低于恢复后的分数");
-
-    // 性格倾向：同等关系/场景下，外向主动 vs 内向克制 的评分不同
-    const w3 = await setupActionWorld({ place: "home", slotIndex: 2 });
-    const outId = addActionChar(w3.env, {
-      name: "外向测试者", personality: "外向，热情，开朗，爱开玩笑，主动，直接", traits: { cautious: 0.05 },
-      schedule: { morning: null, noon: null, evening: "home" }
-    });
-    const resId = addActionChar(w3.env, {
-      name: "内向测试者", personality: "内向，话少，克制，谨慎，不主动，慢热",
-      schedule: { morning: null, noon: null, evening: "home" }
-    });
-    w3.s.charStats[outId].affection = 60; w3.s.charStats[outId].trust = 50;
-    w3.s.charStats[resId].affection = 60; w3.s.charStats[resId].trust = 50;
-    assert.strictEqual(w3.G.Actions.traitsFor(w3.s, outId).cautious, 0.05, "扩展 actionTraits 应可覆盖性格解析");
-    assert.strictEqual(w3.G.Actions.traitsFor(w3.s, resId).cautious > 0.5, true, "无显式倾向时按性格文本解析");
-    const evOut = w3.G.Actions.evaluate(w3.s, outId, { turn: 1, rand: () => 0.5 });
-    const evRes = w3.G.Actions.evaluate(w3.s, resId, { turn: 1, rand: () => 0.5 });
-    assert.ok(traceOf(evOut, "tease_gently").breakdown.personality > traceOf(evRes, "tease_gently").breakdown.personality, "外向角色更倾向调侃");
-    assert.ok(traceOf(evOut, "move_closer").breakdown.personality > traceOf(evRes, "move_closer").breakdown.personality, "外向角色更倾向靠近");
-    assert.ok(traceOf(evRes, "stay_silent").breakdown.personality > traceOf(evOut, "stay_silent").breakdown.personality, "克制角色更倾向沉默陪伴");
-    assert.ok(traceOf(evOut, "confess_feelings").finalScore > traceOf(evRes, "confess_feelings").finalScore, "同关系下外向者告白倾向更高");
-  });
-
-  await test("T30 请求注入：每 NPC 独立候选、微信无动作块、空候选不注入空块、玩家消息仍在最后", async () => {
+  await test("T29 事件池硬性准入/评分/重复惩罚/冷却/候选窗口/加权抽取/自由场回退", async () => {
     const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    s.charStats.colleague.affection = 90; s.charStats.colleague.trust = 80;
-    s.charStats.shopkeeper.affection = 0; s.charStats.shopkeeper.trust = 0;
+    const IE = G.InteractionEvents;
+    resetPoolState(s);
+    setRel(s, "colleague", 0, 0);
+    setRel(s, "shopkeeper", 0, 0);
 
-    const colCands = G.Actions.candidatesFor(s, "colleague", { turn: 1, rand: () => 0.5 });
-    const shopCands = G.Actions.candidatesFor(s, "shopkeeper", { turn: 1, rand: () => 0.5 });
-    const colReq = G.Model.buildRequest(s, G.State.charById("colleague"), null, "玩家刚说的测试话", { candidates: colCands, turn: 1 });
-    const shopReq = G.Model.buildRequest(s, G.State.charById("shopkeeper"), null, "玩家刚说的测试话", { candidates: shopCands, turn: 1 });
-    assert.ok(colCands.length > 0 && shopCands.length > 0);
-    assert.ok(JSON.stringify(colReq.actionCandidates.map((c) => c.id)) !== JSON.stringify(shopReq.actionCandidates.map((c) => c.id)) ||
-      JSON.stringify(colCands.map((c) => c.score)) !== JSON.stringify(shopCands.map((c) => c.score)), "不同关系/NPC 的候选或评分应不同");
-    assert.ok(!shopReq.actionCandidates.some((c) => INTIMATE_IDS.includes(c.id) && c.category === "intimacy"), "低关系店主不应得到需要关系的亲密候选");
-    assert.ok(!colReq.messages[1].content.includes("unknown_action"), "候选不跨角色/不塞整库");
+    // 1) 关系门槛是硬性准入
+    let low = IE.evaluate(s, { turn: 0 });
+    const heartLow = eventRow(low, "cafe_heart_talk");
+    assert.strictEqual(heartLow.ok, false, "低好感/信任不得进入安静谈心");
+    assert.ok(heartLow.reasons.some((r) => r.includes("参与者")), "应记录没有满足条件的参与者");
+    assert.ok(low.candidates.length <= IE.CONFIG.maxCandidates, "候选窗口不超过 CONFIG.maxCandidates");
+    assert.ok(low.candidates.length >= 2, "低关系下咖啡馆仍有基础事件");
 
-    const colText = colReq.messages[1].content;
-    assert.ok(colText.includes("【当前可考虑的行为（不是强制任务）】"), "非空候选应有候选区块");
-    colCands.forEach((c) => {
-      assert.ok(colText.includes("- " + c.id + "：" + c.name + "——"), "候选区块应包含 " + c.id);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+    let high = IE.evaluate(s, { turn: 0 });
+    const heartHigh = eventRow(high, "cafe_heart_talk");
+    assert.strictEqual(heartHigh.ok, true, "达到好感/信任门槛后应合格");
+    assert.ok(high.eligibleCount > low.eligibleCount, "门槛通过后合格数应增加");
+    assert.ok(heartHigh.features.relationshipFit > heartLow.features.relationshipFit, "高关系下关系适配分应上升");
+    assert.ok(heartHigh.features.relationshipFit > 0.25, "达到门槛后关系分应高于基线");
+    assert.ok(heartHigh.baseScore > heartLow.baseScore, "关系适配分进入总分");
+    assert.ok(heartHigh.finalScore <= heartHigh.baseScore, "最终分 = 基础分 - 重复惩罚");
+    assert.ok(heartHigh.weight > 0, "合格事件始终为正权重");
+
+    // 2) 地点/时段/无人在场等硬性条件
+    s.place = "home";
+    const homeEval = IE.evaluate(s, { turn: 0 });
+    assert.strictEqual(homeEval.eligibleCount, 0, "家/无人在场不应抽到互动事件");
+    homeEval.trace.forEach((r) => assert.ok(r.reasons.length > 0, r.id + " 应有排除原因"));
+    s.place = "cafe";
+    s.slotIndex = 0; // 早上
+    const morningEval = IE.evaluate(s, { turn: 0 });
+    const eveningOnly = eventRow(morningEval, "cafe_evening_encounter");
+    assert.strictEqual(eveningOnly.ok, false, "傍晚限定事件不得在早上合格");
+    assert.ok(eveningOnly.reasons.some((r) => r.includes("时段")), "应记录时段不匹配");
+    s.slotIndex = 2;
+
+    // 3) 已有 active 时禁止再抽；ignoreActive 仅供调试评估
+    s.activeInteraction = makeActiveInteraction(G, "cafe_evening_encounter");
+    const activeEval = IE.evaluate(s, { turn: 0 });
+    assert.strictEqual(activeEval.eligibleCount, 0, "已有互动事件时所有候选都应被排除");
+    assert.ok(activeEval.trace.every((r) => r.reasons.some((x) => x.includes("已有互动事件"))));
+    const ignoreEval = IE.evaluate(s, { turn: 0, ignoreActive: true });
+    assert.ok(ignoreEval.eligibleCount > 0, "debug 可忽略 active 查看潜在候选");
+    s.activeInteraction = null;
+
+    // 4) 同类别近期结束 → 重复惩罚；冷却窗口外清零；同 event 冷却硬排除
+    const st = IE.ensureState(s);
+    st.recent.push({
+      eventId: "cafe_daily_smalltalk", category: "daily", place: "cafe", slot: 2, day: 1,
+      participants: ["colleague"], startedTurn: 0, endedTurn: 2, status: "ended", endReason: "natural"
     });
-    assert.ok(colText.includes("[[SHIGUANG_META]]") && colText.includes("[[/SHIGUANG_META]]"), "大世界请求应包含元数据协议");
-    assert.ok(colText.indexOf("这一轮的节奏") < colText.indexOf("末尾行为元数据"), "原有节奏块顺序保持在前");
-    assert.ok(colText.indexOf("[[SHIGUANG_META]]") < colText.lastIndexOf("玩家刚说：「玩家刚说的测试话」"), "最终玩家消息必须保持最后");
-    assert.ok(colText.trim().endsWith("不要替玩家行动或说话。"), "请求仍以最终玩家消息结尾");
+    const penalized = IE.evaluate(s, { turn: 3 });
+    const rainyPen = eventRow(penalized, "cafe_rainy_talk");
+    assert.strictEqual(rainyPen.ok, true);
+    assert.ok(rainyPen.repeatPenalty > 0, "同类别近期结束应有重复惩罚");
+    assert.ok(rainyPen.finalScore < rainyPen.baseScore, "重复惩罚应实际降低最终分");
+    const heartNoPen = eventRow(penalized, "cafe_heart_talk");
+    assert.strictEqual(heartNoPen.repeatPenalty, 0, "不同类别不互相扣分");
+    const sameCool = eventRow(penalized, "cafe_daily_smalltalk");
+    assert.strictEqual(sameCool.ok, false, "同 event 冷却期内应被硬排除");
+    assert.ok(sameCool.reasons.some((r) => r.includes("近期刚出现过")), "应记录同 event 冷却原因");
+    const afterWindow = IE.evaluate(s, { turn: 7 });
+    assert.strictEqual(eventRow(afterWindow, "cafe_rainy_talk").repeatPenalty, 0, "离开同类别窗口后重复惩罚应归零");
+    assert.strictEqual(eventRow(afterWindow, "cafe_daily_smalltalk").ok, true, "离开同 event 冷却后可再次合格");
 
-    // 微信私聊：完全没有动作候选与元数据协议
+    // 5) 抽取：触发概率未中 → 不抽；无候选 → 自由场；已有 active → 不抽
+    const { G: G2, s: s2 } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    resetPoolState(s2);
+    setRel(s2, "colleague", 30, 20);
+    setRel(s2, "shopkeeper", 30, 20);
+    const skip = G2.InteractionEvents.drawForScene(s2, { turn: 0, triggerRoll: 0.9999, triggerRate: 0.5 });
+    assert.strictEqual(skip.ok, false);
+    assert.strictEqual(skip.reason, "trigger_skip");
+    assert.strictEqual(s2.activeInteraction, null, "触发未中不建立 active");
+    assert.strictEqual(s2.interactionState.lastDraw.reason, "trigger_skip");
+
+    const drawn = G2.InteractionEvents.drawForScene(s2, { turn: 0, forceTrigger: true, pickRoll: 0.9999 });
+    assert.strictEqual(drawn.ok, true, "有候选时应抽中事件");
+    assert.ok(drawn.event && INTERACTION_EVENT_IDS.includes(drawn.event.id));
+    assert.ok(drawn.evaluation.candidates.length >= 2, "应至少有 2 个候选以验证加权窗口");
+    assert.strictEqual(drawn.event.id, drawn.evaluation.candidates[drawn.evaluation.candidates.length - 1].id, "roll 接近 1 应能抽到窗口末位，而非只看前三/第一名");
+    assert.notStrictEqual(drawn.event.id, drawn.evaluation.candidates[0].id, "加权随机不应固定等于第一名");
+    assert.ok(drawn.evaluation.candidates.length <= 5, "候选窗口不超过 5");
+    assert.ok(s2.activeInteraction && s2.activeInteraction.eventId === drawn.event.id);
+    assert.ok(s2.interactionState.recent.some((r) => r.eventId === drawn.event.id && r.status === "active"));
+    const again = G2.InteractionEvents.drawForScene(s2, { turn: 0, forceTrigger: true });
+    assert.strictEqual(again.ok, false);
+    assert.strictEqual(again.reason, "active", "已有互动事件时不重复抽取");
+
+    // 6) 同种子可复现
+    resetPoolState(s2);
+    const dA = G2.InteractionEvents.drawForScene(s2, { turn: 0, triggerRoll: 0.1 });
+    assert.strictEqual(dA.ok, true);
+    const idA = dA.event.id;
+    resetPoolState(s2);
+    const dB = G2.InteractionEvents.drawForScene(s2, { turn: 0, triggerRoll: 0.1 });
+    assert.strictEqual(dB.ok, true);
+    assert.strictEqual(dB.event.id, idA, "同存档同种子同场景应可复现同一抽取结果");
+
+    // 7) 没有候选 → 不建立 active，记录 no_candidate，进入自由场
+    resetPoolState(s2);
+    s2.place = "home";
+    const none = G2.InteractionEvents.drawForScene(s2, { turn: 0, forceTrigger: true });
+    assert.strictEqual(none.ok, false);
+    assert.strictEqual(none.reason, "no_candidate");
+    assert.strictEqual(s2.activeInteraction, null);
+    assert.strictEqual(s2.interactionState.lastDraw.reason, "no_candidate");
+
+    // 8) 手动停用事件后，即使地点时段都对也不能抽中
+    const { G: G3, s: s3, D: D3 } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    resetPoolState(s3);
+    D3.interactionEvents.forEach((e) => { e.enabled = false; });
+    const allOff = G3.InteractionEvents.drawForScene(s3, { turn: 0, forceTrigger: true });
+    assert.strictEqual(allOff.ok, false);
+    assert.strictEqual(allOff.reason, "no_candidate");
+    assert.ok(allOff.evaluation.trace.every((r) => r.reasons.some((x) => x.includes("停用"))), "停用事件应给出原因");
+  });
+
+  await test("T30 互动事件生命周期：动作/接话轮、轮次、自然/满轮/离开/暂停结束、幂等与不自动续抽", async () => {
+    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    const IE = G.InteractionEvents;
+    resetPoolState(s);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+
+    const draw = IE.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+    assert.strictEqual(draw.ok, true);
+    const active = s.activeInteraction;
+    assert.ok(active.turnCount === 0 && active.status === "active");
+    assert.ok(active.minTurns >= 2 && active.maxTurns > active.minTurns, "测试事件应有多轮时长");
+
+    // 第一轮：强制判定为动作轮，并且动作池能抽到合法动作
+    const dec1 = IE.beginTurn(s, {
+      turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0, actionPickRoll: 0
+    });
+    assert.strictEqual(dec1.hasInteraction, true);
+    assert.strictEqual(dec1.mode, "action", "modeRoll=0 且有正概率时应进入动作轮");
+    assert.ok(dec1.action, "动作轮应有 JS 抽出的动作");
+    assert.strictEqual(dec1.actionCharId, "colleague");
+    assert.strictEqual(dec1.action.charId, "colleague");
+    assert.ok(dec1.action.name && dec1.action.intent);
+    assert.strictEqual(dec1.interactionTurnCount, 1);
+    assert.strictEqual(active.turnCount, 1, "每次 beginTurn 互动轮次 +1");
+    assert.strictEqual(active.lastTurnMode, "action");
+    assert.strictEqual(active.lastActionId, dec1.action.id);
+    assert.ok(dec1.rate > 0 && dec1.rate <= IE.CONFIG.maxActionRate);
+    assert.ok(active.lastDecision && active.lastDecision.decisionId === dec1.decisionId);
+    assert.ok(s.interactionState.lastTurn && s.interactionState.lastTurn.decisionId === dec1.decisionId);
+    assert.ok(dec1.action.category && active.actionCategories.includes(dec1.action.category), "动作类别必须在事件允许范围内");
+    assert.ok(dec1.actionSelection && dec1.actionSelection.candidates.length <= 5);
+
+    // 未到 minTurns 的 afterTurn 不结束；重复 afterTurn 幂等
+    const after1a = IE.afterTurn(s, dec1, { turn: 1, naturalRoll: 0 });
+    assert.strictEqual(after1a, null, "未到最短轮数不应被自然结束");
+    const after1b = IE.afterTurn(s, dec1, { turn: 1, naturalRoll: 0 });
+    assert.strictEqual(after1b, null, "同 decision 再次 afterTurn 幂等返回 null");
+    assert.strictEqual(s.activeInteraction && s.activeInteraction.turnCount, 1, "幂等重放不得重复累计轮次");
+    assert.strictEqual(s.activeInteraction.lastResolvedDecisionId, dec1.decisionId);
+
+    // 第二轮：modeRoll=1 强制接话轮，不抽动作；lastTurnMode 变成 response
+    const dec2 = IE.beginTurn(s, {
+      turn: 2, sceneTurn: 2, actionCharId: "colleague", modeRoll: 1, actionPickRoll: 0
+    });
+    assert.strictEqual(dec2.mode, "response", "接话轮不应抽动作");
+    assert.strictEqual(dec2.action, null);
+    assert.strictEqual(dec2.actionCharId, null);
+    assert.strictEqual(active.turnCount, 2);
+    assert.strictEqual(active.lastTurnMode, "response");
+    assert.strictEqual(dec2.rate > 0, true);
+    const after2 = IE.afterTurn(s, dec2, { turn: 2, naturalRoll: 0.9999 });
+    assert.strictEqual(after2, null);
+    assert.ok(s.activeInteraction, "自然结束未命中且未到上限时继续当前事件");
+
+    // 达到 maxTurns → 必然结束（endAtMaxTurns）
+    const oldMax = active.maxTurns;
+    active.maxTurns = 2;
+    const afterMax = IE.afterTurn(s, dec2, { turn: 2, naturalRoll: 0.9999 });
+    // 注意 dec2 已被解析过：上一行已设置 lastResolvedDecisionId，因此这里先重建一个未解析状态再测
+    assert.strictEqual(afterMax, null, "已解析过的 decision 不能二次结算");
+    s.activeInteraction = active;
+    active.lastResolvedDecisionId = null;
+    const afterMax2 = IE.afterTurn(s, dec2, { turn: 2, naturalRoll: 0.9999 });
+    assert.ok(afterMax2, "达到 maxTurns 应结束事件");
+    assert.strictEqual(afterMax2.reason, "max_turns");
+    assert.strictEqual(s.activeInteraction, null, "结束后清空 activeInteraction");
+    assert.strictEqual(s.interactionState.lastEnded.reason, "max_turns");
+    assert.strictEqual(s.interactionState.recent.filter((r) => r.eventId === active.eventId && r.status === "ended").length, 1);
+    const replayEnd = IE.afterTurn(s, dec2, { turn: 2, naturalRoll: 0 });
+    assert.strictEqual(replayEnd, null, "已结束后再次 afterTurn 不重复结算");
+    void oldMax;
+
+    // 自然结束：minTurns 达标 + naturalRoll 低于概率
+    resetPoolState(s);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+    let d2 = IE.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+    assert.strictEqual(d2.ok, true);
+    const a2 = s.activeInteraction;
+    a2.minTurns = 1;
+    a2.maxTurns = 8;
+    const dn = IE.beginTurn(s, { turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 1 });
+    assert.strictEqual(dn.mode, "response");
+    const endedNatural = IE.afterTurn(s, dn, { turn: 1, naturalRoll: 0 });
+    assert.ok(endedNatural && endedNatural.reason === "natural", "naturalRoll=0 且达标应自然结束");
+    assert.strictEqual(s.activeInteraction, null);
+    assert.strictEqual(s.interactionState.lastEnded.reason, "natural");
+    assert.strictEqual(s.actionState.turn, 0, "结束事件不偷偷推进动作轮 turn");
+
+    // 玩家离开/暂停：高置信规则信号立即收束，不进入本轮动作/事件生成
+    resetPoolState(s);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+    let d3 = IE.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+    assert.ok(s.activeInteraction);
+    let leaveDec = IE.beginTurn(s, {
+      turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0,
+      playerSignals: [{ type: "leave", strength: 0.9 }]
+    });
+    assert.strictEqual(leaveDec.hasInteraction, false, "离开后本轮不再有互动事件决策");
+    assert.strictEqual(leaveDec.ended, true);
+    assert.strictEqual(leaveDec.endReason, "player_leave");
+    assert.strictEqual(s.activeInteraction, null);
+    assert.strictEqual(s.interactionState.lastEnded.reason, "player_leave");
+    assert.strictEqual(s.interactionState.lastTurn.ended, true);
+    assert.strictEqual(s.interactionState.recent.filter((r) => r.eventId === d3.event.id && r.status === "ended").length, 1);
+
+    resetPoolState(s);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+    IE.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+    const pauseDec = IE.beginTurn(s, {
+      turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0,
+      playerSignals: [{ type: "pause", strength: 0.8 }]
+    });
+    assert.strictEqual(pauseDec.ended, true);
+    assert.strictEqual(pauseDec.endReason, "player_pause");
+    assert.strictEqual(s.activeInteraction, null);
+
+    // 明确拒绝信号把本轮动作概率压到 0（只接话），但强度不足/含糊不触发离开
+    resetPoolState(s);
+    setRel(s, "colleague", 30, 20);
+    setRel(s, "shopkeeper", 30, 20);
+    IE.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+    const rejDec = IE.beginTurn(s, {
+      turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0,
+      playerSignals: [{ type: "rejection", strength: 0.9 }]
+    });
+    assert.strictEqual(rejDec.hasInteraction, true);
+    assert.strictEqual(rejDec.rate, 0, "明确拒绝时本轮不得进入动作轮");
+    assert.strictEqual(rejDec.mode, "response");
+    assert.strictEqual(s.activeInteraction.turnCount, 1, "拒绝只影响模式，不直接结束事件");
+
+    // 事件数据/提示信息/调试快照字段齐全且不泄漏无关字段
+    const info = IE.promptInfo(s, s.activeInteraction);
+    assert.ok(info && info.title && info.background && Array.isArray(info.theme));
+    assert.ok(info.turnCount === 1 && info.minTurns >= 1 && info.maxTurns >= info.minTurns);
+    assert.strictEqual(info.score, undefined);
+    const snap = IE.debugSnapshot(s);
+    assert.ok(snap.active && snap.promptInfo && snap.evaluation && snap.state);
+    assert.ok(Array.isArray(snap.evaluation.trace));
+  });
+
+  await test("T31 动作池：只在动作轮+互动事件内运行、硬性准入、评分、重复惩罚、拒绝抑制、加权窗口、隔离", async () => {
+    const { G, D, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    resetPoolState(s);
+    setRel(s, "colleague", 10, 5);
+    setRel(s, "shopkeeper", 10, 5);
+    s.actionState.turn = 1;
+    const active = writeInteractionActive(s, G, "cafe_evening_encounter", { turnCount: 1, startedTurn: 0 });
+
+    // 1) 动作轮评估：只允许事件声明的动作类别；候选最多 5 个；候选全部合格
+    let ev = G.Actions.evaluate(s, "colleague", { turn: 1, interaction: active });
+    assert.strictEqual(ev.mode, "world");
+    assert.strictEqual(ev.present, true);
+    assert.ok(ev.candidates.length > 0 && ev.candidates.length <= 5, "候选应为 1..5 个");
+    ev.candidates.forEach((r) => {
+      assert.strictEqual(r.ok, true);
+      assert.ok(active.actionCategories.includes(r.category), "候选动作类别必须被事件允许");
+    });
+    assert.strictEqual(actionRow(ev, "attempt_kiss").ok, false, "亲密动作不得在仅允许日常/情绪/关系的事件中出现");
+    assert.ok(actionRow(ev, "attempt_kiss").reasons.some((r) => r.includes("不允许该动作类别")));
+    assert.strictEqual(actionRow(ev, "show_jealousy").ok, false, "好感未达 30 不得进入");
+    assert.ok(actionRow(ev, "show_jealousy").reasons.some((r) => r.includes("好感未达到 30")));
+    assert.strictEqual(actionRow(ev, "seek_comfort").ok, false, "信任未达 15 不得进入");
+    assert.ok(actionRow(ev, "seek_comfort").reasons.some((r) => r.includes("信任未达到 15")));
+
+    // 2) 接话轮/微信/无互动事件/不在场 都是硬性排除
+    const resp = G.Actions.evaluate(s, "colleague", { turn: 1, mode: "response", interaction: active });
+    assert.strictEqual(resp.eligibleCount, 0, "接话轮不抽动作");
+    resp.trace.forEach((r) => assert.ok(r.reasons.some((x) => x.includes("接话轮"))));
+    const phone = G.Actions.evaluate(s, "colleague", { turn: 1, mode: "phone", interaction: active });
+    assert.strictEqual(phone.eligibleCount, 0, "微信私聊不接入动作池");
+    phone.trace.forEach((r) => assert.ok(r.reasons.some((x) => x.includes("手机私聊"))));
+    const noEv = G.Actions.evaluate(s, "colleague", { turn: 1, interaction: null });
+    assert.strictEqual(noEv.eligibleCount, 0, "没有互动事件时不得抽动作");
+    noEv.trace.forEach((r) => assert.ok(r.reasons.some((x) => x.includes("不在互动事件"))));
+    const absent = G.Actions.evaluate(s, "shopkeeper", { turn: 1, interaction: active, presentIds: ["colleague"] });
+    assert.strictEqual(absent.eligibleCount, 0, "不在场的角色不得被评估为候选");
+    assert.ok(absent.trace.every((r) => r.reasons.some((x) => x.includes("不在场"))));
+
+    // 3) selectForTurn 仅在动作轮+有互动+有候选时返回；固定随机可复现；窗口前 5 加权随机且不固定前三
+    const selResp = G.Actions.selectForTurn(s, "colleague", { turn: 1, mode: "response", interaction: active });
+    assert.strictEqual(selResp.ok, false);
+    assert.strictEqual(selResp.reason, "not_action_turn");
+    const selNoEv = G.Actions.selectForTurn(s, "colleague", { turn: 1 });
+    assert.strictEqual(selNoEv.ok, false);
+    assert.strictEqual(selNoEv.reason, "no_interaction");
+
+    const selLow = G.Actions.selectForTurn(s, "colleague", { turn: 1, interaction: active, roll: 0 });
+    assert.strictEqual(selLow.ok, true);
+    assert.ok(selLow.action && selLow.action.id);
+    assert.ok(selLow.candidates.length > 1 && selLow.candidates.length <= 5);
+    assert.strictEqual(selLow.action.id, selLow.evaluation.candidates[0].id, "roll=0 应抽中候选首位");
+    const selHigh = G.Actions.selectForTurn(s, "colleague", { turn: 1, interaction: active, roll: 0.9999 });
+    assert.strictEqual(selHigh.ok, true);
+    assert.strictEqual(selHigh.action.id, selHigh.evaluation.candidates[selHigh.evaluation.candidates.length - 1].id, "roll≈1 应能抽中窗口末位，不应只在前三/高分里固定");
+    assert.notStrictEqual(selHigh.action.id, selLow.action.id, "不同 roll 应体现随机而非固定前三");
+    assert.ok(s.actionState.lastSelection.colleague && s.actionState.lastSelection.colleague.actionId === selHigh.action.id);
+    const selSame = G.Actions.selectForTurn(s, "colleague", { turn: 1, interaction: active });
+    const selSame2 = G.Actions.selectForTurn(s, "colleague", { turn: 1, interaction: active });
+    assert.strictEqual(selSame.action.id, selSame2.action.id, "同状态同种子默认抽取可复现");
+
+    // 4) 关系越高分越高；门槛只是准入不是唯一分
+    setRel(s, "colleague", 40, 30);
+    const evHigh = G.Actions.evaluate(s, "colleague", { turn: 1, interaction: active });
+    const showHigh = actionRow(evHigh, "show_jealousy");
+    assert.strictEqual(showHigh.ok, true, "高好感/信任应解锁高门槛动作");
+    assert.ok(showHigh.features.relationship > actionRow(ev, "show_jealousy").features.relationship, "关系评分应随关系提高");
+    assert.ok(showHigh.baseScore > actionRow(ev, "show_jealousy").baseScore);
+
+    // 5) 重复动作扣分但非永久禁用；冷却后惩罚归零
+    const chosen = selLow.action;
+    const metaReq = { actionTurn: 1, turnContext: { action: chosen } };
+    const applied = G.Actions.applyMeta(s, "colleague", null, metaReq, { silentMissing: true, replySeq: 11, turn: 1, atAbs: 0, sceneTurn: 1 });
+    assert.ok(applied.applied && applied.applied.actionId === chosen.id, "JS 选中的动作应在落库后记录");
+    assert.strictEqual(applied.applied.status, chosen.requiresResponse ? "pending_response" : "initiated");
+    const sameTurnRow = actionRow(G.Actions.evaluate(s, "colleague", { turn: 1, interaction: active }), chosen.id);
+    assert.ok(sameTurnRow.repeatPenalty > 0, "同轮再次评估同动作也应体现重复惩罚");
+    const nextTurnRow = actionRow(G.Actions.evaluate(s, "colleague", { turn: 2, interaction: active }), chosen.id);
+    assert.strictEqual(nextTurnRow.ok, chosen.requiresResponse ? false : true, "需要回应的 pending 动作应暂缓再次抽取");
+    if (!chosen.requiresResponse) {
+      assert.ok(nextTurnRow.repeatPenalty > 0, "下一轮重复同动作应扣分");
+      assert.ok(nextTurnRow.finalScore < nextTurnRow.baseScore, "重复惩罚应降低最终分");
+    }
+    const cool = G.Actions.validateLibrary(D.actions).actions.filter((a) => a.id === chosen.id)[0];
+    assert.ok(cool, "应能在动作库里找到被抽中的动作");
+    const farTurn = 1 + cool.cooldownTurns + 3;
+    const farRow = actionRow(G.Actions.evaluate(s, "colleague", { turn: farTurn, interaction: active }), chosen.id);
+    assert.strictEqual(farRow.repeatPenalty, 0, "过了冷却和类别窗口后重复惩罚归零");
+    assert.strictEqual(farRow.ok, true, "重复动作只是扣分，不是永久禁用");
+
+    // 6) 玩家明确拒绝/回避 → relationship/intimacy 动作硬抑制；日常/情绪动作仍可；含糊表达不猜
+    resetPoolState(s);
+    s.actionState.turn = 1;
+    setRel(s, "colleague", 40, 30);
+    const active2 = writeInteractionActive(s, G, "cafe_evening_encounter", { turnCount: 1 });
+    assert.deepStrictEqual(J(G.Actions.detectPlayerSignals("嗯，然后呢？")), [], "含糊表达不产生任何信号");
+    assert.deepStrictEqual(J(G.Actions.detectPlayerSignals("不要这样，我想想")), [{ type: "rejection", strength: 0.95 }], "拒绝优先且不叠加正向信号");
+    assert.deepStrictEqual(J(G.Actions.detectPlayerSignals("我先走了")), [{ type: "leave", strength: 0.95 }]);
+    assert.deepStrictEqual(J(G.Actions.detectPlayerSignals("先停一下")), [{ type: "pause", strength: 0.9 }]);
+    const addedRule = G.Actions.addRuleSignals(s, ["colleague", "shopkeeper"], "不要碰我。", 2, { atAbs: 0, sceneTurn: 1 });
+    assert.strictEqual(addedRule.length, 2, "规则信号应写给每个在场见证人");
+    const evRej = G.Actions.evaluate(s, "colleague", { turn: 2, interaction: active2 });
+    const relRow = actionRow(evRej, "express_care");
+    assert.strictEqual(relRow.ok, false, "拒绝后关系动作应被硬排除");
+    assert.ok(relRow.reasons.some((r) => r.includes("拒绝")), "应记录拒绝抑制原因");
+    const dailyRow = actionRow(evRej, "listen_closely");
+    assert.strictEqual(dailyRow.ok, true, "拒绝只抑制关系/亲密动作，日常动作仍可被评估");
+    const selRej = G.Actions.selectForTurn(s, "colleague", { turn: 2, interaction: active2, roll: 0 });
+    assert.strictEqual(selRej.ok, true);
+    assert.ok(["daily", "emotion"].includes(selRej.action.category), "拒绝后不会抽到关系/亲密动作");
+    assert.strictEqual(selRej.evaluation.signals.rejection > 0, true);
+
+    // 7) 角色隔离（干净环境）：只给甲写信号/动作，乙的信号分与重复惩罚不受影响
+    const { G: G2, s: s2 } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    resetPoolState(s2);
+    setRel(s2, "colleague", 40, 30);
+    setRel(s2, "shopkeeper", 40, 30);
+    s2.actionState.turn = 1;
+    const active3 = writeInteractionActive(s2, G2, "cafe_evening_encounter", { turnCount: 1 });
+    G2.Actions.addRuleSignals(s2, ["colleague"], "靠近一点", 1, { atAbs: 0, sceneTurn: 1 });
+    const colEval = G2.Actions.evaluate(s2, "colleague", { turn: 1, interaction: active3 });
+    const shopEval = G2.Actions.evaluate(s2, "shopkeeper", { turn: 1, interaction: active3 });
+    assert.ok((colEval.signals.initiative || 0) > 0, "甲应收到在场玩家信号");
+    assert.strictEqual(shopEval.signals.initiative, undefined, "乙不应收到只给甲的规则信号");
+    const colPick = G2.Actions.selectForTurn(s2, "colleague", { turn: 1, interaction: active3, roll: 0 });
+    G2.Actions.applyMeta(s2, "colleague", null, { actionTurn: 1, turnContext: { action: colPick.action } }, { silentMissing: true, replySeq: 5, turn: 1, atAbs: 0, sceneTurn: 1 });
+    const colHist = actionRow(G2.Actions.evaluate(s2, "colleague", { turn: 2, interaction: active3 }), colPick.action.id);
+    const shopHist = actionRow(G2.Actions.evaluate(s2, "shopkeeper", { turn: 2, interaction: active3 }), colPick.action.id);
+    assert.ok(colHist.repeatPenalty > 0, "甲自己的动作历史应扣分");
+    assert.strictEqual(shopHist.repeatPenalty, 0, "乙不应因甲的动作历史被扣分");
+  });
+
+  await test("T32 提示词：事件情境/动作块/信号元数据顺序正确、无调试信息/旧候选、微信不注入、流式与解析安全", async () => {
+    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+    resetPoolState(s);
+    setRel(s, "colleague", 40, 30);
+    setRel(s, "shopkeeper", 40, 30);
+    s.actionState.turn = 2;
+    const active = writeInteractionActive(s, G, "cafe_evening_encounter", { turnCount: 1 });
+    const char = G.State.charById("colleague");
+    char.data.post_history_instructions = "测试补充指令XYZ";
+    const fakeDecision = { hasInteraction: true, decisionId: "e|0|1|2", eventId: active.eventId, interactionTurnCount: 1, turn: 2, sceneTurn: 2, mode: "response", ended: false };
+
+    // 1) 接话轮：有当前互动情境 + 末尾信号元数据，没有本轮动作块
+    const respReq = G.Model.buildRequest(s, char, null, "今天辛苦了。", { turn: 2, sceneTurn: 2, interactionDecision: fakeDecision, action: null });
+    const respUser = respReq.messages[1].content;
+    assert.ok(respUser.includes("【当前互动情境】"), "无固定事件且有 activeInteraction 时应注入互动情境块");
+    assert.ok(respUser.includes("傍晚咖啡店"), "应注入当前互动事件标题");
+    assert.ok(respUser.includes("傍晚的咖啡馆亮起暖灯"), "应注入背景");
+    assert.ok(respUser.includes("【末尾信号元数据（不是台词）】"), "始终要求末尾信号元数据");
+    assert.ok(!respUser.includes("【本轮你会进行的动作】"), "接话轮不应注入动作块");
+    assert.ok(!respUser.includes("当前可考虑的行为"), "不再注入旧候选动作块");
+    assert.strictEqual(respReq.action, null);
+    assert.strictEqual(respReq.interactionEventId, active.eventId);
+    assert.strictEqual(respReq.actionTurn, 2);
+    const lastPlayerIdx = respUser.lastIndexOf("玩家刚说：「今天辛苦了。」");
+    assert.ok(lastPlayerIdx > respUser.indexOf("【末尾信号元数据（不是台词）】"), "玩家消息必须在提示词最后");
+    ["actionState", "finalScore", "事件池", "评分", "候选", "chosenActionId", "actionIntent", "undefined", "NaN"].forEach((bad) => {
+      assert.ok(!respUser.includes(bad), "普通提示词不应出现调试/旧协议词：" + bad);
+    });
+
+    // 2) 动作轮：动作块在事件块之后、元数据之前；不暴露动作 id/候选；遵守固定块顺序
+    const sel = G.Actions.selectForTurn(s, "colleague", { turn: 2, interaction: active, roll: 0 });
+    assert.strictEqual(sel.ok, true);
+    const actCtx = { turn: 2, sceneTurn: 2, interactionDecision: fakeDecision, action: sel.action, actionCharId: "colleague" };
+    const actReq = G.Model.buildRequest(s, char, null, "今天辛苦了。", actCtx);
+    const actUser = actReq.messages[1].content;
+    assert.ok(actUser.includes("【本轮你会进行的动作】"), "动作轮应注入动作块");
+    assert.ok(actUser.includes("本轮你会进行的动作是：" + sel.action.name + "。"), "应明确本轮 JS 选定的动作名");
+    assert.ok(actUser.includes("含义：") && actUser.includes("动机方向："));
+    assert.ok(!actUser.includes(sel.action.id), "普通提示词不暴露内部动作 id");
+    assert.ok(!actUser.includes("候选"));
+    const iEvent = actUser.indexOf("【当前互动情境】");
+    const iAction = actUser.indexOf("【本轮你会进行的动作】");
+    const iMeta = actUser.indexOf("【末尾信号元数据（不是台词）】");
+    const iPost = actUser.indexOf("【角色补充指令】");
+    const iPlayer = actUser.lastIndexOf("玩家刚说：「今天辛苦了。」");
+    assert.ok(iEvent >= 0 && iAction > iEvent, "动作块应在互动情境之后");
+    assert.ok(iMeta > iAction, "末尾信号元数据应在动作块之后");
+    assert.ok(iPost > iMeta, "角色补充指令仍应在元数据块之后");
+    assert.ok(iPlayer > iPost, "玩家消息仍必须在最后");
+    assert.ok(actUser.indexOf("测试补充指令XYZ") > iMeta);
+    assert.strictEqual(actReq.action.id, sel.action.id);
+    assert.strictEqual(actReq.action.charId, "colleague");
+    assert.strictEqual(actReq.action.decisionKey, sel.action.decisionKey);
+    // 非主发言角色拿到的请求不带动作块
+    const shop = G.State.charById("shopkeeper");
+    const otherReq = G.Model.buildRequest(s, shop, null, "今天辛苦了。", { turn: 2, sceneTurn: 2, interactionDecision: fakeDecision, action: sel.action });
+    assert.ok(!otherReq.messages[1].content.includes("【本轮你会进行的动作】"), "非动作角色不应收到动作块");
+    assert.ok(otherReq.messages[1].content.includes("【当前互动情境】"), "同场其他角色仍收到互动情境");
+
+    // 3) 固定事件存在时，即使状态残留 activeInteraction，也不注入事件/动作块（固定剧情优先）
+    writeInteractionActive(s, G, "cafe_evening_encounter");
+    const evStub = { id: "fixed_ev", title: "固定事件" };
+    const fixedReq = G.Model.buildRequest(s, char, evStub, "你好", { turn: 2, sceneTurn: 2, action: null });
+    const fixedUser = fixedReq.messages[1].content;
+    assert.ok(!fixedUser.includes("【当前互动情境】"), "固定事件时不注入互动情境");
+    assert.ok(!fixedUser.includes("【本轮你会进行的动作】"), "固定事件时 state 中残留 activeInteraction 也不能注入动作");
+    assert.ok(fixedUser.includes("【末尾信号元数据（不是台词）】"));
+
+    // 4) 微信私聊完全不注入
     const chat = G.Phone.createPrivate(s, "colleague").chat;
-    const phoneReq = G.Model.buildPhoneRequest(s, G.State.charById("colleague"), chat, "微信里问一句");
-    const phoneText = phoneReq.messages[1].content;
-    assert.ok(!phoneText.includes("【当前可考虑的行为"));
-    assert.ok(!phoneText.includes("SHIGUANG_META"));
-    assert.ok(!phoneReq.actionCandidates && phoneReq.actionTurn == null, "phone 请求不携带动作候选");
+    const pReq = G.Model.buildPhoneRequest(s, char, chat, "在吗");
+    const pUser = pReq.messages[1].content;
+    ["【当前互动情境】", "【本轮你会进行的动作】", "【末尾信号元数据", "SHIGUANG_META"].forEach((bad) => {
+      assert.ok(!pUser.includes(bad), "微信请求不应包含：" + bad);
+    });
+    assert.strictEqual(pReq.action, undefined);
+    assert.ok(!("interactionEventId" in pReq));
 
-    // 空候选：不出现空的候选区块，但仍保留简短元数据协议
-    const emptyReq = G.Model.buildRequest(s, G.State.charById("colleague"), null, "还是普通聊天", { candidates: [], turn: 1 });
-    assert.ok(!emptyReq.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "空候选不能出现空的候选区块");
-    assert.ok(emptyReq.messages[1].content.includes("[[SHIGUANG_META]]"), "空候选仍可识别玩家信号");
-  });
-
-  await test("T31 元数据：解析剥离/坏JSON/未知版本/非候选/invalid signals/流式隐藏/记忆干净/不信任模型改数值", async () => {
-    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    const goodRaw = "林岸把文件夹合上。\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
-      version: 1, chosenActionId: "listen_closely", actionIntent: "认真听", playerSignals: [{ type: "warmth", strength: 0.7 }]
-    }) + "\n[[/SHIGUANG_META]]";
-    const parsedGood = G.Model.parseWorldReply(goodRaw);
-    assert.strictEqual(parsedGood.text, "林岸把文件夹合上。");
-    assert.ok(parsedGood.meta && parsedGood.meta.version === 1 && parsedGood.meta.chosenActionId === "listen_closely");
-    assert.ok(parsedGood.raw.includes("[[SHIGUANG_META]]"), "raw 保留完整模型原文供调试");
-    assert.ok(!parsedGood.segments.some((x) => (x.text || "").includes("SHIGUANG_META")));
-
-    const parsedPlain = G.Model.parseWorldReply("没有元数据的普通正文。");
-    assert.strictEqual(parsedPlain.text, "没有元数据的普通正文。");
-    assert.strictEqual(parsedPlain.meta, null);
-
-    const parsedBad = G.Model.parseWorldReply("正文可以正常显示。\n[[SHIGUANG_META]]\n{not json\n[[/SHIGUANG_META]]");
-    assert.strictEqual(parsedBad.text, "正文可以正常显示。");
-    assert.strictEqual(parsedBad.meta, null);
-    assert.ok(parsedBad.metaError.includes("JSON"), "坏 JSON 应记录解析错误");
-
-    const parsedMid = G.Model.parseWorldReply("开头。\n[[SHIGUANG_META]]\n{\"version\":1,\"chosenActionId\":null,\"playerSignals\":[]}\n[[/SHIGUANG_META]]\n结尾。");
-    assert.strictEqual(parsedMid.text, "开头。\n\n结尾。");
-    assert.strictEqual(parsedMid.meta.version, 1);
-
-    const parsedStray = G.Model.parseWorldReply("正文突然出现 [[SHIGUANG_META]] 标记但没有闭合");
-    assert.ok(!parsedStray.text.includes("SHIGUANG_META"), "孤立标记也不能显示到正文里");
-    assert.ok(parsedStray.text.includes("正文突然出现"), "标记前正文应保留");
-    assert.strictEqual(parsedStray.meta, null);
-
-    // 流式可见文本：分片/完整块/孤立开头都不泄露
-    assert.strictEqual(G.Model.streamVisibleText("先说一半\n[[SHIG"), "先说一半");
-    assert.strictEqual(G.Model.streamVisibleText("先说一半\n[[SHIGUANG_META]]\n{\"version\":1}\n[[/SHIGUANG_META]]"), "先说一半");
-    assert.strictEqual(G.Model.streamVisibleText("正文"), "正文");
-
-    // validateMeta：合法/缺失/未知版本/未知动作/非候选/非法信号/越界/额外字段
-    const cands = ["listen_closely", "offer_hand"];
-    let v = G.Actions.validateMeta({ version: 1, chosenActionId: "listen_closely", actionIntent: " 听 ", playerSignals: [{ type: "warmth", strength: 0.6 }] }, cands);
-    assert.strictEqual(v.valid, true);
-    assert.strictEqual(v.chosenActionId, "listen_closely");
-    assert.strictEqual(v.actionIntent, "听");
-    assert.deepStrictEqual(J(v.playerSignals), [{ type: "warmth", strength: 0.6 }]);
-    v = G.Actions.validateMeta(null, cands);
-    assert.strictEqual(v.valid, false);
-    v = G.Actions.validateMeta({ version: 2, chosenActionId: "listen_closely", playerSignals: [{ type: "warmth", strength: 0.6 }] }, cands);
-    assert.strictEqual(v.valid, false);
-    assert.ok(v.errors.some((x) => x.includes("版本")));
-    assert.strictEqual(v.playerSignals.length, 0, "未知版本整段元数据应忽略");
-    v = G.Actions.validateMeta({ version: 1, chosenActionId: "unknown_action", playerSignals: [] }, cands);
-    assert.strictEqual(v.chosenActionId, null);
-    assert.ok(v.errors.some((x) => x.includes("白名单")));
-    v = G.Actions.validateMeta({ version: 1, chosenActionId: "offer_hand", active: true, day: 99, effects: { affection: 100 }, witnesses: ["shopkeeper"],
+    // 5) 元数据解析/流式隐藏/校验：旧 chosenActionId 只忽略不入账
+    const goodRaw = "正文正常显示。\n[[SHIGUANG_META]]\n" + JSON.stringify({
+      version: 1,
+      chosenActionId: "hug",
+      actionIntent: "旧字段",
       playerSignals: [
-        { type: "warmth", strength: 2 }, { type: "rejection", strength: -1 },
-        { type: "not_a_signal", strength: 0.5 }, { type: "initiative", strength: "0.9" },
-        { type: "distance", strength: NaN }, { type: "flirtation", strength: 0.4 }, { type: "flirtation", strength: 0.8 }
+        { type: "warmth", strength: 0.7 },
+        { type: "pause", strength: 0.8 },
+        { type: "unknown", strength: 1 },
+        { type: "leave", strength: 2 }
       ]
-    }, cands);
-    assert.strictEqual(v.chosenActionId, "offer_hand");
-    assert.deepStrictEqual(J(v.playerSignals), [
-      { type: "warmth", strength: 1 }, { type: "flirtation", strength: 0.8 },
-      { type: "rejection", strength: 0 }
-    ], "强度应 clamp，未知类型/非数值丢弃，同类型取最高");
-    assert.ok(v.errors.some((x) => x.includes("未知信号")) && v.errors.some((x) => x.includes("有限数值")));
+    }) + "\n[[/SHIGUANG_META]]";
+    const parsed = G.Model.parseWorldReply(goodRaw);
+    assert.strictEqual(parsed.text, "正文正常显示。");
+    assert.ok(parsed.meta && parsed.meta.version === 1, "应剥离并解析元数据");
+    const v = G.Actions.validateMeta(parsed.meta);
+    assert.strictEqual(v.valid, true);
+    assert.strictEqual(v.chosenActionId, null);
+    assert.strictEqual(v.ignoredActionChoice, "hug", "模型旧 chosenActionId 仅记录忽略");
+    const byType = {};
+    v.playerSignals.forEach((g) => { byType[g.type] = g.strength; });
+    assert.strictEqual(byType.warmth, 0.7);
+    assert.strictEqual(byType.pause, 0.8);
+    assert.strictEqual(byType.leave, 1, "强度超界应夹到 0..1");
+    assert.ok(!("unknown" in byType), "未知信号应丢弃");
+    assert.ok(v.errors.some((e) => e.includes("未知信号")));
+    assert.strictEqual(G.Model.streamVisibleText("先说一半\n[[SHIG"), "先说一半", "流式遇到未闭合元数据标记应隐藏");
+    assert.strictEqual(G.Model.streamVisibleText(goodRaw), "正文正常显示。", "流式不显示元数据");
+    const badVer = G.Actions.validateMeta({ version: 2, playerSignals: [] });
+    assert.strictEqual(badVer.valid, false);
+    const badJson = G.Model.parseWorldReply("正文。\n[[SHIGUANG_META]]\n{not json\n[[/SHIGUANG_META]]");
+    assert.strictEqual(badJson.text, "正文。", "坏 JSON 元数据也要从正文剥离");
+    assert.strictEqual(badJson.meta, null);
 
-    // 真实调用链：替换 Model.call 返回带元数据回复，模拟模式之外不增加任何模型调用
-    G.Scheduler.setChat(s, "private", "colleague");
-    let mode = "valid";
-    let lastReq = null;
-    let chosenPick = null;
-    const origCall = G.Model.call;
-    const origTurn = s.actionState.turn;
-    G.Model.call = async function (req) {
-      lastReq = req;
-      if (mode === "missing") return { ok: true, text: "只是普通的一句回应。", entry: { response: { reasoning: "" } } };
-      if (mode === "badjson") return { ok: true, text: "坏JSON的正文。\n[[SHIGUANG_META]]\n{oops\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
-      if (mode === "oldversion") return { ok: true, text: "旧版本正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 2, chosenActionId: "listen_closely", playerSignals: [{ type: "warmth", strength: 0.9 }] }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
-      const list = (req.actionCandidates || []).map((c) => c.id);
-      if (mode === "notcandidate") {
-        return { ok: true, text: "不在候选的动作正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 1, chosenActionId: "hack_effect", playerSignals: [{ type: "conflict", strength: 0.5 }] }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
-      }
-      if (mode === "extra") {
-        const pick = (req.actionCandidates || []).filter((c) => c.category !== "intimacy")[0];
-        chosenPick = pick ? pick.id : null;
-        return { ok: true, text: "额外字段正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({
-          version: 1, chosenActionId: chosenPick, actionIntent: "测试",
-          playerSignals: [{ type: "warmth", strength: 0.5 }],
-          effects: { affection: 100 }, witnesses: ["shopkeeper"], day: 99, slotIndex: 0, place: "home"
-        }) + "\n[[/SHIGUANG_META]]", entry: { response: { reasoning: "" } } };
-      }
-      const pick = (req.actionCandidates || []).filter((c) => c.category !== "intimacy")[0];
-      chosenPick = pick ? pick.id : null;
-      return {
-        ok: true,
-        text: "林岸看了你一眼。\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
-          version: 1, chosenActionId: chosenPick, actionIntent: "认真听",
-          playerSignals: [{ type: "warmth", strength: 0.8 }]
-        }) + "\n[[/SHIGUANG_META]]",
-        entry: { response: { reasoning: "" } }
-      };
-    };
-
-    try {
-      const statsBefore = J({ p: s.playerStats, c: s.charStats });
-      const posBefore = { day: s.day, slotIndex: s.slotIndex, place: s.place };
-      let res = await G.Scheduler.say(s, "你怎么看？");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.ok(lastReq && lastReq.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "Scheduler 实际请求应注入候选");
-      assert.ok(s.actionState.turn === origTurn + 1, "每次玩家发言动作回合 +1");
-      const rec1 = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
-      assert.strictEqual(rec1.text, "林岸看了你一眼。", "正文不包含元数据");
-      assert.ok(!rec1.raw.includes("SHIGUANG_META"), "记录 raw 也不保留元数据标记");
-      assert.deepStrictEqual(J(rec1.witnesses), ["colleague"], "动作元数据不改变 witnesses");
-      assert.strictEqual(s.actionState.recent.length, 1, "合法候选应记录一条动作");
-      assert.strictEqual(s.actionState.recent[0].charId, "colleague");
-      assert.strictEqual(s.actionState.recent[0].actionId, chosenPick);
-      assert.strictEqual(s.actionState.recent[0].status, "initiated");
-      assert.strictEqual(s.actionState.lastMeta.colleague.valid, true);
-      assert.strictEqual(s.actionState.playerSignals.colleague.length, 1);
-      assert.strictEqual(s.actionState.playerSignals.colleague[0].type, "warmth");
-      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBefore, "动作与元数据不能改任何数值");
-      assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place }, posBefore, "动作不推进时间/地点");
-      assert.ok(!JSON.stringify(s.log).includes("SHIGUANG_META"), "任何流水账记录都不能出现元数据标记");
-      assert.ok(!JSON.stringify(G.Memory.sceneTimeline(s, "colleague")).includes("SHIGUANG_META"), "角色记忆时间线不能出现元数据标记");
-
-      // 缺失元数据：正文照常写入，不记录动作，不影响后续
-      mode = "missing";
-      const recCountBefore = s.actionState.recent.length;
-      res = await G.Scheduler.say(s, "今天有点累。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      const recMissing = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
-      assert.strictEqual(recMissing.text, "只是普通的一句回应。");
-      assert.strictEqual(s.actionState.recent.length, recCountBefore, "缺失元数据不能猜动作");
-      assert.strictEqual(s.actionState.lastMeta.colleague.hasMeta, false);
-
-      // 非候选 actionId：只丢弃动作，不记录；玩家信号仍按 schema 校验保存
-      mode = "notcandidate";
-      res = await G.Scheduler.say(s, "随你便。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.strictEqual(s.actionState.recent.length, recCountBefore, "非候选动作不能被记录");
-      assert.strictEqual(s.actionState.lastMeta.colleague.chosenActionId, null);
-      assert.ok(s.actionState.lastMeta.colleague.error.includes("白名单"));
-
-      // 坏 JSON：正文正常显示，未写脏日志
-      mode = "badjson";
-      res = await G.Scheduler.say(s, "嗯。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      const recBad = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague").pop();
-      assert.strictEqual(recBad.text, "坏JSON的正文。");
-      assert.ok(!JSON.stringify(s.log).includes("SHIGUANG_META"));
-
-      // 未知版本：整段元数据无效，不记录信号/动作
-      mode = "oldversion";
-      const sigBefore = J(signalListOf(s, "colleague"));
-      const recBeforeOld = s.actionState.recent.length;
-      res = await G.Scheduler.say(s, "继续。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.strictEqual(s.actionState.lastMeta.colleague.valid, false);
-      assert.ok(s.actionState.lastMeta.colleague.error.includes("版本"));
-      assert.deepStrictEqual(J(signalListOf(s, "colleague")), sigBefore, "未知版本不能写入信号");
-      assert.strictEqual(s.actionState.recent.length, recBeforeOld, "未知版本不能记录动作");
-
-      // 额外字段/数值修改：模型不可信，只接受白名单意图
-      mode = "extra";
-      const statsBeforeExtra = J({ p: s.playerStats, c: s.charStats });
-      res = await G.Scheduler.say(s, "再来。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBeforeExtra, "模型返回的 effects/witnesses/时间不能生效");
-      assert.ok(rec1.witnesses.indexOf("shopkeeper") < 0, "动作不能把未在受众里的角色塞进 witnesses");
-      assert.strictEqual(s.day, 1); assert.strictEqual(s.place, "cafe");
-
-      // Memory.replaceWorldReply 同样剥离元数据
-      const recForReplace = s.log.filter((r) => r.kind === "say" && r.speaker === "colleague")[0];
-      const replaced = G.Memory.replaceWorldReply(s, recForReplace.seq, "colleague",
-        "改写后的正文。\n[[SHIGUANG_META]]\n" + JSON.stringify({ version: 1, chosenActionId: null, playerSignals: [{ type: "initiative", strength: 0.5 }] }) + "\n[[/SHIGUANG_META]]", "");
-      assert.strictEqual(replaced.ok, true);
-      assert.strictEqual(recForReplace.text, "改写后的正文。");
-      assert.ok(!recForReplace.raw.includes("SHIGUANG_META"));
-      assert.ok(replaced.parsed.meta && replaced.parsed.meta.playerSignals[0].type === "initiative");
-    } finally {
-      G.Model.call = origCall;
-    }
-  });
-
-  await test("T32 玩家信号与状态：衰减/按角色隔离/同 replySeq 替换/历史上限/旧档 normalize/导出导入保留", async () => {
-    const { env, G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    G.Actions.applyMeta(s, "colleague", {
-      version: 1, chosenActionId: "listen_closely", actionIntent: "听",
-      playerSignals: [{ type: "warmth", strength: 0.8 }, { type: "initiative", strength: 0.5 }]
-    }, metaReq(["listen_closely"], 1), { turn: 1, replySeq: 1 });
-    assert.strictEqual(signalListOf(s, "colleague").length, 2);
-    assert.strictEqual(signalListOf(s, "shopkeeper").length, 0, "信号按角色隔离");
-
-    const d2 = G.Actions.decayedSignals(s, "colleague", 2).agg;
-    assert.ok(Math.abs(d2.warmth - 0.8) < 1e-9, "下一回合信号不衰减");
-    const d3 = G.Actions.decayedSignals(s, "colleague", 3).agg;
-    assert.ok(Math.abs(d3.warmth - 0.48) < 1e-9, "隔一回合开始按 0.6 衰减，实际 " + d3.warmth);
-    const d6 = G.Actions.decayedSignals(s, "colleague", 6).agg;
-    assert.ok(d6.warmth > 0 && d6.warmth < 0.2, "第 5 回合仍有很弱的衰减值");
-    const d7 = G.Actions.decayedSignals(s, "colleague", 7).agg;
-    assert.ok(!("warmth" in d7), "超过 TTL 的旧信号不再参与评分");
-    const shopEval = G.Actions.evaluate(s, "shopkeeper", { turn: 2, rand: () => 0.5 });
-    assert.ok(!("warmth" in shopEval.signals) && !("initiative" in shopEval.signals), "A 的玩家信号不能泄漏给 B");
-
-    // 同 replySeq 再写入（重新生成路径）应替换旧信号，不叠加
-    G.Actions.applyMeta(s, "colleague", {
-      version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "conflict", strength: 0.6 }]
-    }, metaReq([], 1), { turn: 1, replySeq: 1, replace: true });
-    assert.deepStrictEqual(J(signalListOf(s, "colleague").map((g) => g.type)), ["conflict"], "同 replySeq 的旧信号必须被替换");
-
-    // 每角色信号条数上限 8
-    for (let i = 0; i < 12; i++) {
-      G.Actions.applyMeta(s, "colleague", {
-        version: 1, chosenActionId: null, playerSignals: [{ type: "warmth", strength: (i + 1) / 12 }]
-      }, metaReq([], 2), { turn: 2, replySeq: 300 + i });
-    }
-    assert.ok(signalListOf(s, "colleague").length <= 8, "每角色信号最多保留 8 条");
-    assert.strictEqual(signalListOf(s, "colleague").length, 8);
-
-    // 历史动作上限 40；旧动作被裁掉
-    for (let i = 0; i < 45; i++) {
-      G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "listen_closely", actionIntent: "#" + i, playerSignals: [] },
-        metaReq(["listen_closely"], 3), { turn: 3, replySeq: 400 + i });
-    }
-    assert.strictEqual(s.actionState.recent.length, 40, "全局动作历史上限应为 40");
-    assert.strictEqual(s.actionState.recent[0].actionIntent, "#5", "应保留最近 40 条动作");
-    assert.strictEqual(s.actionState.recent[s.actionState.recent.length - 1].actionIntent, "#44");
-
-    // 导出 / 导入保留动作状态
-    const exported = G.State.exportObject();
-    assert.ok(exported.actionState && exported.actionState.recent.length === 40, "导出对象应包含 actionState");
-    assert.ok(exported.actionState.playerSignals.colleague && exported.actionState.playerSignals.colleague.length > 0);
-    G.State.importObject(exported);
-    const imported = G.State.get();
-    assert.strictEqual(imported.actionState.recent.length, 40, "导入后动作历史保留");
-    assert.strictEqual(imported.actionState.recent[39].actionIntent, "#44");
-    assert.ok(imported.actionState.playerSignals.colleague.length > 0, "导入后玩家信号保留");
-
-    // 旧档/坏字段：加载时补齐并收紧，不崩溃
-    const envOld = createEnv();
-    envOld.ls.setItem("textgame.save.v2", JSON.stringify({
-      version: 5,
-      actionState: {
-        turn: 10,
-        recent: [
-          { charId: "colleague", actionId: "listen_closely", status: "weird_status", turn: 9, replySeq: 1, actionIntent: "ok" },
-          { charId: "colleague", actionId: "hack_action", status: "initiated", turn: 9 },
-          { charId: "ghost_char", actionId: "listen_closely", status: "initiated", turn: 9 }
-        ],
-        playerSignals: {
-          colleague: [
-            { type: "warmth", strength: 5, turn: 9 },
-            { type: "unknown_signal", strength: 0.5, turn: 9 },
-            { type: "rejection", strength: 0.4, turn: 2 },
-            { type: "distance", strength: "bad", turn: 9 }
-          ],
-          ghost_char: [{ type: "warmth", strength: 0.8, turn: 9 }]
-        },
-        lastMeta: {
-          colleague: { turn: 9, hasMeta: true, valid: true, chosenActionId: "hack_action", error: "" },
-          ghost_char: { turn: 9, valid: true, chosenActionId: "listen_closely" }
-        }
-      }
-    }));
-    const oldS = await envOld.G.State.load();
-    assert.strictEqual(oldS.actionState.turn, 10);
-    assert.strictEqual(oldS.actionState.recent.length, 1, "未知动作/未知角色应被裁掉");
-    assert.strictEqual(oldS.actionState.recent[0].actionId, "listen_closely");
-    assert.strictEqual(oldS.actionState.recent[0].category, "daily");
-    assert.strictEqual(oldS.actionState.recent[0].status, "initiated", "未知状态应收紧为 initiated");
-    assert.strictEqual(oldS.actionState.playerSignals.colleague.length, 1, "未知/非法/过期信号应被裁掉");
-    assert.strictEqual(oldS.actionState.playerSignals.colleague[0].strength, 1, "超界强度应夹到 1");
-    assert.strictEqual(oldS.actionState.playerSignals.ghost_char, undefined, "未知角色的信号应丢弃");
-    assert.strictEqual(oldS.actionState.lastMeta.colleague.chosenActionId, null, "lastMeta 里未知动作应收紧为 null");
-    assert.strictEqual(oldS.actionState.lastMeta.ghost_char, undefined);
-
-    const envEmpty = createEnv();
-    envEmpty.ls.setItem("textgame.save.v2", JSON.stringify({ version: 5 }));
-    const emptyS = await envEmpty.G.State.load();
-    assert.deepStrictEqual(J(emptyS.actionState), J({ turn: 0, recent: [], playerSignals: {}, lastMeta: {} }), "没有 actionState 的旧档补默认空结构");
-  });
-
-  await test("T33 动作发起/回应与重生成：pending 不自动接受、接受/拒绝/未回应、同 replySeq 去重、不改数值/时间", async () => {
-    const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    s.charStats.colleague.affection = 70; s.charStats.colleague.trust = 60;
-    const snapStats = J({ p: s.playerStats, c: s.charStats });
-    const snapPos = { day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns };
-
-    // 1) 发起亲密动作：只记 pending_response，不直接加好感
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "伸手", playerSignals: [] },
-      metaReq(["offer_hand"], 1), { turn: 1, replySeq: 1 });
+    // 6) applyMeta 的动作来源只能是请求上下文中的 JS 动作，模型 chosenActionId 绝不成真
+    resetPoolState(s);
+    s.actionState.turn = 2;
+    const activeMeta = writeInteractionActive(s, G, "cafe_evening_encounter", { turnCount: 1 });
+    const selMeta = G.Actions.selectForTurn(s, "colleague", { turn: 2, interaction: activeMeta, roll: 0 });
+    const metaReq = { actionTurn: 2, turnContext: { action: selMeta.action } };
+    const applied = G.Actions.applyMeta(s, "colleague", parsed.meta, metaReq, { replySeq: 21, turn: 2, atAbs: 0, sceneTurn: 2 });
+    assert.ok(applied.action && applied.action.actionId === selMeta.action.id, "应记录 JS 选中的动作，而不是元数据里的 hug");
     assert.strictEqual(s.actionState.recent.length, 1);
-    assert.strictEqual(s.actionState.recent[0].status, "pending_response", "牵手必须先等玩家回应");
-    assert.strictEqual(s.actionState.recent[0].resolvedTurn, null);
-    assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), snapStats, "发起动作不能自动改好感/信任");
-    assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns }, snapPos, "动作不能推进时间/地点");
+    assert.strictEqual(s.actionState.recent[0].actionId, selMeta.action.id);
+    assert.notStrictEqual(s.actionState.recent[0].actionId, "hug", "旧 chosenActionId 不得入账");
+    assert.strictEqual(s.actionState.lastMeta.colleague.chosenActionId, null);
+    assert.strictEqual(s.actionState.lastMeta.colleague.ignoredActionChoice, "hug");
+    const sigMap = {};
+    (s.actionState.playerSignals.colleague || []).forEach((g) => { sigMap[g.type] = g; });
+    assert.ok(sigMap.warmth && sigMap.warmth.source === "model" && sigMap.warmth.replySeq === 21);
+    assert.ok(sigMap.pause && sigMap.pause.replySeq === 21);
+    assert.ok(sigMap.leave && sigMap.leave.strength === 1);
 
-    // 2) 重新生成同一 replySeq 的同动作：不重复计数
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "重新伸手", playerSignals: [] },
-      metaReq(["offer_hand"], 1), { turn: 1, replySeq: 1, replace: true });
-    assert.strictEqual(s.actionState.recent.length, 1, "同一 replySeq 重生成不能重复记录动作");
-    assert.strictEqual(s.actionState.recent[0].actionIntent, "重新伸手");
-
-    // 3) 重生成同一 replySeq 换成别的动作：旧动作被替换
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "listen_closely", actionIntent: "听", playerSignals: [] },
-      metaReq(["listen_closely"], 1), { turn: 1, replySeq: 1, replace: true });
-    assert.strictEqual(s.actionState.recent.length, 1, "重生成改动作应替换而非追加");
-    assert.strictEqual(s.actionState.recent[0].actionId, "listen_closely");
-    assert.strictEqual(s.actionState.recent[0].status, "initiated");
-
-    // 4) 待回应动作：无明确回应/转移话题 → cancelled，不能算接受
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "offer_hand", actionIntent: "牵手", playerSignals: [] },
-      metaReq(["offer_hand"], 2), { turn: 2, replySeq: 2 });
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [] },
-      metaReq([], 3), { turn: 3, replySeq: 3 });
-    let pending = s.actionState.recent.filter((e) => e.replySeq === 2)[0];
-    assert.strictEqual(pending.status, "cancelled", "玩家没有明确回应必须记为 cancelled");
-    assert.strictEqual(pending.resolvedBy, "no_clear_response");
-
-    // 5) 玩家明确接受（warmth 足够强）→ accepted
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "hug", actionIntent: "拥抱", playerSignals: [] },
-      metaReq(["hug"], 4), { turn: 4, replySeq: 4 });
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "warmth", strength: 0.8 }] },
-      metaReq([], 5), { turn: 5, replySeq: 5 });
-    pending = s.actionState.recent.filter((e) => e.replySeq === 4)[0];
-    assert.strictEqual(pending.status, "accepted", "玩家明确温暖回应可记为 accepted");
-    assert.strictEqual(pending.resolvedBy, "player_signal_acceptance");
-
-    // 6) 玩家明确拒绝 → rejected，并且下一轮亲密动作被抑制
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "attempt_kiss", actionIntent: "亲吻", playerSignals: [] },
-      metaReq(["attempt_kiss"], 6), { turn: 6, replySeq: 6 });
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: null, actionIntent: "", playerSignals: [{ type: "rejection", strength: 0.8 }] },
-      metaReq([], 7), { turn: 7, replySeq: 7 });
-    pending = s.actionState.recent.filter((e) => e.replySeq === 6)[0];
-    assert.strictEqual(pending.status, "rejected", "玩家明确拒绝必须记为 rejected");
-    assert.strictEqual(pending.resolvedBy, "player_signal_rejection");
-    const evAfterReject = G.Actions.evaluate(s, "colleague", { turn: 8, rand: () => 0.5 });
-    assert.ok(evAfterReject.candidates.every((c) => !INTIMATE_IDS.includes(c.id)), "拒绝后的下一轮亲密动作应被排除");
-    assert.ok(traceOf(evAfterReject, "attempt_kiss").ok === false);
-
-    // 7) 非候选 actionId 不记录；数值/时间/场景轮数始终不变
-    const countBefore = s.actionState.recent.length;
-    G.Actions.applyMeta(s, "colleague", { version: 1, chosenActionId: "hack_effect", actionIntent: "非法", playerSignals: [] },
-      metaReq(["listen_closely"], 8), { turn: 8, replySeq: 8 });
-    assert.strictEqual(s.actionState.recent.length, countBefore, "非候选 actionId 不能记录");
-    assert.ok(s.actionState.lastMeta.colleague.error.includes("白名单"));
-    assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), snapStats, "整个流程不能自动改数值");
-    assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place, turns: s.scene.turns }, snapPos);
+    // 没有请求动作时，即使模型给了 chosenActionId 也不记录任何动作
+    resetPoolState(s);
+    G.Actions.applyMeta(s, "colleague", parsed.meta, { actionTurn: 2, turnContext: { action: null } }, { replySeq: 22, turn: 2 });
+    assert.strictEqual(s.actionState.recent.length, 0, "没有 JS 动作时模型旧字段不能触发动作记录");
   });
 
-  await test("T34 集成场景 A/D/E：慢热角色、重复亲密降分但非永久禁止、无候选仍正常自由对话", async () => {
-    // A：慢热角色与主动玩家
-    const A = await setupActionWorld({ place: "home", slotIndex: 2 });
-    const slowId = addActionChar(A.env, {
-      name: "慢热测试者", personality: "内向，慢热，话少，克制，谨慎，不主动",
-      schedule: { morning: null, noon: null, evening: "home" }
-    });
-    A.s.charStats[slowId].affection = 40; A.s.charStats[slowId].trust = 30;
-    const beforeSignals = A.G.Actions.evaluate(A.s, slowId, { turn: 1, rand: () => 0.5 });
-    const baseSignalDim = traceOf(beforeSignals, "share_memory").breakdown.playerSignal;
-    A.G.Actions.applyMeta(A.s, slowId, {
-      version: 1, chosenActionId: null, playerSignals: [
-        { type: "warmth", strength: 0.8 }, { type: "flirtation", strength: 0.7 }, { type: "initiative", strength: 0.6 }
-      ]
-    }, metaReq([], 1), { turn: 1, replySeq: 1 });
-    const afterSignals = A.G.Actions.evaluate(A.s, slowId, { turn: 2, rand: () => 0.5 });
-    assert.ok(traceOf(afterSignals, "share_memory").breakdown.playerSignal > baseSignalDim, "warmth/initiative 应进入下一轮玩家信号维度");
-    assert.ok(afterSignals.candidates.every((c) => !["hug", "attempt_kiss", "confess_feelings"].includes(c.id)), "慢热角色不会被主动玩家一步推到高亲密动作");
-    assert.strictEqual(traceOf(afterSignals, "confess_feelings").ok, false, "关系门槛未到不能告白");
-
-    // D：连续亲密情境重复动作降分但非永久禁止
-    const D = await setupActionWorld({ place: "home", slotIndex: 2 });
-    const dId = addActionChar(D.env, { name: "重复测试者", personality: "外向，主动，热情", schedule: { morning: null, noon: null, evening: "home" } });
-    D.s.charStats[dId].affection = 70; D.s.charStats[dId].trust = 60;
-    for (let i = 1; i <= 3; i++) {
-      D.G.Actions.applyMeta(D.s, dId, { version: 1, chosenActionId: "move_closer", actionIntent: "靠近", playerSignals: [] },
-        metaReq(["move_closer"], i), { turn: i, replySeq: 500 + i });
+  await test("T33 调度器集成：开场抽取/固定事件优先/旅行与结束本场/多 NPC 同轮只计一次/重试回滚/不自动续抽", async () => {
+    // A. 开场无固定事件时按概率抽取互动事件；固定事件存在时不抽
+    {
+      const env = createEnv();
+      const { G, D } = env;
+      D.events.length = 0;
+      await G.State.load();
+      const s = G.State.get();
+      realSettings(G, s);
+      s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+      setRel(s, "colleague", 30, 20);
+      setRel(s, "shopkeeper", 30, 20);
+      G.InteractionEvents.CONFIG.triggerRate = 1;
+      G.Scheduler.startSceneAtPlace(s);
+      assert.ok(s.activeInteraction, "队列为空且抽中时应建立互动事件 activeInteraction");
+      assert.strictEqual(s.active.length, 0, "互动事件不占用固定事件 active");
+      assert.strictEqual(s.queue.length, 0, "互动事件不占固定事件 queue");
+      const activeId = s.activeInteraction.eventId;
+      assert.ok(INTERACTION_EVENT_IDS.includes(activeId));
+      assert.ok(s.interactionState.recent.some((r) => r.eventId === activeId && r.status === "active"));
+      const tr = G.Scheduler.travel(s, "company");
+      assert.strictEqual(tr.ok, false, "互动事件进行中不能直接旅行");
+      assert.ok(tr.reason.includes("互动事件还没结束"));
+      assert.strictEqual(s.place, "cafe");
+      assert.strictEqual(s.activeInteraction.eventId, activeId);
     }
-    const d4 = D.G.Actions.evaluate(D.s, dId, { turn: 4, rand: () => 0.5 });
-    const d9 = D.G.Actions.evaluate(D.s, dId, { turn: 9, rand: () => 0.5 });
-    assert.ok(traceOf(d4, "move_closer").repeatPenalty > 0, "连续重复亲密动作应扣分");
-    assert.strictEqual(traceOf(d4, "move_closer").ok, true, "重复亲密动作不是永久禁止");
-    assert.strictEqual(traceOf(d9, "move_closer").repeatPenalty, 0, "经过足够回合后重复惩罚恢复为 0");
-
-    // E：无候选时仍正常对话，时间地点、发言、记忆与请求流程照常
-    const E = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    const savedEnabled = E.D.actions.map((a) => a.enabled);
-    const origCall = E.G.Model.call;
-    let reqSeen = null;
-    let fetchCount = 0;
-    E.G.Model.call = async function (req) { reqSeen = req; fetchCount += 1; return { ok: true, text: "没有动作也照常回话。", entry: { response: { reasoning: "" } } }; };
-    try {
-      E.D.actions.forEach((a) => { a.enabled = false; });
-      const posBefore = { day: E.s.day, slot: E.s.slotIndex, place: E.s.place };
-      E.G.Scheduler.setChat(E.s, "private", "colleague");
-      const res = await E.G.Scheduler.say(E.s, "今天怎么样？");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.strictEqual(res.spoke, 1);
-      assert.strictEqual(fetchCount, 1, "无候选时仍然只调用一次模型");
-      assert.ok(reqSeen && !reqSeen.messages[1].content.includes("【当前可考虑的行为（不是强制任务）】"), "无候选不出现候选区块");
-      assert.ok(reqSeen.messages[1].content.includes("[[SHIGUANG_META]]"), "仍保留元数据协议");
-      assert.ok(E.s.log.some((r) => r.kind === "say" && r.speaker === "player" && r.text === "今天怎么样？"));
-      const replies = E.s.log.filter((r) => r.kind === "say" && r.speaker === "colleague");
-      assert.ok(replies.length === 1 && replies[0].text === "没有动作也照常回话。", "没有动作也能正常写入记忆");
-      assert.deepStrictEqual({ day: E.s.day, slot: E.s.slotIndex, place: E.s.place }, posBefore, "无候选对话不改变时间地点");
-      assert.strictEqual(E.s.actionState.recent.length, 0, "无动作记录");
-      assert.strictEqual(E.s.actionState.turn, 1, "动作回合仍正常推进");
-    } finally {
-      E.G.Model.call = origCall;
-      E.D.actions.forEach((a, i) => { a.enabled = savedEnabled[i]; });
-    }
-  });
-
-  await test("T35 双 NPC 同场隔离（场景 F/G）+ 真实 fetch 路径：无额外调用、各自候选/信号/记忆/受众独立、流式/普通回复兼容", async () => {
-    const { env, G, s } = await setupActionWorld({ place: "home", slotIndex: 2 });
-    const aId = addActionChar(env, {
-      name: "甲角色", personality: "外向，热情，开朗，主动，直接", traits: { outgoing: 0.9, playful: 0.8, expressive: 0.8 },
-      schedule: { morning: null, noon: null, evening: "home" }
-    });
-    const bId = addActionChar(env, {
-      name: "乙角色", personality: "内向，慢热，话少，克制，谨慎，不主动", traits: { outgoing: 0.15, cautious: 0.8 },
-      schedule: { morning: null, noon: null, evening: "home" }
-    });
-    s.charStats[aId].affection = 80; s.charStats[aId].trust = 70;
-    s.charStats[bId].affection = 15; s.charStats[bId].trust = 10;
-    // 测试是在开场之后才导入角色的，手动恢复为群聊模式（真实现场由 defaultChat 负责）
-    G.Scheduler.setChat(s, "group");
-    const statsBefore = J({ p: s.playerStats, c: s.charStats });
-    const posBefore = { day: s.day, slotIndex: s.slotIndex, place: s.place };
-
-    const seen = [];
-    const origFetch = env.sandbox.fetch;
-    env.sandbox.fetch = async function (url, init) {
-      const body = JSON.parse((init && init.body) || "{}");
-      const msgs = body.messages || [];
-      const sys = (msgs[0] && msgs[0].content) || "";
-      const user = (msgs[msgs.length - 1] && msgs[msgs.length - 1].content) || "";
-      const candIds = [];
-      const re = /^- ([a-z_]+)：/gm;
-      let m;
-      while ((m = re.exec(user)) !== null) candIds.push(m[1]);
-      seen.push({ sys, user, candIds, body });
-      const isA = sys.includes("甲角色");
-      const pick = candIds.length ? candIds[0] : null;
-      const reply = (isA ? "甲角色朝你走近半步。" : "乙角色只是抬眼看你。") +
-        "\n\n[[SHIGUANG_META]]\n" + JSON.stringify({
-          version: 1, chosenActionId: pick, actionIntent: "测试",
-          playerSignals: isA ? [{ type: "warmth", strength: 0.7 }] : [{ type: "distance", strength: 0.6 }]
-        }) + "\n[[/SHIGUANG_META]]";
-      return {
-        ok: true, status: 200,
-        text: async () => JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] })
-      };
-    };
-
-    try {
-      const res = await G.Scheduler.say(s, "你们都在啊。");
-      assert.strictEqual(res.ok, true, res.error || "");
-      assert.strictEqual(res.spoke, 2, "两个在场 NPC 都应回话");
-      assert.strictEqual(seen.length, 2, "动作系统不能引入额外模型调用（仍是 1 NPC 1 次）");
-      assert.strictEqual(s.calls.length, 2, "每次 NPC 回话只产生一条调用记录");
-      assert.ok(seen.every((x) => x.candIds.length > 0), "每个 NPC 请求都应带自己的候选动作");
-      assert.ok(seen.every((x) => x.user.includes("【当前可考虑的行为（不是强制任务）】")), "双方请求都有候选区块");
-      const aSeen = seen.filter((x) => x.sys.includes("甲角色"))[0];
-      const bSeen = seen.filter((x) => x.sys.includes("乙角色"))[0];
-      assert.ok(aSeen && bSeen, "应分别请求甲乙两个角色");
-      assert.notDeepStrictEqual(J(aSeen.candIds), J(bSeen.candIds), "双 NPC 的候选动作应按各自关系/性格独立生成");
-      assert.ok(aSeen.user.includes("玩家刚说：「你们都在啊。」") && bSeen.user.includes("玩家刚说：「你们都在啊。」"));
-
-      assert.ok(!s.log.some((r) => JSON.stringify(r).includes("SHIGUANG_META")), "双方回复的正文/记忆都不能含元数据");
-      const sayRecs = s.log.filter((r) => r.kind === "say" && r.speaker !== "player");
-      assert.strictEqual(sayRecs.length, 2);
-      sayRecs.forEach((r) => {
-        assert.deepStrictEqual(J(r.witnesses), [aId, bId], "群聊里每个人都在场，witnesses 不变");
-        assert.ok(!r.raw.includes("SHIGUANG_META"));
+    {
+      const env = createEnv();
+      const { G, D } = env;
+      D.events.length = 0;
+      await G.State.load();
+      const s = G.State.get();
+      realSettings(G, s);
+      s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+      setRel(s, "colleague", 30, 20);
+      setRel(s, "shopkeeper", 30, 20);
+      D.events.push({
+        id: "t_fixed_priority", title: "测试固定优先事件", type: "place", place: "cafe", slot: "evening",
+        priority: 1, once: true, only: false, happened: [], depends: [], when: null,
+        participants: ["colleague"], speakers: ["colleague"], endWhen: null, onEnd: null, onMiss: null
       });
-      assert.ok(s.log.some((r) => r.kind === "say" && r.speaker === aId && r.text === "甲角色朝你走近半步。"));
-      assert.ok(s.log.some((r) => r.kind === "say" && r.speaker === bId && r.text === "乙角色只是抬眼看你。"));
-
-      const recA = s.actionState.recent.filter((e) => e.charId === aId);
-      const recB = s.actionState.recent.filter((e) => e.charId === bId);
-      assert.strictEqual(recA.length, 1, "甲只记录自己的动作");
-      assert.strictEqual(recB.length, 1, "乙只记录自己的动作");
-      assert.strictEqual(recA[0].actionId, aSeen.candIds[0]);
-      assert.strictEqual(recB[0].actionId, bSeen.candIds[0]);
-      const sigA = signalListOf(s, aId), sigB = signalListOf(s, bId);
-      assert.deepStrictEqual(J(sigA.map((g) => g.type)), ["warmth"], "甲收到 warmth");
-      assert.deepStrictEqual(J(sigB.map((g) => g.type)), ["distance"], "乙收到 distance");
-      assert.ok(!("distance" in G.Actions.decayedSignals(s, aId, 2).agg), "乙的信号不泄漏给甲");
-      assert.ok(!("warmth" in G.Actions.decayedSignals(s, bId, 2).agg), "甲的信号不泄漏给乙");
-      assert.deepStrictEqual(J({ p: s.playerStats, c: s.charStats }), statsBefore, "双 NPC 动作不自动改数值");
-      assert.deepStrictEqual({ day: s.day, slotIndex: s.slotIndex, place: s.place }, posBefore);
-      assert.ok(s.calls.filter((c) => c.kind === "chat").every((c) => c.response.text.includes("[[SHIGUANG_META]]")), "calls 调试记录保留原始完整回复供排查");
-    } finally {
-      env.sandbox.fetch = origFetch;
+      G.InteractionEvents.CONFIG.triggerRate = 1;
+      G.Scheduler.startSceneAtPlace(s);
+      assert.ok(s.active.length === 1 && s.active[0].eventId === "t_fixed_priority", "固定事件应优先上场");
+      assert.strictEqual(s.activeInteraction, null, "固定事件存在时不得抽取互动事件");
+      assert.strictEqual(s.queue.length, 0);
     }
 
-    // G 的补充：正常正文无 meta 不记录动作、不报错
-    const g = await setupActionWorld({ place: "cafe", slotIndex: 2 });
-    const origCall = g.G.Model.call;
-    g.G.Model.call = async function () { return { ok: true, text: "我正常回你一句。", entry: { response: { reasoning: "" } } }; };
-    try {
-      g.G.Scheduler.setChat(g.s, "private", "colleague");
-      const res = await g.G.Scheduler.say(g.s, "你好。");
-      assert.strictEqual(res.ok, true);
-      assert.strictEqual(g.s.actionState.recent.length, 0, "无元数据不记录动作");
-      assert.ok(g.s.log.some((r) => r.kind === "say" && r.text === "我正常回你一句。"));
-      assert.strictEqual(g.s.actionState.lastMeta.colleague.hasMeta, false);
-    } finally {
-      g.G.Model.call = origCall;
+    // B. 多 NPC 动作轮：一次发言只算一轮/只抽一个动作/不增加模型调用；重试回滚；结束后不自动续抽
+    {
+      const env = createEnv();
+      const { G, D } = env;
+      D.events.length = 0;
+      await G.State.load();
+      const s = G.State.get();
+      realSettings(G, s);
+      s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+      setRel(s, "colleague", 40, 30);
+      setRel(s, "shopkeeper", 40, 30);
+      G.InteractionEvents.CONFIG.triggerRate = 1;
+      G.InteractionEvents.CONFIG.maxActionRate = 1;
+      D.interactionEvents.forEach((def) => {
+        def.duration.preferredActionRate = 1;
+        def.duration.minTurns = 3;
+        def.duration.maxTurns = 6;
+        def.endConditions.naturalEndChance = 0;
+      });
+      G.Scheduler.startSceneAtPlace(s);
+      const active = s.activeInteraction;
+      assert.ok(active, "开场应抽中互动事件");
+      // 找到让成功那轮（第 2 次 say，active.turnCount 将变为 1，turn=2）进入动作轮的同种子（pref=1 → 首轮 rate=0.8）
+      let seed = 1;
+      for (; seed < 100000; seed++) {
+        const key = ["turn-mode", seed, s.day, s.slotIndex, s.place, active.eventId, active.startedTurn, 1, 2].join("|");
+        if (G.PoolEngine.roll(key) < 0.7) break;
+      }
+      s.seed = seed;
+
+      const reqs = [];
+      let replyMeta = { version: 1, chosenActionId: "hug", playerSignals: [{ type: "warmth", strength: 0.6 }] };
+      const origCall = G.Model.call;
+      let modeCall = "ok";
+      G.Model.call = async function (req) {
+        reqs.push(req);
+        if (modeCall === "fail") return { ok: false, error: "模拟失败", code: "mock_fail" };
+        return {
+          ok: true,
+          text: "我听着呢。\n[[SHIGUANG_META]]\n" + JSON.stringify(replyMeta) + "\n[[/SHIGUANG_META]]",
+          entry: { response: { reasoning: "" } }
+        };
+      };
+      try {
+        // 先测失败：第一轮还没有任何成功回复时，互动轮次/决策恢复，不算掉这一轮
+        const beforeTurn = active.turnCount;
+        const beforeLastDecision = J(active.lastDecision);
+        modeCall = "fail";
+        const failRes = await G.Scheduler.say(s, "今天辛苦吗？");
+        assert.strictEqual(failRes.ok, false);
+        assert.strictEqual(s.activeInteraction.turnCount, beforeTurn, "首发言失败要回滚互动事件轮次");
+        assert.deepStrictEqual(J(s.activeInteraction.lastDecision), beforeLastDecision, "失败回滚 lastDecision");
+        assert.strictEqual(s.actionState.turn, 1, "玩家发言本身已计入动作轮 turn（重试同一请求应沿用原 decision）");
+        assert.strictEqual(reqs.length, 1);
+
+        modeCall = "ok";
+        const res = await G.Scheduler.say(s, "今天辛苦吗？");
+        assert.strictEqual(res.ok, true, res.error || "");
+        assert.strictEqual(res.spoke, 2, "两位在场 NPC 都应回话");
+        assert.strictEqual(reqs.length, 3, "双 NPC = 2 次请求，无额外模型调用（加失败 1 次共 3 次）");
+        assert.strictEqual(s.actionState.turn, 2, "一次玩家回合只让 actionState.turn +1");
+        assert.strictEqual(s.activeInteraction.turnCount, 1, "两位 NPC 同轮只累计 1 次互动轮次（失败轮已回滚）");
+        assert.strictEqual(s.activeInteraction.lastTurnMode, "action", "同种子下本轮应为动作轮");
+        const reqA = reqs[1], reqB = reqs[2];
+        assert.ok(reqA.action && reqA.action.charId === "colleague", "主发言 NPC 应带 JS 动作");
+        assert.strictEqual(reqB.action, null, "第二位 NPC 同一轮不重复抽动作/不带动作块");
+        assert.ok(reqA.messages[1].content.includes("【当前互动情境】"));
+        assert.ok(reqB.messages[1].content.includes("【当前互动情境】"));
+        assert.ok(reqA.messages[1].content.includes("【本轮你会进行的动作】"));
+        assert.ok(!reqB.messages[1].content.includes("【本轮你会进行的动作】"));
+        assert.ok(reqA.messages[1].content.includes("【末尾信号元数据（不是台词）】"));
+        assert.ok(reqB.messages[1].content.includes("【末尾信号元数据（不是台词）】"));
+        assert.strictEqual(s.actionState.recent.length, 1, "同轮只记录主发言 NPC 的一个动作");
+        const rec = s.actionState.recent[0];
+        assert.strictEqual(rec.charId, "colleague");
+        assert.strictEqual(rec.actionId, reqA.action.id);
+        assert.notStrictEqual(rec.actionId, "hug");
+        assert.strictEqual(s.actionState.lastMeta.colleague.chosenActionId, null);
+        assert.strictEqual(s.actionState.lastMeta.colleague.ignoredActionChoice, "hug");
+        assert.strictEqual(s.actionState.lastMeta.shopkeeper.ignoredActionChoice, "hug");
+        assert.strictEqual(s.actionState.playerSignals.colleague[0].type, "warmth");
+        assert.strictEqual((s.actionState.playerSignals.shopkeeper || []).length > 0, true, "每个角色各自元数据只写自己信号");
+        assert.strictEqual(s.log.some((r) => JSON.stringify(r).includes("SHIGUANG_META")), false, "元数据不得进入流水账/正文");
+
+        // 重放同一请求的 applyMeta / afterTurn：幂等不重复记录、不重复推进
+        const recCount = s.actionState.recent.length;
+        const replayMeta = G.Actions.applyMeta(s, "colleague", replyMeta, reqA, { replySeq: rec.replySeq, turn: reqA.actionTurn, atAbs: 0, sceneTurn: 1 });
+        assert.ok(replayMeta.action && replayMeta.action.actionId === rec.actionId);
+        assert.strictEqual(s.actionState.recent.length, recCount, "重放同一 decisionKey 不重复记录动作");
+        const afterReplay = G.InteractionEvents.afterTurn(s, res.interactionDecision, { turn: 2, naturalRoll: 0 });
+        assert.strictEqual(afterReplay, null, "同 decisionId afterTurn 幂等，不重复推进/结束");
+        assert.strictEqual(s.activeInteraction.turnCount, 1);
+        assert.ok(s.activeInteraction);
+
+        // 自然结束事件后：本场下一次发言应为自由场，不自动再抽下一个互动事件
+        G.InteractionEvents.end(s, "natural");
+        assert.strictEqual(s.activeInteraction, null);
+        modeCall = "ok";
+        replyMeta = { version: 1, playerSignals: [] };
+        const freeRes = await G.Scheduler.say(s, "然后呢？");
+        assert.strictEqual(freeRes.ok, true);
+        assert.strictEqual(s.activeInteraction, null, "互动事件结束后本场不自动续抽下一事件");
+        assert.strictEqual(s.actionState.turn, 3);
+        const freeReq = reqs[reqs.length - 1];
+        assert.ok(!freeReq.messages[1].content.includes("【当前互动情境】"), "自由场请求不带互动事件块");
+        assert.ok(!freeReq.messages[1].content.includes("【本轮你会进行的动作】"));
+        assert.ok(freeReq.messages[1].content.includes("【末尾信号元数据（不是台词）】"));
+        assert.strictEqual(s.actionState.recent.length, recCount, "自由场不记录动作");
+      } finally {
+        G.Model.call = origCall;
+      }
+    }
+  });
+
+  await test("T34 持久化/迁移/上限/重开/导出安全：旧 v5 迁移、active 恢复、历史上限、无 API 密钥泄漏", async () => {
+    // 1) 互动事件 active + 轮次 + 信号 + 动作历史可保存并恢复
+    {
+      const { env, G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+      resetPoolState(s);
+      setRel(s, "colleague", 30, 20);
+      setRel(s, "shopkeeper", 30, 20);
+      const d = G.InteractionEvents.drawForScene(s, { turn: 0, forceTrigger: true, pickRoll: 0 });
+      assert.strictEqual(d.ok, true);
+      const dec = G.InteractionEvents.beginTurn(s, { turn: 1, sceneTurn: 1, actionCharId: "colleague", modeRoll: 0, actionPickRoll: 0 });
+      assert.strictEqual(dec.hasInteraction, true);
+      G.Actions.addRuleSignals(s, ["colleague"], "靠近一点", 1, { atAbs: 0, sceneTurn: 1 });
+      G.Actions.applyMeta(s, "colleague", null, { actionTurn: 1, turnContext: { action: dec.action } }, { silentMissing: true, replySeq: 31, turn: 1, atAbs: 0, sceneTurn: 1 });
+      G.State.save();
+      await G.State.flush();
+      const raw = env.ls.getItem("textgame.save.v2");
+      assert.ok(raw, "应写入 localStorage");
+
+      const env2 = createEnv();
+      env2.ls.setItem("textgame.save.v2", raw);
+      const s2 = await env2.G.State.load();
+      assert.strictEqual(s2.version, G.State.SAVE_VERSION);
+      assert.ok(s2.activeInteraction && s2.activeInteraction.eventId === d.event.id, "activeInteraction 应跨刷新恢复");
+      assert.strictEqual(s2.activeInteraction.turnCount, 1);
+      assert.strictEqual(s2.activeInteraction.lastTurnMode, "action");
+      assert.strictEqual(s2.actionState.recent.length, 1);
+      assert.ok((s2.actionState.playerSignals.colleague || []).some((g) => g.type === "initiative"));
+      assert.ok(s2.interactionState.recent.some((r) => r.eventId === d.event.id && r.status === "active"));
+      assert.ok(s2.actionState.lastSelection.colleague, "最近动作选择应持久化");
+    }
+
+    // 2) 旧 v5 存档（无 activeInteraction/interactionState/lastSelection，旧 lastMeta.chosenActionId）加载迁移到 v6
+    {
+      const env = createEnv();
+      await env.G.State.load();
+      const p = env.G.State.fresh();
+      p.version = 5;
+      delete p.activeInteraction;
+      delete p.interactionState;
+      delete p.actionState.lastSelection;
+      p.actionState.turn = 7;
+      p.actionState.recent = [{
+        charId: "colleague", actionId: "listen_closely", category: "daily", atAbs: 2, sceneTurn: 1,
+        turn: 7, replySeq: 4, status: "initiated", actionIntent: "听", resolvedTurn: null, resolvedBy: null
+      }];
+      p.actionState.lastMeta = { colleague: { turn: 7, atAbs: 2, valid: true, chosenActionId: "listen_closely", error: "", signalCount: 0, signals: [] } };
+      const raw = JSON.stringify(p);
+      env.ls.setItem("textgame.save.v2", raw);
+      const s = await env.G.State.load();
+      assert.strictEqual(s.version, 6, "旧 v5 存档应迁移为 v6");
+      assert.strictEqual(s.activeInteraction, null);
+      assert.deepStrictEqual(J(s.interactionState), J({ recent: [], lastDraw: null, lastEnded: null, lastTurn: null }));
+      assert.deepStrictEqual(J(s.actionState.lastSelection), {});
+      assert.strictEqual(s.actionState.recent.length, 1, "旧动作历史保留");
+      assert.strictEqual(s.actionState.recent[0].actionId, "listen_closely");
+      assert.strictEqual(s.actionState.lastMeta.colleague.chosenActionId, null, "旧模型选择字段清空");
+      assert.strictEqual(s.actionState.lastMeta.colleague.ignoredActionChoice, "listen_closely", "旧值只保留作忽略记录");
+      assert.ok(Array.isArray(s.log));
+    }
+
+    // 3) 历史/信号上限与未知数据裁剪
+    {
+      const env = createEnv();
+      const { G } = env;
+      const p = { charStats: G.State.fresh().charStats, charCards: {} };
+      const recent = [];
+      for (let i = 0; i < 60; i++) recent.push({ charId: "colleague", actionId: "listen_closely", atAbs: 0, sceneTurn: 1, turn: i, replySeq: i, status: "initiated" });
+      recent.push({ charId: "nobody", actionId: "listen_closely", turn: 99 });
+      recent.push({ charId: "colleague", actionId: "fake_action", turn: 99 });
+      const sigs = [];
+      for (let i = 0; i < 12; i++) sigs.push({ type: "warmth", strength: 0.5, turn: 59, replySeq: i });
+      sigs.push({ type: "unknown", strength: 1, turn: 59 });
+      p.actionState = {
+        turn: 59, recent: recent,
+        playerSignals: { colleague: sigs, nobody: [{ type: "warmth", strength: 1, turn: 59 }] },
+        lastMeta: { colleague: { turn: 59, chosenActionId: "hug" }, nobody: { turn: 59 } },
+        lastSelection: { colleague: { turn: 59, mode: "action", actionId: "listen_closely", candidates: [], trace: [] }, nobody: { turn: 1 } }
+      };
+      G.Actions.normalizeState(p);
+      assert.strictEqual(p.actionState.recent.length, 40, "动作历史上限 40");
+      assert.ok(p.actionState.recent.every((e) => e.charId === "colleague" && e.actionId === "listen_closely"), "未知角色/动作应被筛掉");
+      assert.strictEqual(p.actionState.recent[0].turn, 20, "保留最近 40 条（原序列 20..59）");
+      assert.strictEqual(p.actionState.recent[p.actionState.recent.length - 1].turn, 59, "保留最近 40 条，最后一条为第 59 条");
+      assert.ok(p.actionState.playerSignals.colleague.length <= 8, "每角色信号上限 8");
+      assert.ok(!p.actionState.playerSignals.nobody, "未知角色信号被清掉");
+      assert.strictEqual(p.actionState.lastMeta.colleague.chosenActionId, null);
+      assert.strictEqual(p.actionState.lastMeta.colleague.ignoredActionChoice, "hug");
+      assert.ok(!p.actionState.lastMeta.nobody);
+      assert.ok(p.actionState.lastSelection.colleague && !p.actionState.lastSelection.nobody);
+
+      const ip = { charStats: G.State.fresh().charStats, charCards: {} };
+      const evRecent = [];
+      for (let i = 0; i < 60; i++) evRecent.push({ eventId: "cafe_rainy_talk", category: "daily", place: "cafe", slot: 2, day: 1, participants: [], startedTurn: i, endedTurn: i + 1, status: "ended", endReason: "natural" });
+      ip.interactionState = { recent: evRecent, lastDraw: { foo: 1 }, lastEnded: { foo: 1 }, lastTurn: { foo: 1 } };
+      ip.activeInteraction = { eventId: "unknown_event", turnCount: 2 };
+      G.InteractionEvents.normalizeState(ip);
+      assert.strictEqual(ip.interactionState.recent.length, 40, "互动事件历史上限 40");
+      assert.strictEqual(ip.activeInteraction, null, "未知 eventId 的 activeInteraction 应清空");
+      const ip2 = { charStats: G.State.fresh().charStats, charCards: {}, active: [{ eventId: "fixed", status: "active" }], queue: [] };
+      ip2.activeInteraction = makeActiveInteraction(G, "cafe_rainy_talk");
+      G.InteractionEvents.normalizeState(ip2);
+      assert.strictEqual(ip2.activeInteraction, null, "固定事件存在时互动事件让位清空（固定剧情优先）");
+    }
+
+    // 4) 导出不带 API 密钥；调试快照不含密钥；导入 v5 对象保留本机 key
+    {
+      const { G, s } = await setupActionWorld({ place: "cafe", slotIndex: 2 });
+      resetPoolState(s);
+      s.settings.apiKey = "sk-secret-should-not-leak";
+      setRel(s, "colleague", 30, 20);
+      writeInteractionActive(s, G, "cafe_evening_encounter");
+      const exported = G.State.exportObject();
+      assert.strictEqual(exported.settings.apiKey, "", "导出文件不得含 API 密钥");
+      const dbg1 = JSON.stringify(G.InteractionEvents.debugSnapshot(s));
+      const dbg2 = JSON.stringify(G.Actions.debugSnapshot(s));
+      assert.ok(!dbg1.includes("sk-secret") && !dbg2.includes("sk-secret"), "调试快照不得包含 API 密钥");
+      const beforeKey = G.State.get().settings.apiKey;
+      const imported = G.State.importObject(Object.assign({}, exported, { version: 5, settings: Object.assign({}, exported.settings, { apiKey: "sk-attacker" }) }));
+      void imported;
+      assert.strictEqual(G.State.get().settings.apiKey, beforeKey, "导入存档不得覆盖本机 API 密钥");
     }
   });
 

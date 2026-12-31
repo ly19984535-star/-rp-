@@ -175,52 +175,67 @@ Game.Model = (function () {
     return lines.join("\n");
   }
 
-  /* ---- 动作系统：大世界请求注入（phone 不注入） ---- */
+  /* ---- 动作系统 / 互动事件：大世界请求注入（phone 完全不注入） ---- */
 
-  function actionCandidateBlock(candidates) {
-    if (!Array.isArray(candidates) || !candidates.length) return "";
+  function interactionContextBlock(info) {
+    if (!info) return "";
     var lines = [
-      "【当前可考虑的行为（不是强制任务）】",
-      "以下是根据当前关系、场景、你的性格与最近互动筛出的行为倾向，只供参考，不是必须完成的任务；不要为了填元数据硬选。"
+      "标题：" + info.title
     ];
-    candidates.forEach(function (c) {
-      lines.push("- " + c.id + "：" + c.name + "——" + (c.description || "") + "（动机方向：" + (c.intent || "自然表达") + "）");
-    });
-    lines.push("如果没有合适的行为，正常自然回应即可，chosenActionId 填 null。若选择某个行为，必须把 chosenActionId 填成对应 id，并在正文里自然体现；不要替玩家决定接受、拒绝或行动。");
+    if (info.background) lines.push("背景：" + info.background);
+    if (info.theme && info.theme.length) lines.push("主题/氛围：" + info.theme.join("、"));
+    if (info.potentialDirections && info.potentialDirections.length) {
+      lines.push("可以自然涉及的方向：" + info.potentialDirections.join("；"));
+    }
+    lines.push("建议时长：约 " + info.minTurns + "–" + info.maxTurns + " 轮（当前是第 " + Math.max(1, info.turnCount) + " 轮）；不要求赶进度，也不要每轮都推动同一个方向。");
+    lines.push("这只是当前场景的情境背景，不是任务清单，也不是硬性指令；不要向玩家解释这些规则或提及任何编号。");
+    lines.push("不要替玩家决定接受、拒绝或行动；如果玩家明确拒绝、回避、想暂停或离开，就自然收束当前话题，不要强行继续。");
     return lines.join("\n");
+  }
+
+  function actionPromptBlock(action) {
+    if (!action) return "";
+    return [
+      "【本轮你会进行的动作】",
+      "本轮你会进行的动作是：" + action.name + "。",
+      "含义：" + (action.description || action.intent || "自然表达"),
+      "动机方向：" + (action.intent || "自然表达"),
+      "请结合自己的性格、当前情绪、双方关系和玩家刚刚的表达，自然演绎这个行为，不要直接报出动作名或编号；不要替玩家决定他的回应；不要借这个动作修改数值、状态、时间或事件结果。",
+      "如果最新情境已不适合，或玩家明确拒绝/撤回许可，应尊重当前边界，暂停或改为克制的回应，不要强行执行。"
+    ].join("\n");
   }
 
   function actionMetaBlock() {
     return [
-      "【末尾行为元数据（系统校验，不是台词）】",
       "正文写完后，另起一行，只在最末尾输出这一段；正文中绝不能出现这些标记：",
       "[[SHIGUANG_META]]",
-      '{"version":1,"chosenActionId":null,"actionIntent":"","playerSignals":[]}',
+      '{"version":1,"playerSignals":[]}',
       "[[/SHIGUANG_META]]",
       "填写要求：",
-      "- chosenActionId：只能填本轮「当前可考虑的行为」列出的动作 id；没有合适动作或没有候选时填 null。",
-      "- actionIntent：用一句话概括动作意图；没有动作时填空字符串。",
-      "- playerSignals：只根据玩家刚才的明确言行，最多 3 个；type 只能从 warmth/flirtation/initiative/rejection/distance/vulnerability/jealousy/comfortSeeking/conflict/dateInterest 中选，strength 为 0 到 1 的数值；没有明确信号就填空数组。",
-      "- 元数据只表达动作意图和玩家信号；不要写好感或信任变化、状态修改、见证人、时间推进、函数名或其他字段；不要替玩家决定接受、拒绝或行动。",
+      "- 只填 version 和 playerSignals；动作由系统决定，不需要也不允许在元数据里选择动作，不要输出其他字段。",
+      "- playerSignals 只根据玩家刚才的明确言行，最多 3 个；type 只能从 warmth/flirtation/initiative/rejection/distance/vulnerability/jealousy/comfortSeeking/conflict/dateInterest/pause/leave 中选，strength 为 0 到 1 的数值；没有明确信号就填空数组。",
+      "- 明确拒绝、暂停或离开时优先填 rejection / pause / leave，不要同时给正向信号；含糊表达不要猜。",
+      "- 元数据只表达玩家信号；不要写好感或信任变化、状态修改、见证人、时间推进、事件 id、函数名或其他字段；不要替玩家决定接受、拒绝或行动。",
       "- 元数据不会展示给玩家，不要把它写进台词、动作或心理描写。"
     ].join("\n");
   }
 
-  function buildRequest(s, char, ev, playerText, actionOpts) {
+  function buildRequest(s, char, ev, playerText, turnCtx) {
+    turnCtx = turnCtx || {};
     // 本场指令：只对参与者下发，而且只给"他自己那一份"
     var dir = (Game.Scheduler && Game.Scheduler.directiveFor)
       ? Game.Scheduler.directiveFor(s, char.id)
       : { participant: false, goal: "", mustNot: [] };
     var turn = Math.max(1, s.scene.turns);
+    var actionTurn = turnCtx.turn != null
+      ? Math.max(0, Number(turnCtx.turn) || 0)
+      : Math.max(0, Number((s.actionState && s.actionState.turn) || 0));
+    var action = (turnCtx.action && turnCtx.action.charId === char.id) ? turnCtx.action : null;
 
-    var actionCandidates = [];
-    var actionTurn = 0;
-    if (Game.Actions) {
-      actionTurn = (actionOpts && actionOpts.turn != null)
-        ? Math.max(0, Number(actionOpts.turn) || 0)
-        : Math.max(0, Number((s.actionState && s.actionState.turn) || 0));
-      if (actionOpts && Array.isArray(actionOpts.candidates)) actionCandidates = actionOpts.candidates.slice();
-      else actionCandidates = Game.Actions.candidatesFor(s, char.id, { turn: actionTurn });
+    // 互动情境只在没有固定剧情事件、且当前确实有 activeInteraction 时注入；固定事件/自由场不启用
+    var interactionInfo = null;
+    if (!ev && s.activeInteraction && Game.InteractionEvents && Game.InteractionEvents.promptInfo) {
+      interactionInfo = Game.InteractionEvents.promptInfo(s, s.activeInteraction);
     }
 
     var system = worldSystem(s, char);
@@ -271,9 +286,9 @@ Game.Model = (function () {
     else pace = "本场已经聊了 " + turn + " 轮。可以往前推一步，但仍然只写你自己的这一部分。";
     blocks.push(block("这一轮的节奏", pace));
 
-    var actionBlock = actionCandidateBlock(actionCandidates);
-    if (actionBlock) blocks.push(block("当前可考虑的行为", actionBlock));
-    blocks.push(block("末尾行为元数据", actionMetaBlock()));
+    if (interactionInfo) blocks.push(block("当前互动情境", interactionContextBlock(interactionInfo)));
+    if (action) blocks.push(block("本轮行为意图", actionPromptBlock(action)));
+    blocks.push(block("末尾信号元数据（不是台词）", actionMetaBlock()));
 
     var postHistory = charField(char, "post_history_instructions", "");
     if (postHistory) blocks.push(block("角色补充指令", postHistory));
@@ -288,11 +303,14 @@ Game.Model = (function () {
       audience: [char.id],
       chatId: "scene",
       eventId: ev ? ev.id : null,
+      interactionEventId: interactionInfo ? interactionInfo.eventId : null,
       directive: dir,
-      actionCandidates: actionCandidates.map(function (c) {
-        return { id: c.id, name: c.name, category: c.category };
-      }),
+      action: action ? {
+        id: action.id, name: action.name, category: action.category,
+        charId: action.charId, decisionKey: action.decisionKey || null
+      } : null,
       actionTurn: actionTurn,
+      turnContext: turnCtx,
       messages: [
         { role: "system", content: system },
         { role: "user", content: blocks.join("\n\n") }
@@ -741,20 +759,17 @@ Game.Model = (function () {
     return payload;
   }
 
-  function mockReply(req) {
-    var s = Game.State.get();
+  function mockReply(req, s) {
     if (req.mode === "world") {
       var wpool = MOCK_WORLD[req.to] || MOCK_WORLD._default;
       var wi = (s.seq + (req.eventId ? req.eventId.length : 0)) % wpool.length;
       var out = wpool[wi];
-      // 模拟模式偶尔附带一条合法元数据，便于界面/调试面板验证动作记录（正文不受影响）
-      var cands = Array.isArray(req.actionCandidates) ? req.actionCandidates : [];
-      if (cands.length && s.seq % 3 === 0) {
-        var chosen = cands[s.seq % cands.length];
+      // 模拟模式在互动事件里附带一条空的玩家信号元数据；不选择动作，也不输出 chosenActionId，
+      // 便于验证流式隐藏与元数据解析（正文不受影响）。
+      var tc = req.turnContext || {};
+      if (tc.interactionDecision && tc.interactionDecision.hasInteraction) {
         out += "\n" + META_OPEN + "\n" + JSON.stringify({
           version: 1,
-          chosenActionId: chosen.id,
-          actionIntent: chosen.name,
           playerSignals: []
         }) + "\n" + META_CLOSE;
       }
@@ -787,7 +802,7 @@ Game.Model = (function () {
     if (cfg.mock) {
       await new Promise(function (r) { setTimeout(r, 120); });
       entry.params = { max_tokens: maxTokensFor(cfg, req) };
-      entry.response = { ok: true, status: 0, text: mockReply(req), reasoning: "", finish_reason: "mock", raw: "", error: "" };
+      entry.response = { ok: true, status: 0, text: mockReply(req, s), reasoning: "", finish_reason: "mock", raw: "", error: "" };
       return done({ ok: true, text: entry.response.text, error: "" });
     }
 

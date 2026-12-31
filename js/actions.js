@@ -1,18 +1,24 @@
-/* 动作系统核心（Action System）
+/* 动作池（Action Pool）
  *
- * 设计边界：
- *   - JS 负责硬筛选、Utility 评分、候选白名单、元数据校验、状态与信号持久化；
- *   - 模型只在同一次大世界请求内选择候选动作并用尾部元数据报告，不新增模型调用；
- *   - 模型只能给 chosenActionId / actionIntent / playerSignals，不能改数值、flag、witnesses 或时间；
- *   - 动作记录只写入 state.actionState，不进入 log / 不改变 witnesses / 不推进时段。
+ * 设计边界（2026-12-31 双池改造）：
+ *   - 只在大世界「互动事件的动作轮」由 JS 调用；接话轮、自由场、固定剧情、微信都不调用动作池；
+ *   - JS 负责硬性准入、按具体 NPC 评分、重复惩罚、高分窗口（默认前 5）+ 加权随机抽取一个动作；
+ *   - 模型不选择动作 id、不决定事件/数值/见证人/存档状态；回复末尾只允许上报保守的玩家信号；
+ *   - 动作是行为意图，不直接改好感、信任、flag、witnesses、事件状态或时间；
+ *   - 动作历史按 NPC 隔离，刷新/重试/重新生成复用同一轮已选动作，不重复入账。
  */
 window.Game = window.Game || {};
 
 Game.Actions = (function () {
+  "use strict";
+
+  var PE = window.Game && Game.PoolEngine;
+
   var DIMS = ["relationship", "context", "personality", "emotion", "playerSignal", "freshness"];
   var SIGNAL_TYPES = [
     "warmth", "flirtation", "initiative", "rejection", "distance",
-    "vulnerability", "jealousy", "comfortSeeking", "conflict", "dateInterest"
+    "vulnerability", "jealousy", "comfortSeeking", "conflict", "dateInterest",
+    "pause", "leave"
   ];
   var SIGNAL_SET = {};
   SIGNAL_TYPES.forEach(function (t) { SIGNAL_SET[t] = true; });
@@ -21,8 +27,8 @@ Game.Actions = (function () {
   var TRAITS = ["outgoing", "playful", "warm", "assertive", "expressive", "cautious"];
 
   var CONFIG = {
-    maxCandidates: 4,
-    minCandidateScore: 0.34,
+    maxCandidates: 5,            // 高分候选窗口（不是固定取前三）
+    defaultBase: 20,             // 动作评分基础分；score = base + 100 × Σ(特征×权重)
     maxRecent: 40,
     maxSignalsPerChar: 8,
     signalTtlTurns: 5,
@@ -31,11 +37,11 @@ Game.Actions = (function () {
     rejectionSuppressThreshold: 0.35,
     pendingAcceptThreshold: 0.55,
     pendingRejectThreshold: 0.4,
-    selectionJitter: 0.05,
     actionIntentMaxLen: 160
   };
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function max(a, b) { return Math.max(a, b); }
   function finiteNum(v, fallback) {
     var n = Number(v);
     return (typeof v !== "boolean" && v !== "" && v != null && isFinite(n)) ? n : fallback;
@@ -92,14 +98,8 @@ Game.Actions = (function () {
       return null;
     }
     var id = str(raw.id).trim();
-    if (!id) {
-      issues.push("动作缺少 id，已跳过");
-      return null;
-    }
-    if (seen[id]) {
-      issues.push("动作 id 重复，已跳过后一个：" + id);
-      return null;
-    }
+    if (!id) { issues.push("动作缺少 id，已跳过"); return null; }
+    if (seen[id]) { issues.push("动作 id 重复，已跳过后一个：" + id); return null; }
     seen[id] = true;
 
     var rawWeights = (raw.considerations && typeof raw.considerations === "object") ? raw.considerations : null;
@@ -164,7 +164,6 @@ Game.Actions = (function () {
     };
   }
 
-  /* 返回归一化后的动作库；非法定义不会进入运行库。 */
   function validateLibrary(list) {
     var issues = [], seen = {}, actions = [];
     if (!Array.isArray(list)) {
@@ -193,7 +192,7 @@ Game.Actions = (function () {
   }
 
   function defaultActionState() {
-    return { turn: 0, recent: [], playerSignals: {}, lastMeta: {} };
+    return { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
   }
 
   function ensureState(s) {
@@ -203,6 +202,7 @@ Game.Actions = (function () {
     if (!Array.isArray(as.recent)) as.recent = [];
     if (!as.playerSignals || typeof as.playerSignals !== "object" || Array.isArray(as.playerSignals)) as.playerSignals = {};
     if (!as.lastMeta || typeof as.lastMeta !== "object" || Array.isArray(as.lastMeta)) as.lastMeta = {};
+    if (!as.lastSelection || typeof as.lastSelection !== "object" || Array.isArray(as.lastSelection)) as.lastSelection = {};
     as.turn = Math.max(0, intNum(as.turn, 0));
     return as;
   }
@@ -216,7 +216,74 @@ Game.Actions = (function () {
     return false;
   }
 
-  /* 旧档补齐、坏字段裁剪；不会依赖全局 state 已初始化。 */
+  function sanitizeSignalList(raw, charId, p, turn) {
+    if (!charExistsInState(p, charId) || !Array.isArray(raw)) return null;
+    var list = [];
+    raw.forEach(function (g) {
+      if (!g || typeof g !== "object" || !SIGNAL_SET[g.type]) return;
+      var strength = finiteNum(g.strength, NaN);
+      if (!isFinite(strength)) return;
+      var gt = Math.max(0, intNum(g.turn, turn));
+      if (gt > turn) gt = turn;
+      if (turn - gt > CONFIG.signalTtlTurns) return;
+      list.push({
+        type: g.type,
+        strength: clamp(strength, 0, 1),
+        turn: gt,
+        atAbs: Math.max(0, intNum(g.atAbs, 0)),
+        sceneTurn: Math.max(0, intNum(g.sceneTurn, 0)),
+        replySeq: g.replySeq == null ? null : Math.max(0, intNum(g.replySeq, 0)),
+        source: g.source ? str(g.source).slice(0, 20) : "model"
+      });
+    });
+    if (list.length > CONFIG.maxSignalsPerChar) list = list.slice(list.length - CONFIG.maxSignalsPerChar);
+    return list.length ? list : null;
+  }
+
+  function sanitizeSelection(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var candidates = arr(raw.candidates).slice(0, 12).map(function (c) {
+      if (!c || typeof c !== "object") return null;
+      return {
+        id: str(c.id), name: str(c.name), category: str(c.category),
+        ok: !!c.ok, reasons: arr(c.reasons).map(function (r) { return str(r).slice(0, 80); }).slice(0, 6),
+        baseScore: finiteNum(c.baseScore, 0),
+        repeatPenalty: finiteNum(c.repeatPenalty, 0),
+        finalScore: finiteNum(c.finalScore, 0),
+        weight: finiteNum(c.weight, 0),
+        selected: !!c.selected
+      };
+    }).filter(Boolean);
+    var trace = arr(raw.trace).slice(0, 30).map(function (c) {
+      if (!c || typeof c !== "object") return null;
+      return {
+        id: str(c.id), name: str(c.name), category: str(c.category),
+        ok: !!c.ok, reasons: arr(c.reasons).map(function (r) { return str(r).slice(0, 80); }).slice(0, 6),
+        baseScore: finiteNum(c.baseScore, 0),
+        repeatPenalty: finiteNum(c.repeatPenalty, 0),
+        finalScore: finiteNum(c.finalScore, 0),
+        weight: finiteNum(c.weight, 0),
+        selected: !!c.selected
+      };
+    }).filter(Boolean);
+    return {
+      turn: Math.max(0, intNum(raw.turn, 0)),
+      sceneTurn: Math.max(0, intNum(raw.sceneTurn, 0)),
+      eventId: raw.eventId ? str(raw.eventId) : null,
+      mode: raw.mode === "response" ? "response" : "action",
+      reason: raw.reason ? str(raw.reason).slice(0, 60) : null,
+      actionId: raw.actionId ? str(raw.actionId) : null,
+      actionName: raw.actionName ? str(raw.actionName) : null,
+      weight: finiteNum(raw.weight, 0),
+      roll: finiteNum(raw.roll, 0),
+      totalWeight: finiteNum(raw.totalWeight, 0),
+      key: raw.key ? str(raw.key).slice(0, 200) : null,
+      candidates: candidates,
+      trace: trace
+    };
+  }
+
+  /* 旧档补齐、坏字段裁剪；不依赖全局 state 已初始化。 */
   function normalizeState(p) {
     if (!p || typeof p !== "object") return;
     if (!p.actionState || typeof p.actionState !== "object" || Array.isArray(p.actionState)) {
@@ -244,36 +311,23 @@ Game.Actions = (function () {
         status: st,
         actionIntent: str(e.actionIntent).slice(0, CONFIG.actionIntentMaxLen),
         resolvedTurn: e.resolvedTurn == null ? null : Math.max(0, intNum(e.resolvedTurn, 0)),
-        resolvedBy: e.resolvedBy ? str(e.resolvedBy) : null
+        resolvedBy: e.resolvedBy ? str(e.resolvedBy) : null,
+        source: e.source ? str(e.source).slice(0, 20) : "pool"
       };
+      if (e.decisionKey) entry.decisionKey = str(e.decisionKey).slice(0, 200);
+      if (e.eventId) entry.eventId = str(e.eventId);
       if (entry.turn > turn) entry.turn = turn;
       recent.push(entry);
     });
     if (recent.length > CONFIG.maxRecent) recent = recent.slice(recent.length - CONFIG.maxRecent);
+
     var sigsOut = {};
     var rawSigs = (as.playerSignals && typeof as.playerSignals === "object" && !Array.isArray(as.playerSignals)) ? as.playerSignals : {};
     Object.keys(rawSigs).forEach(function (cid) {
-      if (!charExistsInState(p, cid) || !Array.isArray(rawSigs[cid])) return;
-      var list = [];
-      rawSigs[cid].forEach(function (g) {
-        if (!g || typeof g !== "object" || !SIGNAL_SET[g.type]) return;
-        var strength = finiteNum(g.strength, NaN);
-        if (!isFinite(strength)) return;
-        var gt = Math.max(0, intNum(g.turn, turn));
-        if (gt > turn) gt = turn;
-        if (turn - gt > CONFIG.signalTtlTurns) return;
-        list.push({
-          type: g.type,
-          strength: clamp(strength, 0, 1),
-          turn: gt,
-          atAbs: Math.max(0, intNum(g.atAbs, 0)),
-          sceneTurn: Math.max(0, intNum(g.sceneTurn, 0)),
-          replySeq: g.replySeq == null ? null : Math.max(0, intNum(g.replySeq, 0))
-        });
-      });
-      if (list.length > CONFIG.maxSignalsPerChar) list = list.slice(list.length - CONFIG.maxSignalsPerChar);
-      if (list.length) sigsOut[cid] = list;
+      var cleaned = sanitizeSignalList(rawSigs[cid], cid, p, turn);
+      if (cleaned) sigsOut[cid] = cleaned;
     });
+
     var lastOut = {};
     var rawLast = (as.lastMeta && typeof as.lastMeta === "object" && !Array.isArray(as.lastMeta)) ? as.lastMeta : {};
     Object.keys(rawLast).forEach(function (cid) {
@@ -286,19 +340,29 @@ Game.Actions = (function () {
         hasMeta: !!lm.hasMeta,
         valid: !!lm.valid,
         error: str(lm.error).slice(0, 300),
-        chosenActionId: lm.chosenActionId && lib[lm.chosenActionId] ? lm.chosenActionId : null,
+        chosenActionId: null, // 模型不再决定动作 id；保留字段以兼容旧调试/旧存档读取
+        ignoredActionChoice: lm.chosenActionId ? str(lm.chosenActionId).slice(0, 60) : null,
         signalCount: Math.max(0, intNum(lm.signalCount, 0)),
         signals: arr(lm.signals).slice(0, 12).map(function (x) {
           return { type: SIGNAL_SET[x && x.type] ? x.type : "", strength: clamp01(x && x.strength, 0) };
         }).filter(function (x) { return x.type; })
       };
     });
-    p.actionState = { turn: turn, recent: recent, playerSignals: sigsOut, lastMeta: lastOut };
+
+    var selOut = {};
+    var rawSel = (as.lastSelection && typeof as.lastSelection === "object" && !Array.isArray(as.lastSelection)) ? as.lastSelection : {};
+    Object.keys(rawSel).forEach(function (cid) {
+      if (!charExistsInState(p, cid)) return;
+      var s = sanitizeSelection(rawSel[cid]);
+      if (s) selOut[cid] = s;
+    });
+
+    p.actionState = { turn: turn, recent: recent, playerSignals: sigsOut, lastMeta: lastOut, lastSelection: selOut };
   }
 
   function getState(s) { return ensureState(s); }
 
-  /* ---------- 性格/情绪/信号/关系 ---------- */
+  /* ---------- 性格 / 情绪 / 信号 / 关系 ---------- */
 
   var TRAIT_WORDS = {
     outgoing: {
@@ -370,7 +434,7 @@ Game.Actions = (function () {
   }
 
   function statsFor(s, charId) {
-    var st = (Game.State && Game.State.charStatsOf) ? Game.State.charStatsOf(charId) : {};
+    var st = (Game.State && Game.State.charStatsOf) ? Game.State.charStatsOf(charId) : ((s && s.charStats) || {})[charId] || {};
     return {
       affection: clamp(finiteNum(st.affection, 0), 0, 100),
       trust: clamp(finiteNum(st.trust, 0), 0, 100)
@@ -442,7 +506,8 @@ Game.Actions = (function () {
         age: age,
         decay: decay,
         sceneTurn: intNum(g.sceneTurn, 0),
-        replySeq: g.replySeq == null ? null : g.replySeq
+        replySeq: g.replySeq == null ? null : g.replySeq,
+        source: g.source || "model"
       });
     });
     var agg = {};
@@ -456,13 +521,14 @@ Game.Actions = (function () {
     var ps = (s && s.playerStats) || {};
     var stress = clamp(finiteNum(ps.stress, 20) / 100, 0, 1);
     var stamina = clamp(finiteNum(ps.stamina, 70) / 100, 0, 1);
-    var agg = decayed.agg || {};
+    var agg = (decayed && decayed.agg) || {};
     var g = function (k) { return clamp01(agg[k], 0); };
-    var calm = clamp(1 - stress * 0.8 + stamina * 0.2 - Math.max(g("conflict"), g("rejection")) * 0.25, 0, 1);
-    var tense = clamp(0.15 + stress * 0.45 + g("conflict") * 0.55 + g("rejection") * 0.45 + g("distance") * 0.25, 0, 1);
+    var neg = Math.max(g("rejection"), g("distance"), g("conflict"), g("pause"), g("leave"));
+    var calm = clamp(1 - stress * 0.8 + stamina * 0.2 - neg * 0.25, 0, 1);
+    var tense = clamp(0.15 + stress * 0.45 + g("conflict") * 0.55 + g("rejection") * 0.45 + g("distance") * 0.25 + neg * 0.15, 0, 1);
     var tender = clamp(0.4 + g("warmth") * 0.35 + g("vulnerability") * 0.25 + g("comfortSeeking") * 0.25 - g("conflict") * 0.2, 0, 1);
     var playful = clamp(0.38 + g("flirtation") * 0.3 + g("warmth") * 0.15 + g("initiative") * 0.1 - g("conflict") * 0.25 - g("rejection") * 0.25, 0, 1);
-    var romantic = clamp(0.25 + g("flirtation") * 0.5 + g("dateInterest") * 0.35 + g("warmth") * 0.15 - g("rejection") * 0.5 - g("distance") * 0.4 - g("conflict") * 0.3, 0, 1);
+    var romantic = clamp(0.25 + g("flirtation") * 0.5 + g("dateInterest") * 0.35 + g("warmth") * 0.15 - g("rejection") * 0.5 - g("distance") * 0.4 - g("conflict") * 0.3 - g("pause") * 0.4 - g("leave") * 0.5, 0, 1);
     var distress = clamp(0.2 + (stress - 0.35) * 0.45 + g("vulnerability") * 0.4 + g("comfortSeeking") * 0.35 + g("conflict") * 0.2, 0, 1);
     return { calm: calm, playful: playful, tender: tender, romantic: romantic, tense: tense, distress: distress };
   }
@@ -491,6 +557,9 @@ Game.Actions = (function () {
     Object.keys(def.signalAvoid || {}).forEach(function (k) {
       if (agg[k] != null) score -= 0.7 * def.signalAvoid[k] * agg[k];
     });
+    // 明确拒绝/停止/离开/暂停优先级最高：即使动作数据没写 avoid，也显著压低信号适配分
+    var hardNeg = Math.max(clamp01(agg.rejection, 0), clamp01(agg.pause, 0), clamp01(agg.leave, 0));
+    if (hardNeg > 0) score -= 0.35 * hardNeg;
     return clamp(score, 0, 1);
   }
 
@@ -499,23 +568,30 @@ Game.Actions = (function () {
     recent.forEach(function (e) {
       if (!e || e.charId !== charId) return;
       var age = turn - intNum(e.turn, turn);
-      if (age < 0 || age > 8) return;
+      if (age < 0 || age > 10) return;
       if (e.actionId === def.id) {
         if (!lastSame || intNum(e.turn, -1) > intNum(lastSame.turn, -1)) lastSame = e;
       } else if (e.category === def.category && age <= 4) {
         categoryRecent += 1;
       }
     });
-    var penalty = 0, sameAge = null;
+    var samePen = 0, sameAge = null, sameActionPenalty = 0;
     if (lastSame) {
       sameAge = turn - intNum(lastSame.turn, turn);
-      if (sameAge < def.cooldownTurns) penalty = def.repeatPenalty;
-      else if (sameAge < def.cooldownTurns + 2) penalty = def.repeatPenalty * 0.5;
+      var basePen = def.repeatPenalty;
+      if (sameAge === 0) samePen = basePen;
+      else if (sameAge < def.cooldownTurns) samePen = basePen * (1 - sameAge / (def.cooldownTurns + 1));
+      else if (sameAge < def.cooldownTurns + 2) samePen = basePen * 0.35 * (1 - (sameAge - def.cooldownTurns) / 2);
+      sameActionPenalty = clamp(samePen, 0, 0.85);
     }
+    var categoryPenalty = clamp(categoryRecent * 0.035, 0, 0.12);
+    var penalty = clamp(sameActionPenalty + categoryPenalty, 0, 0.85);
     var freshness = clamp(1 - categoryRecent * 0.12 - (lastSame && sameAge != null && sameAge <= 3 ? 0.12 : 0), 0.1, 1);
     return {
       score: freshness,
-      penalty: clamp(penalty, 0, 0.85),
+      penalty: penalty,
+      sameActionPenalty: sameActionPenalty,
+      categoryPenalty: categoryPenalty,
       sameActionAge: sameAge,
       sameActionRecent: !!lastSame,
       categoryRecent: categoryRecent
@@ -526,7 +602,8 @@ Game.Actions = (function () {
     var dec = decayedSignals(s, charId, turn);
     var hit = null;
     dec.list.forEach(function (g) {
-      if ((g.type === "rejection" || g.type === "distance") && g.age <= CONFIG.rejectionWindowTurns && g.rawStrength >= CONFIG.rejectionSuppressThreshold) {
+      if ((g.type === "rejection" || g.type === "distance" || g.type === "pause" || g.type === "leave") &&
+          g.age <= CONFIG.rejectionWindowTurns && g.rawStrength >= CONFIG.rejectionSuppressThreshold) {
         if (!hit || g.rawStrength > hit.rawStrength) hit = g;
       }
     });
@@ -544,23 +621,40 @@ Game.Actions = (function () {
     return false;
   }
 
-  function hardFilter(s, charId, def, presentIds, turn) {
+  function hasPendingAction(s, charId, actionId, turn) {
+    var recent = getState(s).recent;
+    for (var i = recent.length - 1; i >= 0; i--) {
+      var e = recent[i];
+      if (e.charId !== charId || e.actionId !== actionId || e.status !== "pending_response") continue;
+      if (intNum(e.turn, turn) < turn) return true;
+    }
+    return false;
+  }
+
+  function hardFilter(s, charId, def, presentIds, turn, mode, interaction, st) {
     var reasons = [];
     var stats = statsFor(s, charId);
     if (!Game.State || !Game.State.charById(charId)) reasons.push("角色不存在");
     if (presentIds.indexOf(charId) < 0) reasons.push("角色不在场");
     if (!def.enabled) reasons.push("动作已停用");
-    if (s && s.chat && s.chat.channel === "phone") reasons.push("手机私聊不接入动作");
+    if (mode === "phone" || (s && s.chat && s.chat.channel === "phone")) reasons.push("手机私聊不接入动作");
+    if (mode === "response") reasons.push("当前是接话轮，不抽取动作");
+    if (!interaction || !interaction.eventId) reasons.push("当前不在互动事件中");
+    else if (Array.isArray(interaction.actionCategories) && interaction.actionCategories.length &&
+             interaction.actionCategories.indexOf(def.category) < 0) {
+      reasons.push("当前互动事件不允许该动作类别");
+    }
     var req = def.requirements || {};
     if (req.minAffection != null && stats.affection < req.minAffection) reasons.push("好感未达到 " + req.minAffection);
     if (req.minTrust != null && stats.trust < req.minTrust) reasons.push("信任未达到 " + req.minTrust);
     if (req.maxAffection != null && stats.affection > req.maxAffection) reasons.push("好感超过上限 " + req.maxAffection);
     if (req.maxTrust != null && stats.trust > req.maxTrust) reasons.push("信任超过上限 " + req.maxTrust);
-    if (def.category === "intimacy") {
+    if (hasPendingAction(s, charId, def.id, turn)) reasons.push("该行为正在等待玩家回应");
+    if (def.category === "intimacy" || def.category === "relationship") {
       var rej = recentRejection(s, charId, turn);
-      if (rej) reasons.push("玩家最近明确拒绝或保持距离（" + rej.type + "）");
-      if (hasRejectedAction(s, charId, def.id, turn)) reasons.push("该亲密动作最近被拒绝");
+      if (rej) reasons.push("玩家最近明确拒绝/回避/暂停（" + rej.type + "）");
     }
+    if (hasRejectedAction(s, charId, def.id, turn)) reasons.push("该动作最近被拒绝过");
     return { reasons: reasons, stats: stats };
   }
 
@@ -572,26 +666,41 @@ Game.Actions = (function () {
     return st.turn;
   }
 
-  /* 评分与候选选择；trace 包含每个动作的六维分、排除原因、重复惩罚与最终分。 */
+  function compactActionRows(rows) {
+    return arr(rows).map(function (r) {
+      return {
+        id: r.id, name: r.name, category: r.category,
+        ok: !!r.ok, reasons: arr(r.reasons).slice(0, 6),
+        baseScore: Number(r.baseScore) || 0,
+        repeatPenalty: Number(r.repeatPenalty) || 0,
+        finalScore: Number(r.finalScore) || 0,
+        weight: Number(r.weight) || 0,
+        selected: !!r.selected
+      };
+    });
+  }
+
+  /* 只对具体 NPC 评估动作；没有互动事件 / 接话轮 / 微信都会硬性排除。 */
   function evaluate(s, charId, opts) {
     opts = opts || {};
     var st = getState(s);
     var turn = resolveTurn(s, opts);
-    var mode = (opts.channel === "phone" || (s && s.chat && s.chat.channel === "phone")) ? "phone" : "world";
-    var presentIds = (Game.State && Game.State.presentIds) ? Game.State.presentIds(s || undefined) : [];
+    var mode = (opts.channel === "phone" || opts.mode === "phone" || (s && s.chat && s.chat.channel === "phone")) ? "phone" : "world";
+    if (mode !== "phone" && opts.mode && opts.mode !== "action") mode = "response";
+    var interaction = opts.interaction !== undefined ? opts.interaction : ((s && s.activeInteraction && s.activeInteraction.status === "active") ? s.activeInteraction : null);
+    var presentIds = Array.isArray(opts.presentIds) ? opts.presentIds.slice()
+      : ((Game.State && Game.State.presentIds) ? Game.State.presentIds(s || undefined) : []);
     var present = presentIds.indexOf(charId) >= 0;
     var lib = library();
-    var dec = decayedSignals(s, charId, turn);
+    var dec = decayedSignals(s || {}, charId, turn);
     var profile = emotionProfile(s || {}, charId, dec);
     var traits = traitsFor(s, charId);
     var recent = st.recent;
-    var rng = typeof opts.rand === "function" ? opts.rand : Math.random;
     var trace = [], eligible = [];
 
     lib.forEach(function (def) {
-      var hf = hardFilter(s || {}, charId, def, presentIds, turn);
+      var hf = hardFilter(s || {}, charId, def, presentIds, turn, mode, interaction, st);
       var reasons = hf.reasons.slice();
-      if (mode === "phone" && reasons.indexOf("手机私聊不接入动作") < 0) reasons.push("手机私聊不接入动作");
       var breakdown = {
         relationship: relationshipScore(def, hf.stats),
         context: contextScore(s || {}, charId, def, presentIds),
@@ -602,61 +711,48 @@ Game.Actions = (function () {
       };
       var fr = freshnessInfo(def, charId, turn, recent);
       breakdown.freshness = fr.score;
-      var weights = def.considerations || defaultWeights();
-      var baseScore = 0;
-      DIMS.forEach(function (d) { baseScore += (breakdown[d] || 0) * (weights[d] || 0); });
-      var finalScore = clamp(baseScore - fr.penalty, 0, 1);
+      var scoring = { base: CONFIG.defaultBase, weights: def.considerations || defaultWeights() };
+      var sc = PE ? PE.computeScore(scoring, breakdown) : (function () {
+        var ssum = 0;
+        DIMS.forEach(function (d) { ssum += (breakdown[d] || 0) * ((def.considerations || defaultWeights())[d] || 0); });
+        return { score: CONFIG.defaultBase + ssum * 100, features: breakdown };
+      })();
+      var penaltyPoints = clamp(fr.penalty * 100, 0, 100);
+      var finalScore = Math.max(0, sc.score - penaltyPoints);
+      var weight = Math.max(0.01, finalScore);
       var ok = reasons.length === 0;
       var row = {
         id: def.id, name: def.name, category: def.category,
         ok: ok, reasons: reasons,
         breakdown: breakdown,
-        weights: weights,
-        baseScore: baseScore,
-        repeatPenalty: fr.penalty,
+        features: sc.features || breakdown,
+        weights: def.considerations || defaultWeights(),
+        baseScore: sc.score,
+        repeatPenalty: penaltyPoints,
         penalty: fr.penalty,
         finalScore: finalScore,
-        threshold: CONFIG.minCandidateScore,
+        weight: weight,
         sameActionAge: fr.sameActionAge,
         sameActionRecent: fr.sameActionRecent,
+        sameActionPenalty: fr.sameActionPenalty,
+        categoryPenalty: fr.categoryPenalty,
         categoryRecent: fr.categoryRecent,
         selected: false
       };
       trace.push(row);
-      if (ok && finalScore >= CONFIG.minCandidateScore) eligible.push({ row: row, def: def });
+      if (ok) eligible.push(row);
     });
 
-    eligible.forEach(function (item, idx) {
-      var jitter = (clamp01(rng(), 0.5) - 0.5) * CONFIG.selectionJitter;
-      item._order = item.row.finalScore + jitter;
-      item._idx = idx;
-    });
-    eligible.sort(function (a, b) {
-      if (Math.abs(b._order - a._order) > 1e-9) return b._order - a._order;
-      if (Math.abs(b.row.finalScore - a.row.finalScore) > 1e-9) return b.row.finalScore - a.row.finalScore;
-      return a._idx - b._idx;
-    });
-    eligible = eligible.slice(0, CONFIG.maxCandidates);
-    var candidates = eligible.map(function (item) {
-      item.row.selected = true;
-      var def = item.def;
-      return {
-        id: def.id, name: def.name, category: def.category,
-        description: def.description, intent: def.intent,
-        score: item.row.finalScore,
-        breakdown: item.row.breakdown,
-        needsResponse: def.interaction === "response"
-      };
-    });
-
+    var top = PE ? PE.topN(eligible, CONFIG.maxCandidates) : eligible.sort(function (a, b) { return b.finalScore - a.finalScore; }).slice(0, CONFIG.maxCandidates);
     return {
       charId: charId,
       turn: turn,
       mode: mode,
+      interactionEventId: interaction ? interaction.eventId : null,
       present: present,
       presentIds: presentIds,
-      eligibleCount: candidates.length,
-      candidates: candidates,
+      eligibleCount: eligible.length,
+      candidates: top,
       trace: trace,
       signals: dec.agg,
       signalList: dec.list,
@@ -666,89 +762,154 @@ Game.Actions = (function () {
     };
   }
 
-  function candidatesFor(s, charId, opts) {
-    return evaluate(s, charId, opts).candidates;
+  /* 动作轮的 JS 加权随机抽取；同一轮只调一次，不靠模型决定动作。 */
+  function selectForTurn(s, charId, opts) {
+    opts = opts || {};
+    var st = getState(s);
+    var ev = evaluate(s, charId, opts);
+    var key = ["action-pick", s.seed, s.day, s.slotIndex, s.place,
+      opts.interaction ? opts.interaction.eventId : "", opts.interaction ? opts.interaction.startedTurn : "",
+      opts.interaction ? opts.interaction.turnCount : "", ev.turn, charId].join("|");
+    if (ev.mode === "phone" || ev.mode === "response") {
+      return { ok: false, reason: "not_action_turn", key: key, evaluation: ev, candidates: compactActionRows(ev.candidates), trace: compactActionRows(ev.trace) };
+    }
+    if (!opts.interaction) {
+      return { ok: false, reason: "no_interaction", key: key, evaluation: ev, candidates: compactActionRows(ev.candidates), trace: compactActionRows(ev.trace) };
+    }
+    if (!ev.candidates.length) {
+      return { ok: false, reason: "no_candidate", key: key, roll: 0, totalWeight: 0, evaluation: ev, candidates: [], trace: compactActionRows(ev.trace) };
+    }
+    var rand = opts.rand;
+    if (typeof rand !== "function") {
+      if (opts.roll != null) rand = function () { return clamp01(opts.roll, 0); };
+      else if (PE) rand = PE.seededRand(key);
+      else rand = Math.random;
+    }
+    var pick = PE ? PE.pickWeighted(ev.candidates, rand) : { item: ev.candidates[0], roll: rand(), totalWeight: 0 };
+    if (!pick || !pick.item) {
+      return { ok: false, reason: "no_candidate", key: key, roll: pick ? pick.roll : 0, totalWeight: 0, evaluation: ev, candidates: compactActionRows(ev.candidates), trace: compactActionRows(ev.trace) };
+    }
+    var row = pick.item;
+    ev.candidates.forEach(function (r) { r.selected = (r.id === row.id); });
+    ev.trace.forEach(function (r) { if (r.id === row.id) r.selected = true; });
+    var defs = libraryById();
+    var def = defs[row.id];
+    if (!def) {
+      return { ok: false, reason: "no_candidate", key: key, evaluation: ev, candidates: compactActionRows(ev.candidates), trace: compactActionRows(ev.trace) };
+    }
+    var candidatesCompact = compactActionRows(ev.candidates);
+    var traceCompact = compactActionRows(ev.trace);
+    var selection = {
+      turn: ev.turn,
+      sceneTurn: Math.max(0, intNum(opts.sceneTurn, (s.scene && s.scene.turns) || 0)),
+      eventId: opts.interaction.eventId || null,
+      mode: "action",
+      reason: "selected",
+      actionId: def.id,
+      actionName: def.name,
+      weight: row.weight,
+      roll: pick.roll,
+      totalWeight: pick.totalWeight,
+      key: key,
+      candidates: candidatesCompact,
+      trace: traceCompact
+    };
+    st.lastSelection[charId] = selection;
+    var action = {
+      id: def.id,
+      name: def.name,
+      category: def.category,
+      intent: def.intent,
+      description: def.description,
+      interaction: def.interaction,
+      requiresResponse: def.interaction === "response",
+      charId: charId,
+      eventId: opts.interaction.eventId || null,
+      turn: ev.turn,
+      decisionKey: key,
+      selectionKey: key
+    };
+    return {
+      ok: true,
+      action: action,
+      row: row,
+      key: key,
+      roll: pick.roll,
+      totalWeight: pick.totalWeight,
+      candidates: candidatesCompact,
+      trace: traceCompact,
+      selection: selection,
+      evaluation: ev
+    };
   }
 
-  /* ---------- 元数据校验与持久化 ---------- */
+  /* ---------- 玩家信号：模型元数据（只采信 playerSignals）+ 显式关键词兜底 ---------- */
 
-  function candidateIdsOf(req) {
-    var list = req && req.actionCandidates ? req.actionCandidates : [];
+  function detectPlayerSignals(text) {
+    var raw = str(text);
+    var cleaned = raw.replace(/不要担心|别担心|不要紧|不碍事|没关系/g, "");
     var out = [];
-    list.forEach(function (c) {
-      if (typeof c === "string" && c) out.push(c);
-      else if (c && typeof c.id === "string" && c.id) out.push(c.id);
-    });
+    if (/(先走|我走了|走了|离开|回家|结束|到此为止|别跟着|先别跟着|散了吧)/.test(cleaned)) {
+      out.push({ type: "leave", strength: 0.95 });
+      return out;
+    }
+    if (/(暂停|停一下|先停|等会儿再说|先别继续|先缓缓)/.test(cleaned)) {
+      out.push({ type: "pause", strength: 0.9 });
+      return out;
+    }
+    if (/(不要这样|不要碰|别碰|别这样|别过来|离我远点|放开|松手|住手|停下|停止|拒绝|不愿意|不想继续|不要继续|不要跟着|别烦我)/.test(cleaned) ||
+        /(^|[，。！？\s])不要([，。！？\s]|$)/.test(cleaned)) {
+      out.push({ type: "rejection", strength: 0.95 });
+      return out;
+    }
+    // 正向只认少量明确短句；负面信号优先，同一句里出现拒绝时不再产生正向信号
+    if (/(主动靠近|靠近一点|靠近我|坐近一点)/.test(cleaned)) out.push({ type: "initiative", strength: 0.6 });
+    if (/(牵我的手|牵手|抱一下|拥抱|想抱你)/.test(cleaned)) out.push({ type: "initiative", strength: 0.65 });
+    if (/(一起去|一起走|想见你|约你|下次见|来我这边|陪我)/.test(cleaned)) out.push({ type: "dateInterest", strength: 0.65 });
     return out;
   }
 
-  function validateMeta(meta, candidateIds, opts) {
+  function addSignals(st, charId, signals, turn, atAbs, sceneTurn) {
+    var list = st.playerSignals[charId] || [];
+    var added = [];
+    signals.forEach(function (g) {
+      if (!g || !SIGNAL_SET[g.type]) return;
+      var strength = clamp(finiteNum(g.strength, NaN), 0, 1);
+      if (!isFinite(strength)) return;
+      var rec = {
+        type: g.type, strength: strength, turn: turn, atAbs: atAbs, sceneTurn: sceneTurn,
+        replySeq: g.replySeq == null ? null : g.replySeq,
+        source: g.source || "model"
+      };
+      list.push(rec);
+      added.push({ type: rec.type, strength: rec.strength });
+    });
+    list = list.filter(function (g) { return turn - intNum(g.turn, turn) <= CONFIG.signalTtlTurns; });
+    if (list.length > CONFIG.maxSignalsPerChar) list = list.slice(list.length - CONFIG.maxSignalsPerChar);
+    if (list.length) st.playerSignals[charId] = list; else delete st.playerSignals[charId];
+    return added;
+  }
+
+  function addRuleSignals(s, charIds, text, turn, opts) {
     opts = opts || {};
-    var errors = [], dropped = [];
-    var result = {
-      hasMeta: !!meta,
-      valid: false,
-      version: null,
-      chosenActionId: null,
-      actionIntent: "",
-      playerSignals: [],
-      errors: errors,
-      droppedSignals: dropped
-    };
-    if (meta == null) {
-      if (!opts.silentMissing) errors.push("回复没有元数据（按正文正常处理）");
-      return result;
-    }
-    if (typeof meta !== "object" || Array.isArray(meta)) {
-      errors.push("元数据不是对象");
-      return result;
-    }
-    result.version = meta.version;
-    if (meta.version !== 1) {
-      errors.push("不支持的元数据版本：" + str(meta.version));
-      return result;
-    }
-    result.valid = true;
-
-    var ids = Array.isArray(candidateIds) ? candidateIds.slice() : [];
-    var rawChosen = meta.chosenActionId;
-    if (rawChosen == null || rawChosen === "" || rawChosen === "none") {
-      result.chosenActionId = null;
-    } else if (typeof rawChosen !== "string" || ids.indexOf(rawChosen) < 0) {
-      errors.push("chosenActionId 不在本轮候选白名单，已忽略：" + str(rawChosen).slice(0, 60));
-      result.chosenActionId = null;
-    } else {
-      result.chosenActionId = rawChosen;
-    }
-
-    result.actionIntent = (typeof meta.actionIntent === "string" ? meta.actionIntent : "").trim().slice(0, CONFIG.actionIntentMaxLen);
-
-    if (meta.playerSignals != null && !Array.isArray(meta.playerSignals)) {
-      errors.push("playerSignals 不是数组，已忽略");
-    } else if (Array.isArray(meta.playerSignals)) {
-      var byType = {};
-      meta.playerSignals.slice(0, 30).forEach(function (g) {
-        if (!g || typeof g !== "object" || Array.isArray(g)) {
-          dropped.push("信号条目不是对象");
-          return;
-        }
-        if (!SIGNAL_SET[g.type]) {
-          dropped.push("未知信号类型：" + str(g.type).slice(0, 30));
-          return;
-        }
-        if (typeof g.strength !== "number" || !isFinite(g.strength)) {
-          dropped.push("信号强度不是有限数值：" + g.type);
-          return;
-        }
-        var strength = clamp(g.strength, 0, 1);
-        if (!byType[g.type] || strength > byType[g.type].strength) {
-          byType[g.type] = { type: g.type, strength: strength };
-        }
-      });
-      result.playerSignals = SIGNAL_TYPES.filter(function (t) { return byType[t]; }).map(function (t) { return byType[t]; });
-    }
-    dropped.forEach(function (d) { if (errors.indexOf(d) < 0) errors.push(d); });
-    return result;
+    var signals = detectPlayerSignals(text);
+    if (!signals.length) return [];
+    var st = getState(s);
+    var turnN = Math.max(0, intNum(turn, st.turn));
+    var atAbs = opts.atAbs != null ? opts.atAbs : ((Game.State && Game.State.absSlot) ? Game.State.absSlot(s) : 0);
+    var sceneTurn = max(0, intNum(opts.sceneTurn, 0));
+    var seen = {};
+    var allAdded = [];
+    arr(charIds).forEach(function (cid) {
+      if (!cid || seen[cid] || !charExistsInState(s, cid)) return;
+      seen[cid] = true;
+      var added = addSignals(st, cid, signals.map(function (g) {
+        return { type: g.type, strength: g.strength, replySeq: null, source: "rule" };
+      }), turnN, atAbs, sceneTurn);
+      allAdded = allAdded.concat(added);
+      resolvePending(s, cid, signals, turnN);
+    });
+    return allAdded;
   }
 
   function signalStrength(signals, types) {
@@ -762,7 +923,7 @@ Game.Actions = (function () {
   function resolvePending(s, charId, signals, turn) {
     var st = getState(s);
     var resolved = [];
-    var rejectStrength = signalStrength(signals, ["rejection", "distance"]);
+    var rejectStrength = signalStrength(signals, ["rejection", "distance", "pause", "leave"]);
     var acceptStrength = signalStrength(signals, ["warmth", "initiative", "flirtation"]);
     st.recent.forEach(function (e) {
       if (!e || e.charId !== charId || e.status !== "pending_response") return;
@@ -783,64 +944,133 @@ Game.Actions = (function () {
     return resolved;
   }
 
-  /* 统一入口：Scheduler.say / UI.onRetry / UI.onRegen 成功后都调用这里。
-   * 同一 replySeq 的记录与信号会先移除再写入，因此重试/重新生成不会重复结算。
-   */
+  function validateMeta(meta, opts) {
+    opts = opts || {};
+    var errors = [], dropped = [];
+    var result = {
+      hasMeta: !!meta,
+      valid: false,
+      version: null,
+      chosenActionId: null,
+      ignoredActionChoice: null,
+      actionIntent: "",
+      playerSignals: [],
+      errors: errors,
+      droppedSignals: dropped
+    };
+    if (meta == null) {
+      if (!opts.silentMissing) errors.push("回复没有元数据（按正文正常处理）");
+      return result;
+    }
+    if (typeof meta !== "object" || Array.isArray(meta)) {
+      errors.push("元数据不是对象");
+      return result;
+    }
+    result.version = meta.version;
+    if (meta.version !== 1) {
+      errors.push("不支持的元数据版本：" + str(meta.version));
+      return result;
+    }
+    result.valid = true;
+    // 模型不再决定动作/事件 id：旧字段即使出现也只记录并忽略，绝不入账
+    if (meta.chosenActionId != null && meta.chosenActionId !== "" && meta.chosenActionId !== "none") {
+      result.ignoredActionChoice = str(meta.chosenActionId).slice(0, 60);
+    }
+    if (meta.actionIntent != null) result.actionIntent = str(meta.actionIntent).slice(0, CONFIG.actionIntentMaxLen);
+
+    if (meta.playerSignals != null && !Array.isArray(meta.playerSignals)) {
+      errors.push("playerSignals 不是数组，已忽略");
+    } else if (Array.isArray(meta.playerSignals)) {
+      var byType = {};
+      meta.playerSignals.slice(0, 30).forEach(function (g) {
+        if (!g || typeof g !== "object" || Array.isArray(g)) { dropped.push("信号条目不是对象"); return; }
+        if (!SIGNAL_SET[g.type]) { dropped.push("未知信号类型：" + str(g.type).slice(0, 30)); return; }
+        if (typeof g.strength !== "number" || !isFinite(g.strength)) { dropped.push("信号强度不是有限数值：" + g.type); return; }
+        var strength = clamp(g.strength, 0, 1);
+        if (!byType[g.type] || strength > byType[g.type].strength) byType[g.type] = { type: g.type, strength: strength };
+      });
+      result.playerSignals = SIGNAL_TYPES.filter(function (t) { return byType[t]; }).map(function (t) { return byType[t]; });
+    }
+    dropped.forEach(function (d) { if (errors.indexOf(d) < 0) errors.push(d); });
+    return result;
+  }
+
+  function recordSelected(s, charId, actionInfo, opts) {
+    if (!actionInfo || !actionInfo.id) return null;
+    var st = getState(s);
+    var lib = libraryById();
+    var def = lib[actionInfo.id];
+    if (!def) return null;
+    var turn = Math.max(0, intNum(opts.turn != null ? opts.turn : actionInfo.turn, st.turn));
+    var replySeq = opts.replySeq == null ? null : Math.max(0, intNum(opts.replySeq, 0));
+    var decisionKey = actionInfo.decisionKey ? str(actionInfo.decisionKey).slice(0, 200) : null;
+    for (var i = st.recent.length - 1; i >= 0; i--) {
+      var e = st.recent[i];
+      if (!e || e.charId !== charId || e.actionId !== def.id) continue;
+      if (decisionKey && e.decisionKey === decisionKey) {
+        if (e.replySeq == null && replySeq != null) e.replySeq = replySeq;
+        return e;
+      }
+      if (!decisionKey && intNum(e.turn, -1) === turn && e.replySeq === replySeq) return e;
+    }
+    var entry = {
+      charId: charId,
+      actionId: def.id,
+      category: def.category,
+      atAbs: opts.atAbs != null ? opts.atAbs : ((Game.State && Game.State.absSlot) ? Game.State.absSlot(s) : 0),
+      sceneTurn: max(0, intNum(opts.sceneTurn, 0)),
+      turn: turn,
+      replySeq: replySeq,
+      status: def.interaction === "response" ? "pending_response" : "initiated",
+      actionIntent: str(actionInfo.intent || def.intent || def.description).slice(0, CONFIG.actionIntentMaxLen),
+      resolvedTurn: null,
+      resolvedBy: null,
+      source: "pool"
+    };
+    if (decisionKey) entry.decisionKey = decisionKey;
+    if (actionInfo.eventId) entry.eventId = actionInfo.eventId;
+    st.recent.push(entry);
+    if (st.recent.length > CONFIG.maxRecent) st.recent = st.recent.slice(st.recent.length - CONFIG.maxRecent);
+    return entry;
+  }
+
+  /* 模型回复落库后统一入口：只处理玩家信号 + 幂等记录 JS 已选动作。 */
   function applyMeta(s, charId, meta, req, opts) {
     opts = opts || {};
-    var st = ensureState(s);
+    var st = getState(s);
     var turn = opts.turn != null ? intNum(opts.turn, st.turn) : (req && req.actionTurn != null ? intNum(req.actionTurn, st.turn) : st.turn);
     turn = Math.max(0, turn);
-    var candidateIds = candidateIdsOf(req);
-    var validation = validateMeta(meta, candidateIds, { silentMissing: !!opts.silentMissing });
+    var validation = validateMeta(meta, { silentMissing: !!opts.silentMissing });
     var replySeq = opts.replySeq != null ? opts.replySeq : (req && req.replySeq != null ? req.replySeq : null);
+    if (replySeq != null) replySeq = Math.max(0, intNum(replySeq, 0));
     var atAbs = opts.atAbs != null ? opts.atAbs : ((Game.State && Game.State.absSlot) ? Game.State.absSlot(s) : 0);
-    var sceneTurn = (s && s.scene && s.scene.turns != null) ? intNum(s.scene.turns, 0) : 0;
+    var sceneTurn = max(0, intNum(opts.sceneTurn != null ? opts.sceneTurn : ((s && s.scene && s.scene.turns) || 0), 0));
 
     if (replySeq != null) {
-      st.recent = st.recent.filter(function (e) { return !(e.charId === charId && e.replySeq === replySeq); });
-      var cur = st.playerSignals[charId] || [];
-      cur = cur.filter(function (g) { return g.replySeq !== replySeq; });
+      // 只替换这条模型回复带来的信号；玩家原话触发的规则信号(replySeq=null)保留
+      var cur = (st.playerSignals[charId] || []).filter(function (g) { return g.replySeq !== replySeq; });
       if (cur.length) st.playerSignals[charId] = cur; else delete st.playerSignals[charId];
     }
 
     var resolved = resolvePending(s, charId, validation.playerSignals, turn);
-
     var signalsAdded = [];
     if (validation.valid && validation.playerSignals.length) {
-      var list = st.playerSignals[charId] || [];
-      validation.playerSignals.forEach(function (g) {
-        list.push({ type: g.type, strength: g.strength, turn: turn, atAbs: atAbs, sceneTurn: sceneTurn, replySeq: replySeq });
-        signalsAdded.push({ type: g.type, strength: g.strength });
-      });
-      list = list.filter(function (g) { return turn - intNum(g.turn, turn) <= CONFIG.signalTtlTurns; });
-      if (list.length > CONFIG.maxSignalsPerChar) list = list.slice(list.length - CONFIG.maxSignalsPerChar);
-      if (list.length) st.playerSignals[charId] = list; else delete st.playerSignals[charId];
+      signalsAdded = addSignals(st, charId, validation.playerSignals.map(function (g) {
+        return { type: g.type, strength: g.strength, replySeq: replySeq, source: "model" };
+      }), turn, atAbs, sceneTurn);
     }
 
     var applied = null;
-    if (validation.valid && validation.chosenActionId) {
-      var defs = libraryById();
-      var def = defs[validation.chosenActionId];
-      if (def) {
-        applied = {
-          charId: charId, actionId: def.id, category: def.category,
-          atAbs: atAbs, sceneTurn: sceneTurn, turn: turn,
-          replySeq: replySeq,
-          status: def.interaction === "response" ? "pending_response" : "initiated",
-          actionIntent: validation.actionIntent,
-          resolvedTurn: null,
-          resolvedBy: null
-        };
-        st.recent.push(applied);
-        if (st.recent.length > CONFIG.maxRecent) st.recent = st.recent.slice(st.recent.length - CONFIG.maxRecent);
-      }
+    var actionInfo = req && req.turnContext && req.turnContext.action ? req.turnContext.action : null;
+    if (actionInfo && actionInfo.charId === charId) {
+      applied = recordSelected(s, charId, actionInfo, { turn: turn, replySeq: replySeq, atAbs: atAbs, sceneTurn: sceneTurn });
     }
 
     st.lastMeta[charId] = {
       turn: turn, atAbs: atAbs, hasMeta: validation.hasMeta, valid: validation.valid,
       error: validation.errors.join("；"),
-      chosenActionId: validation.chosenActionId,
+      chosenActionId: null,
+      ignoredActionChoice: validation.ignoredActionChoice || null,
       signalCount: signalsAdded.length,
       signals: validation.playerSignals.map(function (g) { return { type: g.type, strength: g.strength }; })
     };
@@ -867,13 +1097,14 @@ Game.Actions = (function () {
     var chars = (Game.State && Game.State.allChars) ? Game.State.allChars() : [];
     return chars.map(function (c) {
       var cid = c.id;
-      var ev = evaluate(s, cid, { rand: function () { return 0.5; } });
+      var ev = evaluate(s, cid, { turn: opts.turn, interaction: opts.interaction });
       return {
         charId: cid,
         name: (Game.State && Game.State.charName) ? Game.State.charName(cid) : cid,
         evaluation: ev,
         recent: recentActions(s, cid, 6).reverse(),
         recentMeta: getState(s).lastMeta[cid] || null,
+        lastSelection: getState(s).lastSelection[cid] || null,
         allRecent: (opts.allRecent != null ? opts.allRecent : 10)
       };
     });
@@ -889,9 +1120,13 @@ Game.Actions = (function () {
     getState: getState,
     parsePersonalityTraits: parsePersonalityTraits,
     traitsFor: traitsFor,
+    statsFor: statsFor,
     decayedSignals: decayedSignals,
+    emotionProfile: emotionProfile,
+    detectPlayerSignals: detectPlayerSignals,
+    addRuleSignals: addRuleSignals,
     evaluate: evaluate,
-    candidatesFor: candidatesFor,
+    selectForTurn: selectForTurn,
     validateMeta: validateMeta,
     applyMeta: applyMeta,
     recentActions: recentActions,

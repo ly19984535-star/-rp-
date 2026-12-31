@@ -661,21 +661,30 @@ Game.Scheduler = (function () {
       : { mode: "private", target: here.length ? here[0].id : null };
   }
 
-  // 开下一场：队列里有就上场（一个事件一场），没有就是"自由场"
+  // 开下一场：固定队列里有就上场（一个事件一场）；队列空时尝试抽一个互动事件；都不行就是"自由场"
   function nextScene(s) {
     s.active = [];
     freshScene(s);
     defaultChat(s);
-    if (!s.queue.length) return null;
-    var ev = byId(s.queue.shift());
-    if (!ev) return nextScene(s);
-    activate(s, ev);
-    return ev;
+    while (s.queue.length) {
+      var ev = byId(s.queue.shift());
+      if (ev) {
+        activate(s, ev);
+        return ev;
+      }
+    }
+    if (Game.InteractionEvents && !s.activeInteraction) {
+      var draw = Game.InteractionEvents.drawForScene(s, { turn: (s.actionState && s.actionState.turn) || 0 });
+      if (draw && draw.ok && draw.event) return draw.event;
+    }
+    return null;
   }
 
   // 在当前地点开场：算一次队列，然后开第一场
   function startSceneAtPlace(s) {
+    if (s.activeInteraction && Game.InteractionEvents) Game.InteractionEvents.end(s, "scene_changed");
     s.active = [];
+    s.queue = [];
     freshScene(s);
     defaultChat(s);
 
@@ -768,6 +777,7 @@ Game.Scheduler = (function () {
   function travel(s, placeId) {
     if (s.active.length) return { ok: false, reason: "这一场还没结束，先点「结束本场」" };
     if (s.queue.length) return { ok: false, reason: "本时段还排着 " + s.queue.length + " 场，先演完再走" };
+    if (s.activeInteraction) return { ok: false, reason: "互动事件还没结束，先聊完或点「结束本场」" };
     if (s.actionUsed) return { ok: false, reason: "这个时段已经行动过了" };
     if (placeId === s.place) return { ok: false, reason: "你已经在这里了" };
 
@@ -799,10 +809,15 @@ Game.Scheduler = (function () {
     var statsBefore = Object.assign({}, s.playerStats);
     var charStatsBefore = copyCharStats(s.charStats);
     var settled = settleActive(s);
+    var interactionEnded = null;
+    if (s.activeInteraction && Game.InteractionEvents) {
+      interactionEnded = Game.InteractionEvents.end(s, "scene_end");
+    }
 
     s.lastSettle = {
       at: "第" + meta.day + "天" + meta.slotName + " · " + meta.placeName,
       event: evNow ? evNow.id : null,
+      interaction: interactionEnded,
       items: settled,
       stats: diffStats(statsBefore, s.playerStats),
       charStats: diffCharStats(charStatsBefore, s.charStats),
@@ -810,6 +825,7 @@ Game.Scheduler = (function () {
     };
 
     // 下一场：队列里还有就接着演；演完就推进时段（duration 会连跳两格）
+    // 互动事件结束/手工结束本场后直接进入下一时段；互动事件自然结束后不自动续抽，剩下一轮是自由场。
     var next = null, advanced = null;
     if (s.queue.length) {
       next = nextScene(s);
@@ -821,6 +837,7 @@ Game.Scheduler = (function () {
     return {
       ok: true,
       settled: settled,
+      interactionEnded: interactionEnded,
       lastSettle: s.lastSettle,
       next: next ? { id: next.id, title: evTitle(next) } : null,
       advanced: advanced
@@ -877,17 +894,29 @@ Game.Scheduler = (function () {
     if (mode === "private" && !witnesses.length) witnesses = [present[0].id];
 
     s.scene.turns += 1;
-    // 动作系统：每次玩家发言回合 +1；本轮候选只使用上一轮已保存的玩家信号
+    // 动作/互动事件轮次：每次玩家发言回合 +1（多个 NPC 同一轮只算一轮）
     var actionTurn = 0;
     if (Game.Actions) {
       var as = Game.Actions.getState(s);
       as.turn = Math.max(0, Number(as.turn) || 0) + 1;
       actionTurn = as.turn;
     }
+    var sceneTurnNow = s.scene.turns;
+    var atAbsNow = (Game.State && Game.State.absSlot) ? Game.State.absSlot(s) : 0;
+
     s.scene.said += text + "\n";
     var playerRec = Game.Memory.append(s, {
       kind: "say", speaker: "player", text: text, witnesses: witnesses
     });
+
+    // 玩家原话里的明确拒绝/暂停/离开/少量正向信号：先写规则信号，再决定本轮模式
+    var ruleSignals = [];
+    if (Game.Actions && Game.Actions.addRuleSignals) {
+      ruleSignals = Game.Actions.addRuleSignals(s, witnesses, text, actionTurn, {
+        atAbs: atAbsNow, sceneTurn: sceneTurnNow
+      });
+    }
+
     // 玩家消息一落账就立刻存盘并通知界面刷新，不等模型返回
     Game.State.save();
     if (onProgress) onProgress({ type: "player", record: playerRec });
@@ -900,17 +929,71 @@ Game.Scheduler = (function () {
       return { ok: true, spoke: 0 };
     }
 
+    // 固定事件优先；只有没有固定 active/queue 且存在互动事件时，本轮才走互动调度
+    if (ev && s.activeInteraction && Game.InteractionEvents) {
+      Game.InteractionEvents.end(s, "scene_changed");
+    }
+    var interactionDecision = null;
+    var decisionRef = null;
+    var turnCtx = {
+      turn: actionTurn,
+      sceneTurn: sceneTurnNow,
+      fixedEventId: ev ? ev.id : null,
+      action: null,
+      actionCharId: null,
+      interactionDecision: null,
+      primarySpeakerId: speakers[0] ? speakers[0].id : null
+    };
+    var beforeInteraction = null;
+    var beforeLastTurn = null;
+    if (!ev && !s.queue.length && s.activeInteraction && Game.InteractionEvents) {
+      var ist = Game.InteractionEvents.ensureState(s);
+      beforeInteraction = s.activeInteraction ? JSON.parse(JSON.stringify(s.activeInteraction)) : null;
+      beforeLastTurn = ist.lastTurn ? JSON.parse(JSON.stringify(ist.lastTurn)) : null;
+      interactionDecision = Game.InteractionEvents.beginTurn(s, {
+        turn: actionTurn,
+        sceneTurn: sceneTurnNow,
+        actionCharId: speakers[0] ? speakers[0].id : null,
+        playerSignals: ruleSignals
+      });
+      if (interactionDecision && interactionDecision.hasInteraction) {
+        decisionRef = {
+          hasInteraction: true,
+          decisionId: interactionDecision.decisionId,
+          eventId: interactionDecision.eventId,
+          eventTitle: interactionDecision.eventTitle,
+          interactionTurnCount: interactionDecision.interactionTurnCount,
+          attemptedTurnCount: interactionDecision.interactionTurnCount,
+          turn: interactionDecision.turn,
+          sceneTurn: interactionDecision.sceneTurn,
+          mode: interactionDecision.mode,
+          ended: false
+        };
+        turnCtx.interactionDecision = decisionRef;
+        turnCtx.action = interactionDecision.action || null;
+        turnCtx.actionCharId = interactionDecision.actionCharId || null;
+      }
+    }
+
     var spoke = 0;
     var turns = [];
     for (var i = 0; i < speakers.length; i++) {
       var char = speakers[i];
+      var isPrimary = i === 0;
       // 长期记忆超过 12 条时先把旧的压缩成摘要（按这个角色单独压，原始记录不删）
       await Game.Memory.ensureDigest(s, char.id);
-      // 每个实际回话的角色独立算候选（关系/性格/历史/信号都按角色隔离，不跨角色复用）
-      var actionCtx = Game.Actions
-        ? { candidates: Game.Actions.candidatesFor(s, char.id, { turn: actionTurn }), turn: actionTurn }
-        : null;
-      var req = Game.Model.buildRequest(s, char, ev, text, actionCtx);
+      var speakerCtx = {
+        turn: turnCtx.turn,
+        sceneTurn: turnCtx.sceneTurn,
+        fixedEventId: turnCtx.fixedEventId,
+        action: (isPrimary && turnCtx.action) ? turnCtx.action : null,
+        actionCharId: (isPrimary && turnCtx.action) ? (turnCtx.action.charId || null) : null,
+        interactionDecision: decisionRef,
+        primarySpeakerId: turnCtx.primarySpeakerId
+      };
+      var req = Game.Model.buildRequest(s, char, ev, text, speakerCtx);
+      req.actionTurn = actionTurn;
+      req.turnContext = speakerCtx;
       // 受众（witnesses）由业务层在这里确定并随请求上下文保留；重试/生成都不得重新推导
       req.witnesses = witnesses.slice();
       if (onProgress) onProgress({ type: "start", char: char });
@@ -919,21 +1002,34 @@ Game.Scheduler = (function () {
       });
 
       if (!res.ok) {
+        // 本轮还没有任何 AI 回复成功落库：把互动事件轮次/最后决策恢复到本轮开始前，
+        // 重试同一请求时仍使用同一个 decisionId / action，不重抽也不错误推进事件。
+        if (spoke === 0 && beforeInteraction && s.activeInteraction) {
+          s.activeInteraction = beforeInteraction;
+          if (Game.InteractionEvents && Game.InteractionEvents.ensureState) {
+            var stRestore = Game.InteractionEvents.ensureState(s);
+            stRestore.lastTurn = beforeLastTurn;
+          }
+          if (interactionDecision) interactionDecision.interactionTurnCount = beforeInteraction.turnCount;
+          if (decisionRef) decisionRef.interactionTurnCount = beforeInteraction.turnCount;
+        }
         Game.State.save();
         return { ok: false, error: res.error, errorCode: res.code || null, req: req, witnesses: witnesses.slice(), spoke: spoke, turns: turns };
       }
 
       var added = Game.Memory.appendWorldReply(s, char.id, res.text, {
-        witnesses: witnesses, chatId: "scene", eventId: ev ? ev.id : null,
+        witnesses: witnesses, chatId: "scene", eventId: ev ? ev.id : (s.activeInteraction ? s.activeInteraction.eventId : null),
         thinking: (res.entry && res.entry.response) ? res.entry.response.reasoning : ""
       });
       var rec = added.visible || added.inner;
-      // 元数据在正文落库后统一校验/记录；只改 actionState，不改 witnesses、文案或时间
+      // 元数据在正文落库后统一校验/记录；只写玩家信号 + 幂等记录 JS 已选动作，不改 witnesses、文案或时间
       var metaResult = null;
       if (Game.Actions) {
         metaResult = Game.Actions.applyMeta(s, char.id, added.parsed ? added.parsed.meta : null, req, {
           replySeq: rec ? rec.seq : null,
-          turn: actionTurn
+          turn: actionTurn,
+          atAbs: atAbsNow,
+          sceneTurn: sceneTurnNow
         });
       }
       turns.push({
@@ -948,8 +1044,20 @@ Game.Scheduler = (function () {
       if (onProgress) onProgress({ type: "char", char: char, record: rec });
     }
 
+    // 整轮所有发言成功后再推进/结束互动事件；afterTurn 按 decisionId 幂等，同轮只记一次
+    var interactionAfter = null;
+    if (interactionDecision && interactionDecision.hasInteraction && Game.InteractionEvents) {
+      interactionAfter = Game.InteractionEvents.afterTurn(s, interactionDecision, { turn: actionTurn });
+      if (interactionAfter && decisionRef) decisionRef.ended = true;
+    }
+
     Game.State.save();
-    return { ok: true, spoke: spoke, turns: turns, speakers: speakers.map(function (c) { return c.name; }) };
+    return {
+      ok: true, spoke: spoke, turns: turns,
+      speakers: speakers.map(function (c) { return c.name; }),
+      interactionDecision: interactionDecision,
+      interactionAfter: interactionAfter
+    };
   }
 
   /* ---------- 场景指令（界面、调试、请求共用这一份） ---------- */

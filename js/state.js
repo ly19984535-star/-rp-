@@ -16,6 +16,10 @@
  *   chatSeq           聊天 id 的递增计数（c1、c2…）
  *   tasks[]           任务（邀约状态机做底座，见 js/tasks.js）；旧档的 invites/inviteOutcome 会迁移进来
  *   taskSeq           任务 id 的递增计数
+ * 存档 v6：
+ *   activeInteraction 当前互动事件最小运行态（只存事件 id/轮数/模式/最后决策等，不预排 response/action 序列）
+ *   interactionState  互动事件历史 recent / 最近一次抽取 lastDraw / 最近结束 lastEnded / 上一轮 lastTurn
+ *   actionState 扩展    lastSelection（每个 NPC 最近一次动作池评估/抽取快照，仅调试用）
  */
 window.Game = window.Game || {};
 
@@ -23,7 +27,7 @@ Game.State = (function () {
   "use strict";
 
   var SAVE_KEY_LEGACY = "textgame.save.v1";
-  var SAVE_VERSION = 5;
+  var SAVE_VERSION = 6;
   var CARD_FIELD_LIMITS = {
     description: 8000, personality: 4000, scenario: 4000, first_mes: 4000,
     mes_example: 8000, system_prompt: 4000, post_history_instructions: 4000,
@@ -114,7 +118,9 @@ Game.State = (function () {
       taskSeq: 0,      // 任务 id 递增计数
       calls: [],       // 每次模型调用的完整记录（最多 MAX_CALLS 条）
       memoryDigest: {},// 按角色压缩的长期记忆 { charId: { blocks: [...] } }
-      actionState: { turn: 0, recent: [], playerSignals: {}, lastMeta: {} }, // 动作系统最小持久化（随重开清空）
+      actionState: { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} }, // 动作系统最小持久化（随重开清空）
+      activeInteraction: null, // 当前互动事件最小运行态；固定事件/任务用 active/queue，互不混用
+      interactionState: { recent: [], lastDraw: null, lastEnded: null, lastTurn: null }, // 互动事件历史 / 最近抽取 / 上一轮
       seq: 0,
       seed: (Math.floor(Math.random() * 1000000) + 1), // 随机种子：同一个存档不变，新开一局换一个
       settings: {
@@ -391,8 +397,9 @@ Game.State = (function () {
     delete p.inviteOutcome;
     delete p.issued;
     if (p.settings) delete p.settings.phoneMaxReplies;
-    // 动作系统状态：旧档补空、坏字段裁剪（不升级存档版本）
+    // 动作系统 / 互动事件状态：旧档补空、坏字段裁剪
     if (window.Game && Game.Actions && Game.Actions.normalizeState) Game.Actions.normalizeState(p);
+    if (window.Game && Game.InteractionEvents && Game.InteractionEvents.normalizeState) Game.InteractionEvents.normalizeState(p);
     // 本场摘要已停用：旧存档里可能残留草稿，直接清掉，不再弹窗也不参与剧情
     delete p.summaryDraft;
     return p;
@@ -559,7 +566,7 @@ Game.State = (function () {
     if (oldVersion === 1) {
       parsed = migrateFromV1(parsed);
       loadInfo.migratedFromV1 = true;
-    } else if (oldVersion !== SAVE_VERSION && oldVersion !== 2 && oldVersion !== 3 && oldVersion !== 4) {
+    } else if (oldVersion !== SAVE_VERSION && oldVersion !== 2 && oldVersion !== 3 && oldVersion !== 4 && oldVersion !== 5) {
       var backedVer = false;
       try { backedVer = await Game.Store.writeRecovery(raw); } catch (e3) { backedVer = false; }
       state = fresh();
@@ -1063,8 +1070,8 @@ Game.State = (function () {
   }
 
   function importObject(obj) {
-    if (!obj || (obj.version !== 1 && obj.version !== 2 && obj.version !== 3 && obj.version !== 4 && obj.version !== SAVE_VERSION)) {
-      throw new Error("存档格式不对：需要 version 1 / 2 / 3 / 4 / " + SAVE_VERSION);
+    if (!obj || (obj.version !== 1 && obj.version !== 2 && obj.version !== 3 && obj.version !== 4 && obj.version !== 5 && obj.version !== SAVE_VERSION)) {
+      throw new Error("存档格式不对：需要 version 1 / 2 / 3 / 4 / 5 / " + SAVE_VERSION);
     }
     if (obj.version === 1) obj = migrateFromV1(obj);
     obj = normalize(obj);

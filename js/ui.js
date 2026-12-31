@@ -447,7 +447,7 @@ Game.UI = (function () {
   }
 
   function mapSVG(s) {
-    var locked = Game.Scheduler.sceneLocked(s) || busy;
+    var locked = Game.Scheduler.sceneLocked(s) || !!s.activeInteraction || busy;
     var pts = {
       company: { x: 78, y: 58, label: "公司" },
       cafe: { x: 205, y: 82, label: "咖啡店" },
@@ -496,6 +496,7 @@ Game.UI = (function () {
     var locked = Game.Scheduler.sceneLocked(s);
     var note;
     if (locked) note = "这一场还没结束，不能换地点";
+    else if (s.activeInteraction) note = "当前互动还没结束，聊完或点「结束本场」再换地点";
     else if (s.actionUsed) note = "本时段已经行动过了，点「结束本场」把这个时段过掉";
     else note = "点地图上的地点前往（每移动一次算本时段行动）";
     els.mapNote.textContent = note;
@@ -1060,11 +1061,26 @@ Game.UI = (function () {
         });
         var rec = added.visible || added.inner;
         var metaResult = null;
+        var retryTurn = lastReq.actionTurn != null ? lastReq.actionTurn : (Game.Actions ? Game.Actions.getState(s).turn : 0);
         if (Game.Actions) {
           metaResult = Game.Actions.applyMeta(s, lastReq.to, added.parsed ? added.parsed.meta : null, lastReq, {
             replySeq: rec ? rec.seq : null,
-            turn: lastReq.actionTurn != null ? lastReq.actionTurn : Game.Actions.getState(s).turn
+            turn: retryTurn,
+            sceneTurn: lastReq.turnContext ? lastReq.turnContext.sceneTurn : ((s.scene && s.scene.turns) || 0)
           });
+        }
+        // 重试成功：用请求里保存的同一轮 decisionId 推进互动事件（幂等；不重抽动作、不重复入账）
+        var retryCtx = lastReq.turnContext || {};
+        if (Game.InteractionEvents && retryCtx.interactionDecision && retryCtx.interactionDecision.hasInteraction) {
+          var retryDecision = retryCtx.interactionDecision;
+          // 失败时调度器把事件轮次回滚到了本轮开始前；重试成功要把这同一轮补回来，仍用原 decisionId（不重抽、不重复）
+          if (s.activeInteraction && retryDecision.attemptedTurnCount != null) {
+            if (s.activeInteraction.turnCount < retryDecision.attemptedTurnCount) {
+              s.activeInteraction.turnCount = retryDecision.attemptedTurnCount;
+            }
+            retryDecision.interactionTurnCount = retryDecision.attemptedTurnCount;
+          }
+          Game.InteractionEvents.afterTurn(s, retryDecision, { turn: retryTurn });
         }
         lastTurn = {
           req: lastReq, seq: rec ? rec.seq : null,
@@ -1108,14 +1124,20 @@ Game.UI = (function () {
           (res.entry && res.entry.response) ? res.entry.response.reasoning : "");
         if (!r2.ok) showError(r2.reason || "替换失败");
         else {
-          // 重新生成：按同一 replySeq 替换旧动作/旧信号，再按新元数据重建，不能重复结算
+          // 重新生成：按同一 replySeq 替换旧玩家信号；动作复用请求里保存的同一轮已选动作，幂等不重复入账
           if (Game.Actions && lastTurn.req) {
+            var regenTurn = lastTurn.req.actionTurn != null ? lastTurn.req.actionTurn : Game.Actions.getState(s).turn;
             var metaResult = Game.Actions.applyMeta(s, lastTurn.speaker, r2.parsed ? r2.parsed.meta : null, lastTurn.req, {
               replySeq: seq,
               replace: true,
-              turn: lastTurn.req.actionTurn != null ? lastTurn.req.actionTurn : Game.Actions.getState(s).turn
+              turn: regenTurn,
+              sceneTurn: lastTurn.req.turnContext ? lastTurn.req.turnContext.sceneTurn : ((s.scene && s.scene.turns) || 0)
             });
             lastTurn.metaResult = metaResult;
+            var regenCtx = lastTurn.req.turnContext || {};
+            if (Game.InteractionEvents && regenCtx.interactionDecision && regenCtx.interactionDecision.hasInteraction) {
+              Game.InteractionEvents.afterTurn(s, regenCtx.interactionDecision, { turn: regenTurn });
+            }
             Game.State.save();
           }
           hideError();
