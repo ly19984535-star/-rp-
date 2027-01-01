@@ -905,42 +905,48 @@ Game.UI = (function () {
     return r;
   }
 
-  async function autoStartInitialPerformanceIfReady(s) {
-    if (!Game.StoryDirector || !Game.PerformanceRunner || !Game.StoryEngine) return { ok: true, skipped: true };
-    var insp = Game.StoryDirector.inspect(s);
-    if (!insp.ok || !insp.storyActive || !insp.story || insp.story.nodeType !== "performance") {
-      return { ok: true, skipped: true };
+  /* 阶段 E0：自动开演的唯一 UI 入口（薄封装）。
+   * 是否可开演、幂等/并发锁、连续节点衔接全部由 PerformanceRunner.ensureInitialTurn() 判断；
+   * UI 只负责：启动后立即呈现 requesting 状态、错误/保存失败提示、旧节点气泡与刷新。 */
+  function ensureInitialStoryPerformance(s) {
+    s = s || (Game.State && Game.State.get ? Game.State.get() : null);
+    if (!s || !Game.PerformanceRunner || typeof Game.PerformanceRunner.ensureInitialTurn !== "function") {
+      return Promise.resolve({ ok: true, skipped: true, reason: "NO_RUNNER" });
     }
-    var run = Game.StoryEngine.getActive(s);
-    var perf = run && run.performance && typeof run.performance === "object" ? run.performance : null;
-    if (!perf || perf.status !== "ready" || Number(perf.turnCount || 0) > 0 || perf.pending) return { ok: true, skipped: true };
-    if (perf.pendingInteraction && perf.pendingInteraction.resolved !== true) return { ok: true, skipped: true };
-    var pr = Game.StoryDirector.planTurn(s, { source: "story_enter" });
-    if (!pr || !pr.ok) {
-      toast((pr && pr.message) || "无法开始剧情演绎");
-      return pr || { ok: false, message: "无法开始剧情演绎" };
-    }
-    if (pr.kind !== "story_performance") return { ok: true, skipped: true };
-    var res;
+    var pending;
     try {
-      res = await Game.PerformanceRunner.run(pr.plan);
+      pending = Game.PerformanceRunner.ensureInitialTurn(s);
     } catch (e) {
-      res = { ok: false, code: "RUN_FAILED", message: (e && e.message) || String(e) };
+      pending = Promise.resolve({ ok: false, code: "RUN_FAILED", message: (e && e.message) || String(e) });
     }
-    if (!res || !res.ok) toast("剧情演绎失败：" + ((res && (res.message || res.code)) || "未知错误"));
-    else if (res.saved === false) toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
-    // 演绎推进到旧节点（text/media/choice/input/end）时，立即补发该节点卡片气泡并纳入保存
-    ensureStoryBubbleAfterNode(s);
-    return res;
+    // ensureInitialTurn 在遇到第一个 await 前已同步写入 requesting/pending 与 initialStart；
+    // 这里立刻渲染一次，让输入框/发送按钮在请求期间保持禁用，同时保留已有聊天记录。
+    try { render(); scrollBottom(); } catch (eRender) { /* UI 尚未初始化时由调用方稍后刷新 */ }
+    return Promise.resolve(pending).then(function (res) {
+      if (res && res.ok === false) {
+        toast("剧情演绎失败：" + ((res.message || res.code) || "未知错误"));
+      } else if (res && res.ok && res.runRes && res.runRes.saved === false) {
+        toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+      }
+      ensureStoryBubbleAfterNode(s);
+      render();
+      scrollBottom();
+      return res;
+    }, function (e) {
+      var out = { ok: false, code: "RUN_FAILED", message: (e && e.message) || String(e) };
+      toast("剧情演绎失败：" + out.message);
+      ensureStoryBubbleAfterNode(s);
+      render();
+      scrollBottom();
+      return out;
+    });
   }
 
   function onStoryStarted() {
     var s = Game.State.get();
     channel = "world";
-    if (Game.StoryDirector && typeof Game.StoryDirector.ensureStoryBubble === "function") {
-      try { Game.StoryDirector.ensureStoryBubble(s); } catch (e) { /* 忽略 */ }
-    }
-    var pending = autoStartInitialPerformanceIfReady(s);
+    ensureStoryBubbleAfterNode(s);
+    var pending = ensureInitialStoryPerformance(s);
     render();
     scrollBottom();
     if (pending && typeof pending.then === "function") {
@@ -971,21 +977,17 @@ Game.UI = (function () {
       return res;
     }
     // 旧节点操作/交互提交已同步成功：先刷新界面，使旧气泡只读、新卡片或新演绎消息显示；
-    // 若因交互推进到旧节点，补发该节点卡片气泡（幂等）。
+    // 随后交给统一入口判断是否需要（继续）自动开演；旧节点气泡补发保持幂等。
     ensureStoryBubbleAfterNode(s);
     render();
     scrollBottom();
-    var insp = Game.StoryDirector && Game.StoryDirector.inspect ? Game.StoryDirector.inspect(s) : null;
-    if (insp && insp.storyActive && insp.story && insp.story.nodeType === "performance") {
-      var run = Game.StoryEngine.getActive(s);
-      var perf = run && run.performance;
-      if (perf && perf.status === "ready" && Number(perf.turnCount || 0) === 0 && !perf.pending) {
-        return autoStartInitialPerformanceIfReady(s).then(function (r) {
-          render();
-          scrollBottom();
-          return r && r.ok === false ? r : (res);
-        });
-      }
+    var pending = ensureInitialStoryPerformance(s);
+    if (pending && typeof pending.then === "function") {
+      return pending.then(function (r) {
+        render();
+        scrollBottom();
+        return r && r.ok === false ? r : res;
+      });
     }
     return res;
   }
@@ -1302,10 +1304,13 @@ Game.UI = (function () {
           var retryRes = await Game.PerformanceRunner.retry(sNow);
           if (!retryRes || !retryRes.ok) {
             toast("重试失败：" + ((retryRes && (retryRes.message || retryRes.code)) || "未知错误"));
-          } else if (retryRes.saved === false) {
-            toast("演绎已提交，但写入存档失败；请稍后在设置/存档提示里重试保存");
+            ensureStoryBubbleAfterNode(sNow);
+          } else {
+            if (retryRes.saved === false) {
+              toast("演绎已提交，但写入存档失败；请稍后在设置/存档提示里重试保存");
+            }
+            await ensureInitialStoryPerformance(sNow);
           }
-          ensureStoryBubbleAfterNode(sNow);
         } catch (e2) {
           toast("重试出错：" + ((e2 && e2.message) || e2));
         }
@@ -1341,10 +1346,13 @@ Game.UI = (function () {
         var runRes = tx && tx.runRes ? tx.runRes : { ok: false, code: "RUN_FAILED", message: "演绎没有返回结果" };
         if (!runRes || !runRes.ok) {
           toast("剧情演绎失败：" + ((runRes && (runRes.message || runRes.code)) || "未知错误"));
-        } else if (runRes.saved === false) {
-          toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+          ensureStoryBubbleAfterNode(sNow);
+        } else {
+          if (runRes.saved === false) {
+            toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+          }
+          await ensureInitialStoryPerformance(sNow);
         }
-        ensureStoryBubbleAfterNode(sNow);
         busy = false;
         render();
         scrollBottom();
@@ -2939,6 +2947,7 @@ Game.UI = (function () {
     render: render,
     refreshAll: refreshAll,
     onStoryStarted: onStoryStarted,
+    ensureInitialStoryPerformance: ensureInitialStoryPerformance,
     beginStoryPerformanceInput: beginStoryPerformanceInput,
     runStoryPerformanceInput: runStoryPerformanceInput,
     toast: toast,

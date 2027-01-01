@@ -2092,6 +2092,400 @@ async function main() {
       b22ok.turn === b22ok.turnBefore + 1 && b22ok.hasRejection === true && b22ok.reqHasPlayerText === true && exceptions.length === 0,
       JSON.stringify(b22ok) + " | exceptions=" + exceptions.join(" | "));
 
+    /* ---------- E0-B 启动自动开演与恢复顺序（B23 / B26） ---------- */
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `(function(){
+      if (location.search.indexOf("e0=1") < 0) return;
+      window.__e0Fetch = { calls: 0, lastBody: "", held: false, urls: [] };
+      var origFetch = window.fetch ? window.fetch.bind(window) : null;
+      window.fetch = function(input, init){
+        var url = typeof input === "string" ? input : ((input && input.url) || "");
+        if (url.indexOf("/chat/completions") < 0) return origFetch ? origFetch(input, init) : Promise.reject(new Error("no fetch"));
+        window.__e0Fetch.calls += 1;
+        window.__e0Fetch.lastBody = init && init.body ? String(init.body) : "";
+        window.__e0Fetch.urls.push(url);
+        var hold = localStorage.getItem("__e0_hold") === "1";
+        var reply = localStorage.getItem("__e0_reply") || "";
+        function respond(){
+          var raw = JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] });
+          return Promise.resolve({
+            ok: true, status: 200,
+            headers: { get: function(){ return "application/json"; } },
+            text: function(){ return Promise.resolve(raw); },
+            json: function(){ return Promise.resolve(JSON.parse(raw)); }
+          });
+        }
+        if (hold) {
+          window.__e0Fetch.held = true;
+          return new Promise(function(resolve){
+            window.__e0ReleaseFetch = function(){ window.__e0Fetch.held = false; resolve(respond()); };
+          });
+        }
+        return respond();
+      };
+      window.__e0Order = [];
+      var _game = null;
+      function wrapMethod(obj, name, label){
+        if (!obj || typeof obj[name] !== "function" || obj[name].__e0Wrapped) return;
+        var orig = obj[name];
+        var wrapped = function(){ window.__e0Order.push(label); return orig.apply(this, arguments); };
+        wrapped.__e0Wrapped = true;
+        try { obj[name] = wrapped; } catch (e) {}
+      }
+      function hookModule(name, mod){
+        if (!mod) return;
+        if (name === "PerformanceRunner") {
+          wrapMethod(mod, "recover", "PerformanceRunner.recover");
+          wrapMethod(mod, "run", "PerformanceRunner.run");
+          wrapMethod(mod, "ensureInitialTurn", "PerformanceRunner.ensureInitialTurn");
+        } else if (name === "StoryDirector") {
+          wrapMethod(mod, "recoverSuspension", "StoryDirector.recoverSuspension");
+        } else if (name === "Scheduler") {
+          wrapMethod(mod, "boot", "Scheduler.boot");
+          wrapMethod(mod, "startSlot", "Scheduler.startSlot");
+          wrapMethod(mod, "startSceneAtPlace", "Scheduler.startSceneAtPlace");
+        } else if (name === "UI") {
+          wrapMethod(mod, "init", "UI.init");
+          wrapMethod(mod, "ensureInitialStoryPerformance", "UI.ensureInitialStoryPerformance");
+        }
+      }
+      function installGame(g){
+        if (!g || g.__e0Hooked) return;
+        try { Object.defineProperty(g, "__e0Hooked", { value: true, configurable: true }); } catch (e) {}
+        ["PerformanceRunner", "StoryDirector", "Scheduler", "UI"].forEach(function(name){
+          var current = g[name];
+          try {
+            Object.defineProperty(g, name, {
+              configurable: true, enumerable: true,
+              get: function(){ return current; },
+              set: function(v){ current = v; hookModule(name, v); }
+            });
+          } catch (e) {}
+          if (current) hookModule(name, current);
+        });
+      }
+      Object.defineProperty(window, "Game", {
+        configurable: true,
+        get: function(){ return _game; },
+        set: function(v){ _game = v; installGame(v); }
+      });
+    })();` });
+
+    const e0ReplyObj = (status, text) => JSON.stringify({
+      schemaVersion: 1,
+      messages: [
+        { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: text }] },
+        { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸点了点头。" }] }
+      ],
+      turnStatus: status || "awaiting_player"
+    });
+
+    /* ---------- B23 启动自动开演、请求中首帧与刷新幂等 ---------- */
+    const b23prep = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+      s.log = [{ seq: 1, day: 2, slot: 2, place: "cafe", kind: "say", speaker: "player", text: "刷新前已有的一句。", witnesses: ["colleague"], at: 1 }];
+      s.seq = 1; s.story = { active: null, history: [] };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.activeInteraction = null;
+      s.settings = { mock: false, endpoint: "http://fake.local/v1", model: "fake-model", apiKey: "sk-test", maxTokens: 600, stream: false };
+      var imp = await Game.StoryEngine.importPack(${JSON.stringify(perfPackForBrowser)}, { replaceExisting: true });
+      var st = Game.StoryEngine.start(s, "browser.perf.demo", { force: true, override: true });
+      if (st.ok) {
+        var p = s.story.active.performance;
+        p.status = "ready"; p.turnCount = 0; p.pending = null; p.pendingInteraction = null;
+        p.initialStart = null; p.lastBatchId = null; p.spokenIds = []; p.closing = false; p.lastActionTurn = null; p.auxiliary = null;
+      }
+      localStorage.setItem("__e0_pre_log", JSON.stringify(s.log));
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({ impOk: imp.ok, impErrors: imp.errors, startOk: st.ok, node: s.story.active && s.story.active.nodeId, status: s.story.active && s.story.active.performance.status, turn: s.story.active && s.story.active.performance.turnCount, initialStart: s.story.active && s.story.active.performance.initialStart, logLen: s.log.length, seq: s.seq, runId: s.story.active && s.story.active.runId, visitSeq: s.story.active && s.story.active.visitSeq });
+    })()`));
+    ok("B23 准备真实存档：已有聊天记录 + 活动 performance 节点 ready/turnCount=0/initialStart=null",
+      b23prep.impOk === true && b23prep.startOk === true && b23prep.node === "perf.main" && b23prep.status === "ready" && b23prep.turn === 0 && b23prep.initialStart === null && b23prep.logLen === 1,
+      JSON.stringify(b23prep));
+
+    await evalJs(`(function(){
+      localStorage.setItem("__e0_hold", "1");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B23 首次自动开演。"))});
+      return true;
+    })()`);
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("!!window.__e0Fetch && window.__e0Fetch.calls === 1 && Game.State.get().story.active && Game.State.get().story.active.performance && Game.State.get().story.active.performance.status === 'requesting'", 9000, "B23 刷新后启动自动开演请求中");
+    const b23held = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var input = document.getElementById("say-input"); var btn = document.getElementById("btn-say");
+      var dialog = document.getElementById("dialog");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, held: window.__e0Fetch.held,
+        status: p.status, pendingStatus: p.pending && p.pending.status,
+        marker: p.initialStart, logLen: s.log.length,
+        playerLogs: s.log.filter(function(r){ return r.kind === "say" && r.speaker === "player"; }).length,
+        oldVisible: !!dialog && dialog.textContent.indexOf("刷新前已有的一句。") >= 0,
+        playerBubbles: document.querySelectorAll("#dialog .msg.player").length,
+        inputDisabled: !!(input && input.disabled), btnDisabled: !!(btn && btn.disabled)
+      });
+    })()`));
+    ok("B23 启动自动开演请求期间：首帧显示已有聊天记录、输入与发送禁用、不新增玩家消息，initialStart 已随 requesting 持久化",
+      b23held.calls === 1 && b23held.held === true && b23held.status === "requesting" && b23held.pendingStatus === "requesting" &&
+      !!b23held.marker && b23held.marker.runId === b23prep.runId && b23held.marker.nodeId === "perf.main" && b23held.marker.visitSeq === b23prep.visitSeq &&
+      b23held.logLen === b23prep.logLen && b23held.playerLogs === 1 && b23held.oldVisible === true &&
+      b23held.playerBubbles === 1 && b23held.inputDisabled === true && b23held.btnDisabled === true,
+      JSON.stringify(b23held));
+
+    await evalJs("(function(){ if (window.__e0ReleaseFetch) window.__e0ReleaseFetch(); return true; })()");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var n=document.querySelector('#dialog .msg.narrator'); return !!(p && p.status==='awaiting_player' && p.pending===null && s.log.length===" + (b23prep.logLen + 2) + " && n && n.textContent.indexOf('B23 首次自动开演。')>=0); })()", 9000, "B23 放行后仅生成一批演绎消息");
+    await sleep(300);
+    const b23done = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance; var input = document.getElementById("say-input");
+      var seqs = {}; var mids = {};
+      s.log.forEach(function(r){ if (r.seq != null) seqs[r.seq] = (seqs[r.seq] || 0) + 1; if (r.messageId) mids[r.messageId] = (mids[r.messageId] || 0) + 1; });
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, logLen: s.log.length, playerLogs: s.log.filter(function(r){ return r.kind === "say" && r.speaker === "player"; }).length,
+        marker: p.initialStart, status: p.status, pending: p.pending,
+        seqUnique: Object.keys(seqs).length === s.log.length && Object.keys(seqs).every(function(k){ return seqs[k] === 1; }),
+        midUnique: Object.keys(mids).every(function(k){ return mids[k] === 1; }),
+        domPlayers: document.querySelectorAll("#dialog .msg.player").length,
+        narratorOk: Array.prototype.some.call(document.querySelectorAll("#dialog .msg.narrator"), function(el){ return el.textContent.indexOf("B23 首次自动开演。") >= 0; }),
+        inputDisabled: !!(input && input.disabled), inputValue: input && input.value,
+        logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.kind || "") + ":" + String(r.speaker || ""); }).join("|"),
+        logText: JSON.stringify(s.log)
+      });
+    })()`));
+    ok("B23 放行后只生成一批演绎消息并落账：batchId/initialStart 正确，seq 与 messageId 不重复，玩家消息仍只有一条",
+      b23done.calls === 1 && b23done.logLen === b23prep.logLen + 2 && b23done.playerLogs === 1 && b23done.status === "awaiting_player" && b23done.pending === null &&
+      !!b23done.marker && b23done.marker.runId === b23prep.runId && b23done.marker.nodeId === "perf.main" &&
+      b23done.seqUnique === true && b23done.midUnique === true && b23done.domPlayers === 1 && b23done.narratorOk === true &&
+      b23done.inputDisabled === false && b23done.inputValue === "",
+      JSON.stringify(b23done));
+
+    // 刷新到 awaiting_player：不重复调用模型、不重复写日志
+    await evalJs(`(function(){ localStorage.setItem("__e0_hold", "0"); return true; })()`);
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("!!window.__e0Order && window.__e0Order.indexOf('PerformanceRunner.ensureInitialTurn') >= 0", 7000, "B23 awaiting_player 刷新启动完成");
+    await sleep(350);
+    const b23reload1 = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, logLen: s.log.length,
+        logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.kind || "") + ":" + String(r.speaker || ""); }).join("|"),
+        status: p.status, marker: p.initialStart,
+        domPlayers: document.querySelectorAll("#dialog .msg.player").length,
+        narratorCount: Array.prototype.filter.call(document.querySelectorAll("#dialog .msg.narrator"), function(el){ return el.textContent.indexOf("B23 首次自动开演。") >= 0; }).length
+      });
+    })()`));
+    ok("B23 刷新到 awaiting_player 不重复调用模型、不重复写日志或气泡",
+      b23reload1.calls === 0 && b23reload1.logLen === b23done.logLen && b23reload1.logSig === b23done.logSig &&
+      b23reload1.status === "awaiting_player" && JSON.stringify(b23reload1.marker) === JSON.stringify(b23done.marker) &&
+      b23reload1.domPlayers === 1 && b23reload1.narratorCount === 1,
+      JSON.stringify(b23reload1));
+
+    // 新 performance 访问实例（ready + turnCount=0 + initialStart=null）刷新后自动开演一次；再次刷新不重复
+    const b23fresh = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      var st = Game.StoryEngine.start(s, "browser.perf.demo", { force: true, override: true });
+      var p = s.story.active.performance;
+      localStorage.setItem("__e0_hold", "0");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B23 第二次自动开演。"))});
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({ ok: st.ok, status: p.status, turn: p.turnCount, init: p.initialStart, logLen: s.log.length, runId: s.story.active.runId, visitSeq: s.story.active.visitSeq });
+    })()`));
+    ok("B23 新 performance 节点准备：ready / turnCount=0 / initialStart=null",
+      b23fresh.ok === true && b23fresh.status === "ready" && b23fresh.turn === 0 && b23fresh.init === null, JSON.stringify(b23fresh));
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var n=document.querySelector('#dialog .msg.narrator'); return !!(window.__e0Fetch && window.__e0Fetch.calls===1 && p && p.status==='awaiting_player' && p.pending===null && s.log.length===" + (b23fresh.logLen + 2) + " && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){return el.textContent.indexOf('B23 第二次自动开演。')>=0;})); })()", 9000, "B23 新节点刷新自动开演一次");
+    await sleep(300);
+    const b23freshDone = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      return JSON.stringify({ calls: window.__e0Fetch.calls, logLen: s.log.length, status: p.status, marker: p.initialStart, runId: s.story.active.runId, visitSeq: s.story.active.visitSeq,
+        logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.kind || "") + ":" + String(r.speaker || ""); }).join("|"),
+        logText: JSON.stringify(s.log) });
+    })()`));
+    ok("B23 新 performance 节点刷新后自动开演且只调用一次模型，initialStart 绑定新访问实例",
+      b23freshDone.calls === 1 && b23freshDone.logLen === b23fresh.logLen + 2 && b23freshDone.status === "awaiting_player" &&
+      !!b23freshDone.marker && b23freshDone.marker.runId === b23fresh.runId && b23freshDone.marker.nodeId === "perf.main" && b23freshDone.marker.visitSeq === b23fresh.visitSeq,
+      JSON.stringify(b23freshDone));
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("!!window.__e0Order && window.__e0Order.indexOf('PerformanceRunner.ensureInitialTurn') >= 0", 7000, "B23 第二次刷新启动完成");
+    await sleep(350);
+    const b23freshReload = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      return JSON.stringify({ calls: window.__e0Fetch.calls, logLen: s.log.length,
+        logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.kind || "") + ":" + String(r.speaker || ""); }).join("|"),
+        status: p.status, marker: p.initialStart });
+    })()`));
+    ok("B23 再次刷新不重复自动开演：模型零调用、日志与 initialStart 不变",
+      b23freshReload.calls === 0 && b23freshReload.logLen === b23freshDone.logLen && b23freshReload.logSig === b23freshDone.logSig &&
+      b23freshReload.status === "awaiting_player" && JSON.stringify(b23freshReload.marker) === JSON.stringify(b23freshDone.marker),
+      JSON.stringify(b23freshReload));
+
+    /* ---------- B26 启动恢复顺序与固定事件 suspension ---------- */
+    const b26Pack = JSON.parse(JSON.stringify(perfPackForBrowser));
+    b26Pack.packId = "browser.e0.b26";
+    b26Pack.packName = "E0 B26 测试";
+    b26Pack.entryNodeId = "intro";
+    b26Pack.nodes.forEach(function(n){ if (n && n.type === "performance") { n.actionPolicy = { allow: false }; n.interactions = []; } });
+    b26Pack.nodes.unshift({ id: "intro", type: "text", title: "序章", body: "B26 序章卡片。", confirmLabel: "继续", nextNodeId: "perf.main" });
+
+    const b26bSetup = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+      s.story = { active: null, history: [] };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.activeInteraction = null;
+      s.settings = { mock: false, endpoint: "http://fake.local/v1", model: "fake-model", apiKey: "sk-test", maxTokens: 600, stream: false };
+      var imp = await Game.StoryEngine.importPack(${JSON.stringify(b26Pack)}, { replaceExisting: true });
+      var evId = GameData.events[0] && GameData.events[0].id;
+      s.active = [{ eventId: evId, turns: 1, said: "固定事件进行中。", startSeq: 0 }];
+      s.queue = [];
+      s.queueTrace = { day: 2, slot: 2, place: "cafe", trace: [], stop: null };
+      s.scene = { turns: 1, said: "固定事件场景", startSeq: 0 };
+      s.actionUsed = false; s.lastSettle = { day: 2, slotIndex: 2 };
+      var st = Game.StoryEngine.start(s, "browser.e0.b26", { force: true, override: true });
+      var run = Game.StoryEngine.getActive(s);
+      var cont = Game.StoryEngine.continueNode(s, { runId: run.runId, nodeId: run.nodeId, visitSeq: run.visitSeq });
+      var cardCount = s.log.filter(function(r){ return r.kind === "card" || r.messageType === "story-card"; }).length;
+      localStorage.setItem("__e0_hold", "1");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B26 自动开演。"))});
+      localStorage.setItem("__e0_caseB_cardCount", String(cardCount));
+      localStorage.setItem("__e0_caseB_logLen", String(s.log.length));
+      localStorage.setItem("__e0_caseB_oldMsgId", (s.log[0] && s.log[0].messageId) || "");
+      localStorage.setItem("__e0_caseB_sus", JSON.stringify(s.story.suspension));
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({
+        impOk: imp.ok, impErrors: imp.errors, startOk: st.ok, startCard: st.card && st.card.cardType, contOk: cont.ok, contCode: cont.code,
+        node: s.story.active && s.story.active.nodeId, runStatus: s.story.active && s.story.active.status,
+        perfStatus: s.story.active && s.story.active.performance && s.story.active.performance.status,
+        perfTurn: s.story.active && s.story.active.performance && s.story.active.performance.turnCount,
+        perfInit: s.story.active && s.story.active.performance && s.story.active.performance.initialStart,
+        hasSus: !!(s.story && s.story.suspension), susOwner: s.story && s.story.suspension && s.story.suspension.ownerRunId,
+        runId: s.story.active && s.story.active.runId, visitSeq: s.story.active && s.story.active.visitSeq,
+        logLen: s.log.length, cardCount: cardCount, oldMsgId: s.log[0] && s.log[0].messageId,
+        logKinds: s.log.map(function(r){ return r.kind; })
+      });
+    })()`));
+    ok("B26 存档B 准备：旧序章卡片 + 活动 performance + 所属固定事件 suspension",
+      b26bSetup.impOk === true && b26bSetup.startOk === true && b26bSetup.startCard === "text" && b26bSetup.contOk === true &&
+      b26bSetup.node === "perf.main" && b26bSetup.runStatus === "running" && b26bSetup.perfStatus === "ready" && b26bSetup.perfTurn === 0 && b26bSetup.perfInit === null &&
+      b26bSetup.hasSus === true && b26bSetup.susOwner === b26bSetup.runId && b26bSetup.cardCount === 1 && b26bSetup.logLen === 1,
+      JSON.stringify(b26bSetup));
+
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("!!window.__e0Fetch && window.__e0Fetch.calls === 1 && Game.State.get().story.active && Game.State.get().story.active.performance && Game.State.get().story.active.performance.status === 'requesting'", 9000, "B26 存档B 启动自动开演请求中");
+    const b26bHeld = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var cardLogs = s.log.filter(function(r){ return r.kind === "card" || r.messageType === "story-card"; }).length;
+      var oldId = localStorage.getItem("__e0_caseB_oldMsgId");
+      var oldIdLogs = s.log.filter(function(r){ return oldId && r.messageId === oldId; }).length;
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, held: window.__e0Fetch.held,
+        order: (window.__e0Order || []).slice(),
+        status: p.status, suspension: s.story.suspension,
+        cardLogs: cardLogs, expectedCardLogs: Number(localStorage.getItem("__e0_caseB_cardCount")),
+        oldIdLogs: oldIdLogs,
+        domCards: document.querySelectorAll("#dialog .msg.card").length,
+        inputDisabled: !!(document.getElementById("say-input") && document.getElementById("say-input").disabled)
+      });
+    })()`));
+    const b26bIdx = (label) => b26bHeld.order.indexOf(label);
+    ok("B26 存档B 启动调用顺序：recover → recoverSuspension → boot → UI.init → ensureInitialTurn，且自动开演前没有固定事件调度",
+      b26bIdx("PerformanceRunner.recover") >= 0 &&
+      b26bIdx("StoryDirector.recoverSuspension") > b26bIdx("PerformanceRunner.recover") &&
+      b26bIdx("Scheduler.boot") > b26bIdx("StoryDirector.recoverSuspension") &&
+      b26bIdx("UI.init") > b26bIdx("Scheduler.boot") &&
+      b26bIdx("PerformanceRunner.ensureInitialTurn") > b26bIdx("UI.init") &&
+      b26bIdx("Scheduler.startSlot") < 0 && b26bIdx("Scheduler.startSceneAtPlace") < 0,
+      JSON.stringify(b26bHeld.order));
+    ok("B26 存档B 活动剧情运行中：固定事件 suspension 原样保留，旧序章卡片日志与首帧 DOM 均只有一条",
+      JSON.stringify(b26bHeld.suspension) === await evalJs("localStorage.getItem('__e0_caseB_sus')") &&
+      b26bHeld.cardLogs === 1 && b26bHeld.expectedCardLogs === 1 && b26bHeld.oldIdLogs === 1 && b26bHeld.domCards === 1 &&
+      b26bHeld.status === "requesting" && b26bHeld.inputDisabled === true && b26bHeld.calls === 1,
+      JSON.stringify(b26bHeld));
+
+    await evalJs("(function(){ if (window.__e0ReleaseFetch) window.__e0ReleaseFetch(); return true; })()");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(p && p.status==='awaiting_player' && p.pending===null && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent.indexOf('B26 自动开演。')>=0; })); })()", 9000, "B26 存档B 自动开演完成");
+    await sleep(350);
+    const b26bDone = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var cardLogs = s.log.filter(function(r){ return r.kind === "card" || r.messageType === "story-card"; }).length;
+      var oldId = localStorage.getItem("__e0_caseB_oldMsgId");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, logLen: s.log.length,
+        status: p.status, marker: p.initialStart,
+        suspension: s.story.suspension,
+        cardLogs: cardLogs, oldIdLogs: s.log.filter(function(r){ return oldId && r.messageId === oldId; }).length,
+        domCards: document.querySelectorAll("#dialog .msg.card").length,
+        narratorOk: Array.prototype.some.call(document.querySelectorAll("#dialog .msg.narrator"), function(el){ return el.textContent.indexOf("B26 自动开演。") >= 0; })
+      });
+    })()`));
+    ok("B26 存档B 自动开演完成与最终 refreshAll 后：旧卡片日志数量仍为 1，无重复补发；suspension 保持，模型仅调用一次",
+      b26bDone.calls === 1 && b26bDone.status === "awaiting_player" && !!b26bDone.marker && b26bDone.marker.nodeId === "perf.main" &&
+      b26bDone.cardLogs === 1 && b26bDone.oldIdLogs === 1 && b26bDone.domCards === 1 && b26bDone.narratorOk === true &&
+      JSON.stringify(b26bDone.suspension) === await evalJs("localStorage.getItem('__e0_caseB_sus')") &&
+      b26bDone.logLen === b26bSetup.logLen + 2,
+      JSON.stringify(b26bDone));
+
+    // 存档A：已结束剧情 + 有效固定事件 suspension
+    const b26aSetup = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+      s.story = { active: null, history: [] };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.activeInteraction = null;
+      var evId = GameData.events[0] && GameData.events[0].id;
+      s.active = [{ eventId: evId, turns: 1, said: "固定事件进行中。", startSeq: 0 }];
+      s.queue = [{ eventId: evId }];
+      s.queueTrace = { day: 2, slot: 2, place: "cafe", trace: [{ id: evId, ok: true }], stop: null };
+      s.scene = { turns: 1, said: "固定事件场景", startSeq: 0 };
+      s.actionUsed = false; s.lastSettle = { day: 2, slotIndex: 2 };
+      var st = Game.StoryEngine.start(s, "browser.e0.b26", { force: true, override: true });
+      var run = Game.StoryEngine.getActive(s);
+      run.status = "ended"; run.endedAt = Date.now();
+      var cardCount = s.log.filter(function(r){ return r.kind === "card" || r.messageType === "story-card"; }).length;
+      localStorage.setItem("__e0_hold", "0");
+      localStorage.setItem("__e0_caseA_runtime", JSON.stringify(s.story.suspension.runtime));
+      localStorage.setItem("__e0_caseA_cardCount", String(cardCount));
+      localStorage.setItem("__e0_caseA_logLen", String(s.log.length));
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({
+        impOk: true, startOk: st.ok, runStatus: s.story.active.status, node: s.story.active.nodeId,
+        hasSus: !!s.story.suspension, cardCount: cardCount, logLen: s.log.length,
+        runtime: s.story.suspension.runtime
+      });
+    })()`));
+    ok("B26 存档A 准备：已结束剧情 + 有效固定事件 suspension + 旧卡片日志",
+      b26aSetup.startOk === true && b26aSetup.runStatus === "ended" && b26aSetup.hasSus === true && b26aSetup.cardCount === 1,
+      JSON.stringify(b26aSetup));
+
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("!!window.__e0Order && window.__e0Order.indexOf('PerformanceRunner.ensureInitialTurn') >= 0", 7000, "B26 存档A 启动完成");
+    await sleep(450);
+    const b26aDone = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var cardLogs = s.log.filter(function(r){ return r.kind === "card" || r.messageType === "story-card"; }).length;
+      var runtime = { active: s.active, queue: s.queue, queueTrace: s.queueTrace, scene: s.scene, actionUsed: !!s.actionUsed, lastSettle: s.lastSettle };
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, order: (window.__e0Order || []).slice(),
+        hasSus: !!(s.story && s.story.suspension),
+        runtime: runtime, expectedRuntime: localStorage.getItem("__e0_caseA_runtime"),
+        cardLogs: cardLogs, expectedCardLogs: Number(localStorage.getItem("__e0_caseA_cardCount")),
+        logLen: s.log.length, expectedLogLen: Number(localStorage.getItem("__e0_caseA_logLen")),
+        domCards: document.querySelectorAll("#dialog .msg.card").length,
+        runStatus: s.story.active && s.story.active.status
+      });
+    })()`));
+    const b26aIdx = (label) => b26aDone.order.indexOf(label);
+    ok("B26 存档A 无活动剧情：先恢复 suspension 再 boot，不启动新的固定事件、不产生剧情模型请求，工作态与 suspension.runtime 一致",
+      b26aDone.calls === 0 && b26aDone.hasSus === false &&
+      b26aIdx("PerformanceRunner.recover") >= 0 &&
+      b26aIdx("StoryDirector.recoverSuspension") > b26aIdx("PerformanceRunner.recover") &&
+      b26aIdx("Scheduler.boot") > b26aIdx("StoryDirector.recoverSuspension") &&
+      b26aIdx("UI.init") > b26aIdx("Scheduler.boot") &&
+      b26aIdx("PerformanceRunner.ensureInitialTurn") > b26aIdx("UI.init") &&
+      b26aIdx("Scheduler.startSlot") < 0 && b26aIdx("Scheduler.startSceneAtPlace") < 0 &&
+      JSON.stringify(b26aDone.runtime) === b26aDone.expectedRuntime &&
+      b26aDone.cardLogs === b26aDone.expectedCardLogs && b26aDone.domCards === b26aDone.expectedCardLogs &&
+      b26aDone.logLen === b26aDone.expectedLogLen + 1 && b26aDone.runStatus === "ended" && exceptions.length === 0,
+      JSON.stringify({ done: b26aDone, exceptions: exceptions }));
+
     console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
     cleanup();
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}

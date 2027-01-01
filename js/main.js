@@ -77,18 +77,48 @@
     console.warn("数据检查发现问题（调试面板里也能看到）：", problems);
   }
 
-  Game.Scheduler.boot(s);
-  Game.UI.init();
-  if (Game.StoryUI && Game.StoryUI.init) {
-    Game.StoryUI.init();
+  function recoverySnapshot(state) {
+    try {
+      return JSON.stringify({
+        story: state.story || null,
+        active: state.active || null,
+        queue: state.queue || null,
+        queueTrace: state.queueTrace == null ? null : state.queueTrace,
+        scene: state.scene || null,
+        actionUsed: !!state.actionUsed,
+        lastSettle: state.lastSettle == null ? null : state.lastSettle,
+        logLen: Array.isArray(state.log) ? state.log.length : 0
+      });
+    } catch (e) { return ""; }
   }
-  // 阶段 D：读档恢复 —— 旧节点缺卡片气泡则幂等补发一次；performance 节点从日志/pending 恢复，不自动重发请求。
-  // 不再调用 StoryUI.resume() 打开旧遮罩层，剧情卡片直接在聊天流中显示。
+  function saveRecoveredOnce() {
+    try { if (Game.State && typeof Game.State.save === "function") Game.State.save(); } catch (e) { /* 保存错误由 State 横幅提示 */ }
+  }
+
+  // E0：启动恢复严格按依赖顺序执行。先规范化/恢复演绎与固定事件 suspension，再启动调度器与界面。
   try {
-    if (Game.PerformanceRunner && typeof Game.PerformanceRunner.recover === "function") Game.PerformanceRunner.recover(s);
+    if (Game.PerformanceRunner && typeof Game.PerformanceRunner.recover === "function") {
+      var perfRec = Game.PerformanceRunner.recover(s);
+      if (perfRec && perfRec.changed) saveRecoveredOnce();
+    }
   } catch (e) {
     console.warn("恢复演绎批次状态失败：", e);
   }
+  try {
+    if (Game.StoryDirector && typeof Game.StoryDirector.recoverSuspension === "function") {
+      var susBefore = recoverySnapshot(s);
+      Game.StoryDirector.recoverSuspension(s);
+      var susAfter = recoverySnapshot(s);
+      if (susBefore !== susAfter) saveRecoveredOnce();
+    }
+  } catch (e) {
+    console.warn("恢复固定事件 suspension 失败：", e);
+  }
+
+  Game.Scheduler.boot(s);
+
+  // 阶段 D：读档恢复 —— 旧节点缺卡片气泡则幂等补发一次；performance 节点由统一入口自动开演，不自动重发失败请求。
+  // 不再调用 StoryUI.resume() 打开旧遮罩层，剧情卡片直接在聊天流中显示。
   try {
     if (Game.StoryDirector && typeof Game.StoryDirector.ensureStoryBubble === "function") {
       var bubble = Game.StoryDirector.ensureStoryBubble(s);
@@ -96,6 +126,18 @@
     }
   } catch (e) {
     console.warn("补发剧情卡片气泡失败：", e);
+  }
+
+  Game.UI.init();
+  if (Game.StoryUI && Game.StoryUI.init) {
+    Game.StoryUI.init();
+  }
+  try {
+    if (Game.UI && typeof Game.UI.ensureInitialStoryPerformance === "function") {
+      await Game.UI.ensureInitialStoryPerformance(s);
+    }
+  } catch (e) {
+    console.warn("启动自动开演失败：", e);
   }
   try {
     if (Game.UI && typeof Game.UI.refreshAll === "function") Game.UI.refreshAll();

@@ -577,12 +577,17 @@ Game.PerformanceRunner = (function () {
   function recover(s) {
     s = s || (Game.State && Game.State.get ? Game.State.get() : null);
     if (!s) return fail("NO_STATE", "没有可用的存档");
+    var before = "";
+    try { before = JSON.stringify(s.story || null); } catch (e0) { before = ""; }
     try { Game.StoryEngine.normalizeState(s); } catch (e) { /* keep */ }
+    var after = "";
+    try { after = JSON.stringify(s.story || null); } catch (e1) { after = ""; }
     var runObj = activeRun(s);
     var perf = perfOf(runObj);
     var pend = perf && perf.pending && isObj(perf.pending) ? clone(perf.pending) : null;
     return {
       ok: true,
+      changed: before !== after,
       status: perf ? str(perf.status) : "",
       pending: pend,
       needsRetry: !!(pend && pend.status === "failed"),
