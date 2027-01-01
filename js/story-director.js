@@ -172,18 +172,6 @@ Game.StoryDirector = (function () {
     if (!opts.force && suspensionOf(s)) {
       return fail("FIXED_EVENT_SUSPENDED", "仍有固定事件挂起快照，请先恢复固定事件");
     }
-    var transferredSuspension = false;
-    if (opts.force && opts.runId) {
-      var sus = suspensionOf(s);
-      var oldOwner = sus ? str(sus.ownerRunId) : "";
-      // 强制替换正在运行的专属剧情：旧剧情持有的固定事件快照必须转交新 runId，
-      // 否则新剧情结束时 resumeAfterStory 会因 OWNER_MISMATCH 无法恢复固定事件。
-      // StoryEngine.start 已备份 startSnap；若新剧情进入节点失败会整体回滚 ownerRunId。
-      if (sus && sus.invalid !== true && (!oldOwner || (run && oldOwner === str(run.runId)))) {
-        sus.ownerRunId = str(opts.runId);
-        transferredSuspension = true;
-      }
-    }
     var endedInteraction = null;
     if (s.activeInteraction && s.activeInteraction.status === "active") {
       if (!opts.override) {
@@ -207,6 +195,18 @@ Game.StoryDirector = (function () {
     if (hasFixedFlow(s)) {
       paused = pauseFixedSceneForStory(s, opts.runId || "");
       if (!paused || !paused.ok) return paused || fail("PAUSE_FAILED", "挂起固定事件失败");
+    }
+    // 所有可能提前失败的检查与挂起操作都已通过后，才转交快照所有权；
+    // 若此前因 INTERACTION_ACTIVE / 未 override / 挂起失败返回，ownerRunId 保持原剧情不变。
+    // 后续 enterNode 失败仍由 StoryEngine.start 的 startSnap 整体回滚。
+    var transferredSuspension = false;
+    if (opts.force && opts.runId) {
+      var sus = suspensionOf(s);
+      var oldOwner = sus ? str(sus.ownerRunId) : "";
+      if (sus && sus.invalid !== true && (!oldOwner || (run && oldOwner === str(run.runId)))) {
+        sus.ownerRunId = str(opts.runId);
+        transferredSuspension = true;
+      }
     }
     return { ok: true, pausedFixed: !!paused.paused, endedInteraction: endedInteraction, ownerRunId: opts.runId || "", transferredSuspension: transferredSuspension };
   }

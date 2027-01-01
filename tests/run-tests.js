@@ -9022,6 +9022,66 @@ async function main() {
     assert.strictEqual(auxHist.filter((e) => e.packId === pB.packId).length, 1, "不同剧情包的辅助事件历史分别记账");
   });
 
+  await test("T87 阶段C最终边界修复 prepareStoryStart 先检查再转交：force 替换遇活动互动且未 override 失败时，A 仍运行且挂起快照/owner 原样保留；正常强制替换仍通过", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    function mkPack(id) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      n.nextNodeId = "end";
+      n.completion.requiredSpeakers = [];
+      n.completion.maxTurns = 2;
+      n.actionPolicy = { allow: false };
+      return p;
+    }
+    const pA = mkPack("pack.c.edge.a"), pB = mkPack("pack.c.edge.b");
+    for (const p of [pA, pB]) {
+      const imp = await SE.importPack(p, { replaceExisting: true });
+      assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    }
+    const fixed = { active: [{ id: "fixed.edge.active" }], queue: [{ id: "fixed.edge.q" }], queueTrace: { order: ["fixed.edge.active"] }, scene: { turns: 2, said: "旧场景", startSeq: 2 }, actionUsed: true, lastSettle: { n: 2 } };
+    Object.keys(fixed).forEach((k) => { s[k] = JSON.parse(JSON.stringify(fixed[k])); });
+    let st = SE.start(s, pA.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const runA = s.story.active.runId;
+    assert.strictEqual(s.story.suspension.ownerRunId, runA);
+    const suspSnap = JSON.stringify(s.story.suspension);
+    const logSnap = JSON.stringify(s.log);
+
+    // 旧剧情 A 运行中 + A 持有的固定事件挂起快照 + 同时存在未确认结束的活动互动事件
+    const activeInteraction = { eventId: "evt.edge.active", title: "边缘互动", category: "daily", status: "active", startedTurn: 0, turnCount: 1, snapshot: { title: "边缘互动" } };
+    s.activeInteraction = JSON.parse(JSON.stringify(activeInteraction));
+    const fail = SE.start(s, pB.packId, { force: true });
+    assert.strictEqual(fail.ok, false);
+    assert.strictEqual(fail.code, "INTERACTION_ACTIVE");
+    assert.strictEqual(fail.needsConfirm, true);
+    assert.strictEqual(s.story.active.runId, runA, "A 仍必须是当前运行剧情");
+    assert.strictEqual(s.story.active.status, "running");
+    assert.strictEqual(s.story.suspension.ownerRunId, runA, "失败后 ownerRunId 必须仍属于 A");
+    assert.strictEqual(JSON.stringify(s.story.suspension), suspSnap, "失败后固定事件挂起快照内容不得发生任何变化");
+    assert.deepStrictEqual(J(s.activeInteraction), J(activeInteraction), "未确认时活动互动事件必须原样保留");
+    assert.strictEqual(JSON.stringify(s.log), logSnap, "失败时不得追加场景记录");
+
+    // 正常强制替换 B（活动互动已清除）：owner 转交 B，B 结束后固定事件仍可恢复
+    s.activeInteraction = null;
+    st = SE.start(s, pB.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const runB = s.story.active.runId;
+    assert.notStrictEqual(runB, runA);
+    assert.strictEqual(s.story.suspension.ownerRunId, runB);
+    const guardB = SE.getCard(s).card.guard;
+    const ar = SE.applyPerformanceTurn(s, guardB, makePerfBatch("b.edge.end", [perfMsg("colleague", "dialogue", [{ type: "text", content: "结束。" }])], "completed"));
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    assert.strictEqual(s.story.suspension, undefined);
+    assert.deepStrictEqual(J(s.active), J(fixed.active));
+    assert.deepStrictEqual(J(s.queue), J(fixed.queue));
+    assert.deepStrictEqual(J(s.scene), J(fixed.scene));
+  });
+
   /* ---------- 汇总 ---------- */
 
 
