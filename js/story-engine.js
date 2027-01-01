@@ -1453,6 +1453,7 @@ Game.StoryEngine = (function () {
     loadInfo: loadInfo,
     previewImport: previewImport,
     importPack: importPack,
+    canonicalizePack: buildCanonical,
     setEnabled: setEnabled,
     removePack: removePack,
     listPacks: listPacks,

@@ -2,7 +2,9 @@
 
 纯前端，双击就能玩；接真实模型时多一个可选的小转发脚本（只在你自己电脑上跑）。
 
-> **当前版本变更（2027-01-01，最新）**：新增 **《拾光》世界状态系统与可扩展属性架构**。`data/world-fields.js` 集中声明世界（天数/时段/时钟/地点/天气/季节/剧情标记）、玩家外观（发型/发色/瞳色）、身体（胸围/腰围/臀围）、旧穿着文本、关系与结构化穿着槽位；`js/world-state.js`（`Game.WorldState`）提供统一字段注册表、读写/条件/效果事务与回滚、500 条变更历史、dry-run 与模型建议预览、防泄漏的模型上下文、剧情 `story.flags` 与穿着 API。旧 `playerStats / charStats / state.day·slotIndex·place` 仍是唯一权威值，通过存储映射与别名适配，不复制第二份。玩家新字段可在「我的档案」自动显示并一次事务保存；剧情节点/选项新增 `when / fallbackNodeId / effects` 与效果回滚；事件包/动作包新增 `stateConditions / scoreFields / requiresFields` 与 `stateFit` 维度（默认权重 0.15）；新增 `docs/世界状态系统.md`。存档仍 `SAVE_VERSION = 6`、`state.worldState.version = 1`，旧档自动补默认且幂等。当前测试：自动 **64 项**、浏览器冒烟 **146 项**全部通过（新增 T48–T58、B17）。详见 `docs/世界状态系统.md`。
+> **当前版本变更（2027-01-01，最新）**：新增 **《拾光》自动内容发现与加载系统**。根目录新增 `characters/`、`events/`、`actions/`、`stories/` 四个内容目录与 `tools/build-content-manifest.py`；把角色卡或内容包 JSON 放进去后运行 `python tools/build-content-manifest.py`，自动生成根目录 `content-manifest.js`，双击 `index.html` 启动时由轻量模块 `js/content-loader.js`（`Game.ContentLoader`）统一读取并分别交给现有 `State.importCharCard` / `ContentPacks.importPack` / `StoryEngine.importPack` 注册，再在调试面板「自动内容清单」汇总显示。保留纯前端与现有 Schema/IndexedDB 结构，不改双池、剧情引擎、世界状态或内容管理机制；同 ID 冲突保留现有数据不覆盖，重复加载全部跳过，单文件损坏不影响其他内容。当前测试：自动 **65 项**、浏览器冒烟 **150 项**全部通过（新增 T59、B18）。详见 `docs/自动内容发现与加载.md`。
+
+> 上一版（2027-01-01）：新增 **《拾光》世界状态系统与可扩展属性架构**。`data/world-fields.js` 集中声明世界（天数/时段/时钟/地点/天气/季节/剧情标记）、玩家外观（发型/发色/瞳色）、身体（胸围/腰围/臀围）、旧穿着文本、关系与结构化穿着槽位；`js/world-state.js`（`Game.WorldState`）提供统一字段注册表、读写/条件/效果事务与回滚、500 条变更历史、dry-run 与模型建议预览、防泄漏的模型上下文、剧情 `story.flags` 与穿着 API。旧 `playerStats / charStats / state.day·slotIndex·place` 仍是唯一权威值，通过存储映射与别名适配，不复制第二份。玩家新字段可在「我的档案」自动显示并一次事务保存；剧情节点/选项新增 `when / fallbackNodeId / effects` 与效果回滚；事件包/动作包新增 `stateConditions / scoreFields / requiresFields` 与 `stateFit` 维度（默认权重 0.15）；新增 `docs/世界状态系统.md`。存档仍 `SAVE_VERSION = 6`、`state.worldState.version = 1`，旧档自动补默认且幂等。当前测试：自动 **64 项**、浏览器冒烟 **146 项**全部通过（新增 T48–T58、B17）。详见 `docs/世界状态系统.md`。
 
 > 上一版（2027-01-01）：按《拾光剧情卡片系统与界面表现层基础架构委托书 v1.0》新增 **通用剧情卡片系统 + 独立剧情引擎 + 媒体资源库 + 表现层解耦**。支持文本、输入、单选、图片、GIF、视频、结束七类卡片；剧情通过独立 JSON 剧情包导入，节点跳转/条件分支/变量/进度由 `StoryEngine` 控制，不依赖模型决定；玩家输入可把姓名写入统一玩家资料 `playerStats.name` 并进入大世界/微信模型上下文；图片/GIF/视频存独立媒体库（IndexedDB `media`，按文件头识别、大小限制、去重、引用保护、对象 URL 释放），剧情 JSON 只写 `assetId`；`Presentation` 表现信封把消息/卡片数据与视觉样式分离并预留主题/背景接口（本次不实现透明气泡、自定义背景或自动切换）。管理入口在设置页「剧情与媒体资源」；新增 `examples/story-demo.json` 最小示例。当前测试：自动 **53 项**、浏览器冒烟 **139 项**全部通过（新增 T40–T47、B16）。详见 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
 
@@ -10,7 +12,23 @@
 
 > 上一版（2026-12-31）：动作系统升级为 **「互动事件池 + 动作池」双机制**。事件与动作各自走「硬性准入 + 动态评分 + 重复惩罚 + 高分候选窗口（默认 5）+ 加权随机」，模型不选动作 id，只在回复末尾上报 `playerSignals`；不增加任何模型调用，元数据不进入正文和记忆；动作不直接改好感/信任/时间/事件，微信私聊不注入事件或动作。**「本场摘要」已停用**，「重开 / 重新开始」只回滚游戏内容并保留模型配置（接口/模型/密钥/采样参数/模式）、角色卡（含世界书）和自定义头像。
 
-## 世界状态系统与可扩展属性架构（2027-01-01 最新）
+## 自动内容发现与加载系统（2027-01-01 最新）
+
+| 项目 | 现在怎么做 |
+|---|---|
+| 目录与工具 | 根目录 `characters/`（角色卡）、`events/`（互动事件包）、`actions/`（动作包）、`stories/`（剧情包）各放 `.json`；运行 `python tools/build-content-manifest.py` 扫描第一层 `.json`，解析校验后生成根目录 `content-manifest.js`（内嵌 JSON，`file://` 无需 `fetch`）；`--root examples/auto-content` 可生成样例清单 |
+| 失败保护 | JSON 格式错误、缺少必填字段、重复角色 ID / `packId`、占用 `builtin.` 等都会打印文件名与原因并返回非零退出码；**有任何错误不覆盖原有有效清单**；空目录正常生成空清单 |
+| Manifest | `window.SHIGUANG_CONTENT_MANIFEST = { schemaVersion: 1, generatedAt, characters: [{file,id,card}], interactionEvents: [{file,pack}], actions: [{file,pack}], stories: [{file,pack}] }`；不改原始内容包/角色卡 Schema |
+| 启动加载 | `index.html` 在 data 脚本后加载 `content-manifest.js`、在 `content-packs.js` 后加载 `js/content-loader.js`；`js/main.js` 在 State/ContentPacks/MediaStore/StoryEngine 加载后、Scheduler/UI 初始化前 `await Game.ContentLoader.load()`；加载失败只记录并提示，不影响主体启动 |
+| 注册入口 | 角色：`State.importCharCard(card,{targetId:id})`；事件/动作：`ContentPacks.importPack(pack)`；剧情：`StoryEngine.importPack(pack)`；只给 `ContentPacks` / `StoryEngine` 各导出只读 `canonicalizePack` 用于判断同 ID 内容是否相同 |
+| 冲突与幂等 | 空清单/缺清单非致命；Manifest 内重复文件跳过、重复 ID 报冲突；同 ID 内容相同 → 跳过（保留启停状态）；同 ID 内容不同 → 报 `ID_CONFLICT` 保留现有数据不覆盖；四类分类型注册；重复调用 `load()` 不重复注册 |
+| 边界 | 自动发现不强制启用，沿用现有启停/卸载规则；删除外部文件后重新生成清单不会再自动加载，但已进入 IndexedDB/localStorage 的内容不会被静默删除，仍需在现有管理界面卸载；不新增角色管理 UI，不实现 ZIP/递归/本地服务 |
+| 调试与文档 | 调试面板新增「自动内容清单」区块（生成时间、四类发现/成功/跳过/失败、失败文件列表）；新增 `docs/自动内容发现与加载.md`；`examples/auto-content/` 提供可直接复制的角色卡/事件包/动作包/剧情包样例 |
+| 测试 | 自动 **65 项**（新增 T59：四类注册、空/缺清单、损坏隔离、重复 ID/文件、已有内容冲突不覆盖、重复加载幂等、现有手动导入仍可用）；浏览器冒烟 **150 项**（新增 B18 四项：`file://` 启动加载清单、四类样例注册、调试面板显示、重复加载跳过）；`python tools/build-content-manifest.py` 生成/损坏不覆盖/空目录均已验证 |
+
+> 项目没有构建系统，`tools/build.py` 不存在；本功能实际验收命令是上面的 Python 工具与两套测试。
+
+## 世界状态系统与可扩展属性架构（2027-01-01）
 
 | 项目 | 现在怎么做 |
 |---|---|

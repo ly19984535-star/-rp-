@@ -1,6 +1,15 @@
 # CHANGELOG
 
-## 世界状态系统与可扩展属性架构（2027-01-01，最新）
+## 自动内容发现与加载系统（2027-01-01，最新）
+
+- **定位**：按《〈拾光〉自动内容发现与加载系统 DeepSeek 开发委托书 v1.0》完成方案 A：保留双击 `index.html` 与纯前端架构，不引本地服务、不改现有角色卡/内容包/剧情包 Schema、不改 IndexedDB 结构、不重构双池/剧情/世界状态/内容包管理。
+- **目录与生成工具**：新增 `characters/`、`events/`、`actions/`、`stories/`（第一层 `.json`，含 `.gitkeep`）与 `tools/build-content-manifest.py`；扫描四目录、解析并做必要结构检查（角色名/ID、`schemaVersion`、`packType`、`packId`、`packName`、`packVersion`、条目/节点数组、目录内重复 ID、`builtin.` 保留前缀），生成根目录 `content-manifest.js`（`window.SHIGUANG_CONTENT_MANIFEST = {schemaVersion:1, generatedAt, characters:[{file,id,card}], interactionEvents:[{file,pack}], actions:[{file,pack}], stories:[{file,pack}]}`）；有错误打印文件名与原因、返回非零退出码且不覆盖原有有效清单；支持 `--root`（样例使用 `examples/auto-content/`）。根目录初始生成空清单；新增 `examples/auto-content/` 四个可直接复制的样例（`sister.json`、`daily-events.json`、`basic-actions.json`、`opening.json`）与样例清单。
+- **启动加载**：新增 `js/content-loader.js`（`Game.ContentLoader.load(manifest?) / status()`），只做统一读取、按类型分发、汇总，不重复校验/执行逻辑。`index.html` 在 data 脚本后加载 `content-manifest.js`、在 `js/content-packs.js` 后加载 `js/content-loader.js`；`js/main.js` 在 `State.load → ContentPacks.load → MediaStore.load → StoryEngine.load` 后、`Scheduler.validate/boot` 与 `UI.init` 前调用；`tests/run-tests.js` 的 `LOAD_FILES` 同步加入。注册入口：角色 `State.importCharCard(card,{targetId:id})`；事件/动作 `ContentPacks.importPack(pack)`；剧情 `StoryEngine.importPack(pack)`。`ContentPacks` / `StoryEngine` 仅新增只读导出 `canonicalizePack`（原 `canonicalPack` / `buildCanonical`）用于同 ID 内容比较。
+- **加载规则与冲突**：空/缺清单非致命；版本不支持记错误不抛；单条损坏/校验失败/类型不匹配报错并继续其他有效内容；Manifest 内重复文件跳过并提醒，重复 ID 报 `DUPLICATE_ID`；与已有同 ID 内容相同（忽略 `enabled`）跳过且不改启停状态，不同则报 `ID_CONFLICT` 保留现有数据不覆盖；内置角色/保留身份/`builtin.` 前缀冲突拒绝；四类分别统计；重复调用 `load()` 幂等。自动发现不强制启用，沿用现有启停/卸载规则；删除外部文件后重新生成清单只是不再自动加载，已存进存储的内容仍由现有管理界面启停/卸载。
+- **调试与文档**：`js/debug.js` 在原调试面板新增「自动内容清单」区块，显示生成时间/版本、四类发现/成功/跳过/失败数量与失败文件列表；`main.js` 在清单缺失或有问题时 `console.warn` + 延迟 toast。新增 `docs/自动内容发现与加载.md`，同步 `README.md`、`AGENTS.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-025）。
+- **测试**：`python tools/build-content-manifest.py` 根目录空目录/样例目录/损坏 JSON 不覆盖/重复 ID/空目录均验证；`node tests/run-tests.js` **65 项**全部通过（新增 T59）；`node tests/browser-smoke.js` **150 项**全部通过（新增 B18 四项）；项目无构建系统，`tools/build.py` 不存在。
+
+## 世界状态系统与可扩展属性架构（2027-01-01）
 
 - **定位**：按《拾光》世界状态系统与可扩展属性架构开发委托书 v1.0 完成全部开发（用户确认不再分阶段）：不重写旧数值/剧情/双池行为，建立统一字段注册、读写、条件、效果事务、历史、模型上下文、结构化穿着与可扩展属性，并向剧情引擎、事件/动作双池、模型提示词、调度器与档案界面接入。
 - **新增数据文件**：`data/world-fields.js`：`worldFields`（世界 `day(别名 date) / slot / time(派生只读) / place / weather / season`、`story.flags`、玩家外观 `hairStyle/hairColor/eyeColor`、身体 `bust/waist/hips`、`player.outfit` 虚拟结构与 `outfit.legacyText`）、`worldFieldOverrides`（`player.name`、`stamina/stress`、`height/weight` 别名、`relationship.affection/trust`）、`outfitSlots`（10 槽位，`jewelry/accessory` 多件）、`worldSlotClock`（`08:10 / 13:40 / 21:20`）。

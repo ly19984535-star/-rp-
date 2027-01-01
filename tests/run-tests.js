@@ -60,6 +60,7 @@ const LOAD_FILES = [
   "js/actions.js",
   "js/interaction-events.js",
   "js/content-packs.js",
+  "js/content-loader.js",
   "js/tasks.js",
   "js/phone.js",
   "js/prompts.js",
@@ -6252,6 +6253,142 @@ async function main() {
     assert.strictEqual(w.ok, false);
     assert.strictEqual(w.error.code, "MISSING_CONTEXT");
     assert.strictEqual(s.charStats.colleague.affection, beforeNoCtx, "缺上下文写入失败且不能改动状态");
+  });
+
+  /* ---------- T59 自动内容清单加载器 ---------- */
+  await test("T59 自动内容加载：四种内容经现有入口注册、空/缺清单不致命、损坏条目隔离、重复 ID 与已有内容冲突不覆盖、重复加载幂等", async () => {
+    const env = createEnv();
+    const { G } = env;
+    await G.State.load();
+    await G.ContentPacks.load();
+    await G.MediaStore.load();
+    await G.StoryEngine.load();
+    const sampleDir = path.join(ROOT, "examples", "auto-content");
+    const cp = (x) => JSON.parse(JSON.stringify(x));
+    const rd = (rel) => JSON.parse(fs.readFileSync(path.join(sampleDir, rel), "utf8"));
+    const sister = rd("characters/sister.json");
+    const evPack = rd("events/daily-events.json");
+    const actPack = rd("actions/basic-actions.json");
+    const storyPack = rd("stories/opening.json");
+    const mkManifest = () => ({
+      schemaVersion: 1,
+      generatedAt: "2026-01-01T00:00:00Z",
+      characters: [{ file: "characters/sister.json", id: "sister", card: cp(sister) }],
+      interactionEvents: [{ file: "events/daily-events.json", pack: cp(evPack) }],
+      actions: [{ file: "actions/basic-actions.json", pack: cp(actPack) }],
+      stories: [{ file: "stories/opening.json", pack: cp(storyPack) }]
+    });
+
+    // 缺失清单 / 空清单 / 不支持版本都不抛错、不阻塞后续加载
+    let r = await G.ContentLoader.load(null);
+    assert.strictEqual(r.manifestFound, false);
+    assert.strictEqual(r.ok, true);
+    r = await G.ContentLoader.load({ schemaVersion: 1, generatedAt: "", characters: [], interactionEvents: [], actions: [], stories: [] });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.loaded.total, 0);
+    assert.strictEqual(r.errors.length, 0);
+    r = await G.ContentLoader.load({ schemaVersion: 2, characters: [] });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.errors[0].code, "UNSUPPORTED_SCHEMA");
+
+    // 样例四类一起自动加载，全部走现有注册入口
+    r = await G.ContentLoader.load(mkManifest());
+    assert.strictEqual(r.ok, true, JSON.stringify(r.errors));
+    assert.strictEqual(r.discovered.total, 4);
+    assert.deepStrictEqual(J(r.loaded), { characters: 1, interactionEvents: 1, actions: 1, stories: 1, total: 4 });
+    assert.deepStrictEqual(J(r.errors), []);
+    assert.strictEqual(G.State.isCustomChar("sister"), true);
+    assert.ok(G.State.allChars().some((c) => c.id === "sister"), "角色应进入 allChars");
+    assert.ok(G.ContentPacks.activeEvents().some((e) => e.id === "sample_quiet_evening" && e.packId === "sample.events"), "事件应进入 activeEvents");
+    assert.ok(G.ContentPacks.activeActions().some((a) => a.id === "sample_offer_tea" && a.packId === "sample.actions"), "动作应进入 activeActions");
+    assert.strictEqual(G.ContentPacks.getPack("sample.events").packType, "interaction-events");
+    assert.ok(G.StoryEngine.getPack("sample.opening"), "剧情包应进入 StoryEngine");
+    assert.strictEqual(G.ContentLoader.status().loaded.total, 4);
+
+    // 重复加载同清单：全部跳过，不重复注册、不报错
+    r = await G.ContentLoader.load(mkManifest());
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.loaded.total, 0);
+    assert.strictEqual(r.skipped.total, 4);
+    assert.strictEqual(r.errors.length, 0);
+
+    // 同 ID 但内容不同：明确冲突，保留游戏里已有的数据，不静默覆盖
+    const conflict = mkManifest();
+    conflict.characters[0].card.data.name = "改过的姐姐";
+    conflict.interactionEvents[0].pack.packName = "改过的事件包";
+    conflict.interactionEvents[0].pack.events[0].title = "改过的事件";
+    conflict.actions[0].pack.packName = "改过的动作包";
+    conflict.stories[0].pack.packName = "改过的剧情包";
+    conflict.stories[0].pack.nodes[0].body = "改过的剧情正文";
+    r = await G.ContentLoader.load(conflict);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.loaded.total, 0);
+    assert.strictEqual(r.failed.total, 4);
+    assert.ok(r.errors.every((e) => e.code === "ID_CONFLICT"), JSON.stringify(r.errors));
+    assert.strictEqual(G.State.exportCharCard("sister").data.name, "邻家姐姐·阿澄", "已有角色卡不能被覆盖");
+    assert.strictEqual(G.ContentPacks.getPack("sample.events").packName, "自动内容示例 · 互动事件包");
+    assert.strictEqual(G.ContentPacks.getPack("sample.events").events[0].title, "傍晚的安静角落");
+    assert.strictEqual(G.ContentPacks.getPack("sample.actions").packName, "自动内容示例 · 动作包");
+    assert.strictEqual(G.StoryEngine.getPack("sample.opening").packName, "自动内容示例 · 傍晚开场");
+    assert.strictEqual(G.StoryEngine.getPack("sample.opening").nodes[0].body, "傍晚的光落在窗沿上。今天，会有人记住你的名字。");
+
+    // 单条损坏隔离 + Manifest 内重复 ID / 重复文件
+    const extraEv = cp(evPack);
+    extraEv.packId = "sample.extra";
+    extraEv.events[0].id = "sample_extra_event";
+    const friendA = cp(sister);
+    friendA.id = "friend";
+    friendA.data.name = "朋友·小满";
+    const friendB = cp(sister);
+    friendB.id = "friend";
+    friendB.data.name = "朋友·小夏";
+    const mixed = {
+      schemaVersion: 1,
+      generatedAt: "",
+      characters: [
+        { file: "characters/bad.json", id: "bad_one", card: { data: { name: "" } } },
+        { file: "characters/friend-a.json", id: "friend", card: friendA },
+        { file: "characters/friend-b.json", id: "friend", card: friendB },
+        { file: "characters/friend-a.json", id: "friend", card: friendA }
+      ],
+      interactionEvents: [
+        { file: "events/bad.json", pack: { schemaVersion: 1, packType: "interaction-events", packId: "bad.events", packName: "坏包", packVersion: "1.0.0", events: [] } },
+        { file: "events/extra.json", pack: extraEv }
+      ],
+      actions: [{ file: "actions/type-wrong.json", pack: cp(evPack) }],
+      stories: []
+    };
+    r = await G.ContentLoader.load(mixed);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.loaded.characters, 1, "有效角色应继续加载");
+    assert.strictEqual(r.loaded.interactionEvents, 1, "有效事件包应继续加载");
+    assert.strictEqual(r.skipped.characters, 1, "重复文件应跳过");
+    assert.ok(r.warnings.some((w) => w.file === "characters/friend-a.json"), "重复文件应有提醒");
+    assert.strictEqual(r.failed.characters, 2, "空名角色 + 重复 ID 各记一条");
+    assert.strictEqual(r.failed.interactionEvents, 1, "坏事件包记一条");
+    assert.strictEqual(r.failed.actions, 1, "类型不匹配记一条");
+    assert.ok(r.errors.some((e) => e.file === "characters/bad.json"));
+    assert.ok(r.errors.some((e) => e.file === "characters/friend-b.json" && e.code === "DUPLICATE_ID"));
+    assert.ok(r.errors.some((e) => e.file === "events/bad.json"));
+    assert.ok(r.errors.some((e) => e.file === "actions/type-wrong.json" && e.code === "TYPE_MISMATCH"));
+    assert.strictEqual(G.State.exportCharCard("friend").data.name, "朋友·小满", "重复 ID 保留先出现的那份");
+    assert.ok(G.ContentPacks.activeEvents().some((e) => e.id === "sample_extra_event" && e.packId === "sample.extra"));
+
+    // 现有内容包手动导入接口仍正常；随后自动清单遇到同 ID 同内容应跳过
+    const manualPack = cp(actPack);
+    manualPack.packId = "manual.actions";
+    manualPack.packName = "手动导入动作包";
+    manualPack.actions[0].id = "manual_offer_tea";
+    const imp = await G.ContentPacks.importPack(manualPack);
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    r = await G.ContentLoader.load({
+      schemaVersion: 1, generatedAt: "",
+      characters: [], actions: [{ file: "actions/manual.json", pack: manualPack }], interactionEvents: [], stories: []
+    });
+    assert.strictEqual(r.ok, true, JSON.stringify(r.errors));
+    assert.strictEqual(r.skipped.actions, 1);
+    assert.strictEqual(r.loaded.total, 0);
+    await G.State.flush();
   });
 
   /* ---------- 汇总 ---------- */

@@ -1633,6 +1633,75 @@ async function main() {
     await evalJs("document.querySelector('#story-card-host [data-story-action=\"close\"]').click(); true");
     await waitFor("document.getElementById('story-layer').classList.contains('hidden')", 4000, "B17 关闭剧情层");
 
+    /* ---------- B18 自动内容清单：file:// 启动加载 + 四类自动注册 + 调试面板 ---------- */
+    const initialLoader = JSON.parse(await evalJs(`(function(){
+      return JSON.stringify({
+        hasManifest: !!window.SHIGUANG_CONTENT_MANIFEST,
+        version: window.SHIGUANG_CONTENT_MANIFEST && window.SHIGUANG_CONTENT_MANIFEST.schemaVersion,
+        status: (Game.ContentLoader && Game.ContentLoader.status) ? Game.ContentLoader.status() : null
+      });
+    })()`));
+    ok("B18 启动时已加载 content-manifest.js 并执行自动内容加载（根清单为空时正常启动）",
+      initialLoader.hasManifest === true && initialLoader.version === 1 && !!initialLoader.status &&
+      initialLoader.status.manifestFound === true && initialLoader.status.loaded.total === 0 && initialLoader.status.failed.total === 0,
+      JSON.stringify(initialLoader));
+    const sampleContentDir = path.join(ROOT, "examples", "auto-content");
+    const sampleManifestForBrowser = {
+      schemaVersion: 1,
+      generatedAt: "2026-01-01T00:00:00Z",
+      characters: [{
+        file: "characters/sister.json", id: "sister",
+        card: JSON.parse(fs.readFileSync(path.join(sampleContentDir, "characters", "sister.json"), "utf8"))
+      }],
+      interactionEvents: [{
+        file: "events/daily-events.json",
+        pack: JSON.parse(fs.readFileSync(path.join(sampleContentDir, "events", "daily-events.json"), "utf8"))
+      }],
+      actions: [{
+        file: "actions/basic-actions.json",
+        pack: JSON.parse(fs.readFileSync(path.join(sampleContentDir, "actions", "basic-actions.json"), "utf8"))
+      }],
+      stories: [{
+        file: "stories/opening.json",
+        pack: JSON.parse(fs.readFileSync(path.join(sampleContentDir, "stories", "opening.json"), "utf8"))
+      }]
+    };
+    const b18 = JSON.parse(await evalJs(`(async function(){
+      var manifest = ${JSON.stringify(sampleManifestForBrowser)};
+      window.__b18Manifest = manifest;
+      var rep = await Game.ContentLoader.load(manifest);
+      return JSON.stringify({
+        ok: rep.ok, errors: rep.errors, loaded: rep.loaded,
+        hasSister: Game.State.isCustomChar("sister") && Game.State.allChars().some(function(c){ return c.id === "sister"; }),
+        hasEvent: Game.ContentPacks.activeEvents().some(function(e){ return e.id === "sample_quiet_evening" && e.packId === "sample.events"; }),
+        hasAction: Game.ContentPacks.activeActions().some(function(a){ return a.id === "sample_offer_tea" && a.packId === "sample.actions"; }),
+        hasStory: !!Game.StoryEngine.getPack("sample.opening"),
+        statusLoaded: Game.ContentLoader.status().loaded.total
+      });
+    })()`));
+    ok("B18 四类样例内容在 file:// 页面内经现有入口自动注册（角色/事件/动作/剧情各 1）",
+      b18.ok === true && b18.errors.length === 0 && b18.loaded.total === 4 && b18.loaded.characters === 1 &&
+      b18.loaded.interactionEvents === 1 && b18.loaded.actions === 1 && b18.loaded.stories === 1 &&
+      b18.hasSister && b18.hasEvent && b18.hasAction && b18.hasStory &&
+      b18.statusLoaded === 4, JSON.stringify(b18));
+    await evalJs("Game.UI.closeSheet(); document.getElementById('btn-debug').click(); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('自动内容清单') >= 0", 4000, "调试面板自动内容清单区块");
+    const dbgLoaderTxt = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B18 调试面板显示自动内容清单汇总（发现/成功加载/事件包/动作包/剧情包/失败数）",
+      dbgLoaderTxt.includes("自动内容清单") && dbgLoaderTxt.includes("成功加载 4") &&
+      dbgLoaderTxt.includes("角色卡") && dbgLoaderTxt.includes("互动事件包") && dbgLoaderTxt.includes("动作包") && dbgLoaderTxt.includes("剧情包"),
+      dbgLoaderTxt.slice(dbgLoaderTxt.indexOf("自动内容清单"), dbgLoaderTxt.indexOf("自动内容清单") + 300));
+    await evalJs("Game.UI.closeSheet(); true");
+    await sleep(200);
+    const b18again = JSON.parse(await evalJs(`(async function(){
+      var rep = await Game.ContentLoader.load(window.__b18Manifest);
+      return JSON.stringify({ ok: rep.ok, loaded: rep.loaded.total, skipped: rep.skipped.total, errors: rep.errors.length,
+        sisterCount: Game.State.allChars().filter(function(c){ return c.id === "sister"; }).length });
+    })()`));
+    ok("B18 重复加载同清单全部跳过、不重复注册、不报错",
+      b18again.ok === true && b18again.loaded === 0 && b18again.skipped === 4 &&
+      b18again.errors === 0 && b18again.sisterCount === 1, JSON.stringify(b18again));
+
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);
     await evalJs("(function(){ Game.State.get().day = 6; Game.State.save(); return Game.State.flush(); })()");

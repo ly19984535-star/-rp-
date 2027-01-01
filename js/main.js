@@ -45,6 +45,22 @@
   } catch (e) {
     console.warn("读取剧情库失败：", e);
   }
+
+  // 自动内容清单（characters/ events/ actions/ stories/ 经工具生成 content-manifest.js）
+  try {
+    if (Game.ContentLoader && Game.ContentLoader.load) {
+      var clLoad = await Game.ContentLoader.load();
+      if (clLoad && clLoad.manifestFound === false) {
+        setTimeout(function () { Game.UI.toast("未找到 content-manifest.js，可运行 python tools/build-content-manifest.py 生成"); }, 950);
+      } else if (clLoad && clLoad.errors && clLoad.errors.length) {
+        console.warn("自动内容加载有问题（调试面板里能看到）：", clLoad.errors);
+        setTimeout(function () { Game.UI.toast("自动内容加载：" + clLoad.errors.length + " 项未加载，详情见调试面板"); }, 850);
+      }
+    }
+  } catch (e) {
+    console.warn("自动内容加载失败（不影响游戏主体启动）：", e);
+  }
+
   var problems = Game.Scheduler.validate();
   if (problems.total > 0) {
     console.warn("数据检查发现问题（调试面板里也能看到）：", problems);

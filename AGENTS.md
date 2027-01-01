@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
-> 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`、`docs/世界状态系统.md`、`docs/内容包规范.md` 与 `docs/数据结构说明.md`；剧情卡片/媒体/表现层看 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
-> 最后核验：2027-01-01，自动测试 **64 项**、浏览器冒烟测试 **146 项**全部通过（世界状态系统加入后；此前基线 53/139）。
+> 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`、`docs/世界状态系统.md`、`docs/自动内容发现与加载.md`、`docs/内容包规范.md` 与 `docs/数据结构说明.md`；剧情卡片/媒体/表现层看 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
+> 最后核验：2027-01-01，自动测试 **65 项**、浏览器冒烟测试 **150 项**全部通过（自动内容发现与加载加入后；此前基线 64/146）。
 
 ## 1. 项目一句话
 
@@ -11,8 +11,9 @@
 
 1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节；涉及世界状态/自定义属性/剧情效果/双池状态评分时必读 `docs/世界状态系统.md`；涉及事件包/动作包/角色行为画像时再读 `docs/内容包规范.md`；涉及剧情卡片/媒体库/表现层时再读 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
 2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 64 项）
-   - `node tests\browser-smoke.js`（Edge 无头，当前 146 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 65 项）
+   - `node tests\browser-smoke.js`（Edge 无头，当前 150 项；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
+   - 新增内容前可跑 `python tools\build-content-manifest.py` 生成自动内容清单（不是构建步骤；任何错误不覆盖原清单）
    注：项目没有构建系统，不存在 `tools/build.py`，不要执行/声称执行过 `python tools/build.py --check`。
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
 4. 不确定的现有实现先读源码，不要凭本文件猜测细节。
@@ -52,6 +53,11 @@
     - 剧情引擎：节点 `when/fallbackNodeId/effects`、选项 `when/effects`；`evalStoryCondition` 支持旧变量条件与新 `{path}` 条件混用，错误码 `CONDITION_ERROR / NODE_UNAVAILABLE / CONDITION_LOOP / STATE_EFFECT_FAILED / OPTION_UNAVAILABLE / PLAYER_WRITE_FAILED`；节点/选项效果为事务，失败整批回滚、不写变量/choices/不跳转；`writeTo:"player.*"` 走 story 事务（`outfit` 映射 `player.outfit.legacyText`）；旧示例/旧变量剧情兼容。
     - 双池：事件/动作条目支持 `stateConditions:{require,exclude}`、`scoreFields`、`requiresFields`（顶层与条目级）；评分字段须字段声明 `eventScoring/actionScoring`；声明 `scoreFields` 时权重允许 `stateFit`，未写运行期自动补 `0.15` 再归一；缺字段/未授权/条件不满足写入排除 reasons；旧包完全兼容。
     - 文档：新增 `docs/世界状态系统.md`；同步 `README.md`、`AGENTS.md`、`docs/开发说明书.md`、`docs/数据结构说明.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/剧情节点执行规则.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-023）。
+  - **自动内容发现与加载（2027-01-01 新增）**：
+    - 根目录 `characters/`（角色卡）、`events/`（互动事件包）、`actions/`（动作包）、`stories/`（剧情包）各放 `.json`（一个文件一个角色卡/内容包，只扫描第一层）；运行 `python tools/build-content-manifest.py` 扫描校验并生成根目录 `content-manifest.js`（`window.SHIGUANG_CONTENT_MANIFEST = {schemaVersion:1, generatedAt, characters, interactionEvents, actions, stories}`，包条为 `{file,id,card}` 或 `{file,pack}`，不改原始 Schema）；`--root` 可指定样例/测试根目录。任何 JSON/结构/重复 ID 错误都打印文件名与原因、非零退出且不覆盖原有效清单。
+    - 新增 `js/content-loader.js`（`Game.ContentLoader.load(manifest?) / status()`）：只读清单、按类型分发与汇总，不实现抽取/校验/执行；角色走 `State.importCharCard(card,{targetId:id})` 后保存，事件/动作走 `ContentPacks.importPack(pack)`，剧情走 `StoryEngine.importPack(pack)`；`ContentPacks` / `StoryEngine` 仅新增只读导出 `canonicalizePack` 用于同 ID 内容比较。
+    - 加载规则：空/缺清单非致命；单条损坏/类型不匹配/重复 ID 报错并继续其他有效内容；Manifest 内重复文件跳过；同 ID 同内容跳过且不改启停状态；同 ID 不同内容报 `ID_CONFLICT` 保留现有数据不覆盖；不重复注册、四类分别统计；`index.html` 在 data 脚本后加载 `content-manifest.js`、在 `content-packs.js` 后加载 `js/content-loader.js`；`main.js` 在 State/ContentPacks/MediaStore/StoryEngine 加载后、Scheduler/UI 初始化前调用；调试面板新增「自动内容清单」区块。
+    - 边界：不重构双池/剧情/世界状态，不改 IndexedDB 结构，不造平行内容管理界面，不开发 ZIP/递归/本地服务；自动发现不强制启用，沿用现有启停/卸载规则；删除外部文件后重新生成清单只是不再自动加载，已导入存储的内容仍通过现有管理界面卸载。样例在 `examples/auto-content/`。测试：Node 65（新增 T59）、浏览器 150（新增 B18 四项）；文档 `docs/自动内容发现与加载.md`。
   - 文档：`docs/开发说明书.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/卡片类型说明.md`、`docs/剧情节点执行规则.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`、`docs/如何新增卡片类型.md`、`docs/如何编写剧情JSON.md`、`docs/如何导入和测试剧情包.md`、`docs/数据结构说明.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
   - 世界书关键词触发引擎（只有 `worldbook` 空槽位与 `character_book` 数据保存）；
@@ -68,10 +74,14 @@
 
 ```
 （仓库根目录；本地文件夹名通常为 text-game/）
-├─ index.html            页面结构 + 脚本加载顺序（… data/rules.js → data/world-fields.js → … → js/presentation.js → js/world-state.js → js/state.js → … → js/ui.js → js/story-ui.js → js/main.js）
+├─ index.html            页面结构 + 脚本加载顺序（… data/*.js → content-manifest.js → js/store.js → … → js/content-packs.js → js/content-loader.js → … → js/ui.js → js/story-ui.js → js/main.js）
+├─ content-manifest.js   自动生成的内容清单（勿手改；python tools/build-content-manifest.py 更新）
+├─ characters/ events/ actions/ stories/  自动发现内容目录（第一层 .json）
+├─ tools/build-content-manifest.py        扫描四目录生成 content-manifest.js
 ├─ css/style.css         全部样式（末尾含剧情卡片/媒体库 `.story-*` / `.lib-*` 样式）
 ├─ examples/
-│  └─ story-demo.json    最小可运行剧情包示例（demo.first-step，8 节点，不带媒体）
+│  ├─ story-demo.json    最小可运行剧情包示例（demo.first-step，8 节点，不带媒体）
+│  └─ auto-content/      自动内容目录样例（四类 JSON + 样例 content-manifest.js）
 ├─ docs/
 │  ├─ 开发说明书.md      模块地图、数据结构、角色卡、提示词、记忆、渲染、测试、边界
 │  ├─ 内容包规范.md      内容包 schema、导入/冲突/存储规范、行为画像字段与评分规则
@@ -117,6 +127,7 @@
 │  ├─ interaction-events.js 互动事件池：准入、评分、抽取、activeInteraction 生命周期、快照、提示词信息、调试快照
 │  ├─ actions.js         动作池：只动作轮运行；硬筛、六维评分、画像亲和度、关系推进速度、窗口抽取、元数据校验、actionState 持久化
 │  ├─ content-packs.js   内容包校验/预览/导入/替换/启停/卸载/导出/活动库/停用诊断/持久化
+│  ├─ content-loader.js  自动内容清单读取/分发/汇总（角色/事件动作/剧情交给现有入口）
 │  ├─ tasks.js           任务/邀约状态机
 │  ├─ phone.js           微信私聊频道、发消息、未读、删除窗口/记忆
 │  ├─ prompts.js         提示词槽位解析与动态注册
@@ -125,10 +136,10 @@
 │  ├─ scheduler.js       时段/场景/事件/对话推进/结算、互动事件开场抽取/轮次推进（本场摘要已停用）
 │  ├─ ui.js              界面渲染、抽屉、角色面板（导入预览/导出/日程）、提示词面板、内容库与剧情库入口、聊天输入
 │  ├─ debug.js           调试面板（数值、记忆视角、互动调度双池区块含停用包与行为画像、调用列表、存档等）
-│  └─ main.js            启动入口（State → ContentPacks → MediaStore → StoryEngine → Scheduler/UI/StoryUI）
+│  └─ main.js            启动入口（State → ContentPacks → MediaStore → StoryEngine → ContentLoader → Scheduler/UI/StoryUI）
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，64 项）
-   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（146 项）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，65 项）
+   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（150 项）
 ```
 
 ## 5. 核心不变量（不要破坏）
@@ -198,6 +209,7 @@
 ### 测试
 - Node 测试加载顺序在 `tests/run-tests.js` 的 `LOAD_FILES`，必须和 `index.html` 依赖顺序一致（`data/world-fields.js` 在 `data/rules.js` 之后、`js/world-state.js` 在 `js/presentation.js` 与 `js/state.js` 之间；以及 `js/ccard.js → js/presentation.js → js/world-state.js → js/state.js → js/media-store.js → js/story-engine.js → js/story-cards.js`、`js/content-rules.js → js/character-context.js → js/actions.js → js/interaction-events.js → js/content-packs.js` 顺序）。
 - 世界状态测试：T48–T58 覆盖字段/边界/旧权威/权限/模型建议/事务回滚/保存次数/dryRun/历史上限/旧档迁移/重开/story.flags/穿着/模型上下文/剧情 effects 与 fallback/双池条件评分；浏览器 B17 覆盖真实刷新持久化、档案面板渲染/保存/越界拒绝、页面内剧情条件节点效果。
+- 自动内容加载测试：T59 覆盖四类自动注册、空/缺清单、损坏隔离、重复 ID/文件、已有 ID 冲突不覆盖、重复加载幂等、现有手动导入仍可用；浏览器 B18 覆盖 `file://` 启动加载 manifest、样例四类注册、调试面板汇总、重复加载跳过。`tools/build-content-manifest.py` 的损坏不覆盖/重复 ID/空目录用命令行验收。
 - 测试里 `require` 的是 vm 沙盒里的对象：比较对象用 `J(x)` 转纯 JSON；跨 realm RegExp 用 `Object.prototype.toString.call(v) === "[object RegExp]"` 判断。
 - `tests/browser-smoke.js` 中打开 `textgame` IndexedDB 的版本断言需与 `DB_VERSION` 保持一致（当前 3，仓库为 `saves/contentPacks/storyPacks/media`）；Windows 下测试用临时 profile 名（`textgame-smoke-`）清理无头 Edge 进程树，避免残留实例复用端口导致 IndexedDB 串档；不要误杀用户正常浏览器。
 - 跑 `tests/run-tests.js` 若旧断言失败，先判断是行为变更还是 bug；行为变更要同步改断言并说明原因。
@@ -234,7 +246,7 @@
 
 ## 8. 每次交付清单
 
-- [ ] 测试通过：`node tests\run-tests.js`（64）、`node tests\browser-smoke.js`（146）
+- [ ] 测试通过：`node tests\run-tests.js`（65）、`node tests\browser-smoke.js`（150）
 - [ ] 新/改行为有对应测试
 - [ ] `README.md`、`docs/` 已同步（世界状态改动同步 `docs/世界状态系统.md` 与 `docs/数据结构说明.md`；内容包/画像改动同步 `docs/内容包规范.md`；剧情/媒体/表现层改动同步对应文档与 `docs/CHANGELOG.md`、`docs/决策记录.md`）
 - [ ] 没有遗留调试代码、密钥、个人存档

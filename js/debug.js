@@ -780,11 +780,53 @@ Game.Debug = (function () {
     return html.join("");
   }
 
+  function sectionContentLoader() {
+    var r = (Game.ContentLoader && Game.ContentLoader.status) ? Game.ContentLoader.status() : null;
+    var html = '<div class="dbg-sec"><h3>自动内容清单</h3>';
+    if (!r) {
+      html += '<div class="mini">尚未执行自动内容加载。</div></div>';
+      return html;
+    }
+    if (!r.manifestFound) {
+      html += '<div class="row"><span class="k">状态</span><span class="v">未找到 content-manifest.js</span></div>' +
+        '<div class="mini">' + esc(r.message || "可在项目根目录运行 python tools/build-content-manifest.py 生成。") + '</div></div>';
+      return html;
+    }
+    html += '<div class="row"><span class="k">清单生成时间</span><span class="v">' + esc(r.generatedAt || "（无）") + ' · schema v' + esc(r.schemaVersion) + '</span></div>';
+    html += '<div class="row"><span class="k">汇总</span><span class="v">发现 ' + esc(r.discovered.total) +
+      ' · 成功加载 ' + esc(r.loaded.total) + ' · 跳过 ' + esc(r.skipped.total) +
+      ' · 加载失败 ' + esc(r.failed.total) + '</span></div>';
+    var names = [
+      ["characters", "角色卡"],
+      ["interactionEvents", "互动事件包"],
+      ["actions", "动作包"],
+      ["stories", "剧情包"]
+    ];
+    names.forEach(function (pair) {
+      var k = pair[0];
+      html += '<div class="row"><span class="k">' + esc(pair[1]) + '</span><span class="v">发现 ' + esc(r.discovered[k]) +
+        ' · 成功 ' + esc(r.loaded[k]) + ' · 跳过 ' + esc(r.skipped[k]) + ' · 失败 ' + esc(r.failed[k]) + '</span></div>';
+    });
+    if (r.errors && r.errors.length) {
+      html += '<div class="row"><span class="k">失败 / 冲突文件</span><span class="v">' + r.errors.slice(0, 15).map(function (e) {
+        return esc(e.file || "content-manifest.js") + (e.id ? "（" + esc(e.id) + "）" : "") + "：" + esc(e.message || e.code || "");
+      }).join("<br>") + (r.errors.length > 15 ? "<br>… 共 " + esc(r.errors.length) + " 条" : "") + '</span></div>';
+    }
+    if (r.warnings && r.warnings.length) {
+      html += '<div class="row"><span class="k">提醒</span><span class="v">' + r.warnings.slice(0, 8).map(function (w) {
+        return esc(w.file || "") + "：" + esc(w.message || "");
+      }).join("；") + '</span></div>';
+    }
+    html += '<div class="mini" style="margin-top:6px">自动发现的内容只在首次加载时注册；与已有同 ID 内容冲突时保留现有数据，不静默覆盖。事件包 / 动作包 / 剧情包仍可在各自管理界面启停或卸载。</div></div>';
+    return html;
+  }
+
   function renderInto(el) {
     var s = Game.State.get();
     el.innerHTML = [
       sectionSave(s),
       sectionOverview(s),
+      sectionContentLoader(),
       sectionQueue(s),
       sectionScene(s),
       sectionTasks(s),

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "packType": "actions",
+  "packId": "sample.actions",
+  "packName": "自动内容示例 · 动作包",
+  "packVersion": "1.0.0",
+  "description": "自动内容发现与加载系统的示例动作包，包含一个日常关心动作。",
+  "enabled": true,
+  "actions": [
+    {
+      "id": "sample_offer_tea",
+      "name": "递上一杯热茶",
+      "category": "daily",
+      "enabled": true,
+      "description": "注意到对方有些疲惫，默默递上一杯热茶，不多说什么。",
+      "intent": "用一个小动作表达关心",
+      "interaction": "none",
+      "requirements": { "minAffection": 0, "minTrust": 0 },
+      "considerations": {
+        "relationship": 0.25,
+        "context": 0.15,
+        "personality": 0.15,
+        "emotion": 0.15,
+        "playerSignal": 0.20,
+        "freshness": 0.10
+      },
+      "context": {
+        "base": 0.55,
+        "places": { "home": 0.8, "cafe": 0.7, "company": 0.6 },
+        "slots": { "morning": 0.5, "noon": 0.6, "evening": 0.75 },
+        "alone": 0.1,
+        "crowd": -0.05
+      },
+      "personalityPref": { "warm": 0.6, "cautious": 0.4 },
+      "emotionFit": { "calm": 0.5, "tender": 0.5 },
+      "signalAffinity": { "vulnerability": 0.6, "comfortSeeking": 0.6 },
+      "signalAvoid": { "rejection": 0.6, "conflict": 0.5 },
+      "cooldownTurns": 2,
+      "repeatPenalty": 0.2,
+      "effects": { "onInitiate": [], "onAccepted": [], "onRejected": [] }
+    }
+  ]
+}

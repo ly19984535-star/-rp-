@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "packType": "story",
+  "packId": "sample.opening",
+  "packName": "自动内容示例 · 傍晚开场",
+  "packVersion": "1.0.0",
+  "description": "自动内容发现与加载系统的示例剧情包：文本卡 → 输入姓名 → 选择分支 → 结束。不含媒体引用。",
+  "entryNodeId": "open",
+  "variables": {
+    "met": false,
+    "route": ""
+  },
+  "nodes": [
+    {
+      "id": "open",
+      "type": "text",
+      "title": "傍晚的开场",
+      "textType": "narration",
+      "body": "傍晚的光落在窗沿上。今天，会有人记住你的名字。",
+      "confirmLabel": "继续",
+      "nextNodeId": "ask_name"
+    },
+    {
+      "id": "ask_name",
+      "type": "input",
+      "title": "你叫什么？",
+      "description": "这个名字会保存到统一玩家资料。",
+      "submitLabel": "确认姓名",
+      "fields": [
+        {
+          "id": "player_name",
+          "label": "名字",
+          "placeholder": "输入你的名字",
+          "required": true,
+          "maxLength": 20,
+          "trim": true,
+          "writeTo": "player.name"
+        }
+      ],
+      "nextNodeId": "greet"
+    },
+    {
+      "id": "greet",
+      "type": "text",
+      "title": "登记完成",
+      "textType": "hint",
+      "body": "你的名字已经记下。接下来选择今天傍晚的去处。",
+      "setVariables": { "met": true },
+      "nextNodeId": "choose_route"
+    },
+    {
+      "id": "choose_route",
+      "type": "choice",
+      "title": "傍晚的去处",
+      "options": [
+        {
+          "id": "home",
+          "title": "先回家",
+          "description": "回到熟悉的房间，把今天放慢一点。",
+          "setVariables": { "route": "home" },
+          "nextNodeId": "finish"
+        },
+        {
+          "id": "walk",
+          "title": "沿着街走一走",
+          "description": "不急着回去，看看街边还没熄的灯。",
+          "setVariables": { "route": "walk" },
+          "nextNodeId": "finish"
+        }
+      ]
+    },
+    {
+      "id": "finish",
+      "type": "end",
+      "title": "示例结束 · 傍晚",
+      "body": "剧情结束，点击下方按钮回到普通聊天。",
+      "confirmLabel": "返回聊天"
+    }
+  ]
+}

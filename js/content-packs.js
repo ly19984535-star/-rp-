@@ -736,6 +736,7 @@
     ensureLoaded: ensureLoaded,
     previewImport: previewImport,
     importPack: importPack,
+    canonicalizePack: canonicalPack,
     setEnabled: setEnabled,
     removePack: removePack,
     listPacks: listPacks,

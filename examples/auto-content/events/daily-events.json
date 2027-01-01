@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "packType": "interaction-events",
+  "packId": "sample.events",
+  "packName": "自动内容示例 · 互动事件包",
+  "packVersion": "1.0.0",
+  "description": "自动内容发现与加载系统的示例互动事件包，包含一个可在傍晚咖啡店触发的日常事件。",
+  "enabled": true,
+  "events": [
+    {
+      "id": "sample_quiet_evening",
+      "title": "傍晚的安静角落",
+      "category": "daily",
+      "enabled": true,
+      "background": "傍晚的咖啡店安静下来，窗外的灯一盏盏亮起。两个人坐在靠窗的位置，谁也没有急着开口。",
+      "theme": ["陪伴", "日常"],
+      "potentialDirections": ["聊聊今天发生的小事", "安静地坐一会儿"],
+      "eligible": {
+        "places": ["cafe"],
+        "slots": ["noon", "evening"],
+        "participants": [],
+        "requiresPresent": true,
+        "minRelationship": { "affection": 0, "trust": 0 },
+        "requiredFlags": [],
+        "forbiddenFlags": []
+      },
+      "scoring": {
+        "base": 25,
+        "weights": {
+          "contextFit": 0.25,
+          "relationshipFit": 0.10,
+          "moodFit": 0.15,
+          "playerSignal": 0.15,
+          "personalityFit": 0.10,
+          "scheduleFit": 0.10,
+          "freshness": 0.15
+        }
+      },
+      "duration": { "minTurns": 2, "maxTurns": 5, "preferredActionRate": 0.20 },
+      "actionCategories": ["daily", "emotion"],
+      "endConditions": {
+        "allowNaturalEnd": true,
+        "endAtMaxTurns": true,
+        "endOnPlayerLeave": true,
+        "naturalEndChance": 0.25
+      },
+      "cooldown": { "sameEventTurns": 6, "sameCategoryTurns": 2 },
+      "moodAffinity": { "calm": 0.5, "tender": 0.3 },
+      "personalityPref": { "warm": 0.4, "cautious": 0.35 },
+      "signalAffinity": { "warmth": 0.4, "initiative": 0.3 },
+      "signalAvoid": { "rejection": 0.6, "distance": 0.5, "conflict": 0.4 }
+    }
+  ]
+}
