@@ -1985,6 +1985,113 @@ async function main() {
       b21end.cardCount === 2 && String(b21end.endText).indexOf("结束") >= 0 && b21end.hasActions === false && b21end.hasClose === false &&
       b21end.layerHidden === true && b21end.overlayHidden === true && exceptions.length === 0, JSON.stringify(b21end) + " | exceptions=" + exceptions.join(" | "));
 
+    /* ---------- B22 阶段D.1 玩家输入事务一致性：写入失败不启动演绎并保留输入/回滚动作状态；重试成功只写一条玩家消息 ---------- */
+    const b22setup = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+      s.log = []; s.seq = 0; s.story = { active: null, history: [] };
+      s.actionState = { turn: 3, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.settings = { mock: false, endpoint: "http://fake.local/v1", model: "fake-model", apiKey: "sk-test", maxTokens: 600, stream: false };
+      var imp = await Game.StoryEngine.importPack(${JSON.stringify(perfPackForBrowser)}, { replaceExisting: true });
+      window.__d1Calls = 0; window.__d1LastReq = null; window.__d1AppendFailMode = true; window.__d1FailAppendAttempts = 0;
+      window.__d1Replies = [
+        { schemaVersion: 1, messages: [
+          { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: "开场第一句。" }] },
+          { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸抬眼。" }] }
+        ], turnStatus: "awaiting_player" },
+        { schemaVersion: 1, messages: [
+          { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: "你坐下之后，旁白继续。" }] },
+          { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸点了点头。" }] }
+        ], turnStatus: "awaiting_player" }
+      ];
+      Game.Model.call = async function(req){
+        window.__d1Calls++;
+        window.__d1LastReq = req;
+        var reply = window.__d1Replies.shift();
+        return { ok: true, text: JSON.stringify(reply), entry: { kind: "performance", response: { finish_reason: "stop", content: JSON.stringify(reply) } } };
+      };
+      var st = Game.StoryEngine.start(s, "browser.perf.demo", { force: true, override: true });
+      if (st.ok) Game.UI.onStoryStarted();
+      return JSON.stringify({ impOk: imp.ok, impErrors: imp.errors, startOk: st.ok, node: st.nodeId });
+    })()`));
+    ok("B22 演绎剧情从真实入口启动，首次自动开演完成并等待玩家文本输入",
+      b22setup.impOk === true && b22setup.startOk === true && b22setup.node === "perf.main", JSON.stringify(b22setup));
+    await waitFor("document.querySelector('#dialog .msg.narrator') && document.querySelector('#dialog .msg.narrator').textContent.indexOf('开场第一句。') >= 0 && !!document.querySelector('#say-input') && !document.querySelector('#say-input').disabled", 6000, "B22 首次演绎完成且输入框可用");
+
+    const b22before = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var input = document.getElementById('say-input');
+      window.__d1BeforeFail = { logLen: s.log.length, logText: JSON.stringify(s.log), actionText: JSON.stringify(s.actionState), turn: s.actionState.turn, calls: window.__d1Calls, seq: s.seq };
+      window.__d1OrigAppend = Game.Memory.appendBatch;
+      Game.Memory.appendBatch = function(){ window.__d1FailAppendAttempts++; return { ok: false, code: 'DISK_FULL', message: '模拟写入失败' }; };
+      input.value = '不要碰我';
+      document.getElementById('btn-say').click();
+      return JSON.stringify({ logLen: s.log.length, calls: window.__d1Calls, seq: s.seq, inputOk: !!input });
+    })()`));
+    await waitFor("document.getElementById('say-input') && document.getElementById('say-input').value === '不要碰我' && document.getElementById('toast') && document.getElementById('toast').textContent.indexOf('玩家输入写入日志失败') >= 0", 5000, "B22 写入失败提示与输入恢复");
+    await sleep(350);
+    const b22fail = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var input = document.getElementById('say-input');
+      var before = window.__d1BeforeFail;
+      return JSON.stringify({
+        logLen: s.log.length, logUnchanged: JSON.stringify(s.log) === before.logText,
+        playerCount: s.log.filter(function(r){ return r.kind === 'say' && r.speaker === 'player'; }).length,
+        calls: window.__d1Calls, seq: s.seq,
+        appendAttempts: window.__d1FailAppendAttempts,
+        inputValue: input && input.value, inputDisabled: !!(input && input.disabled),
+        toast: document.getElementById('toast').textContent,
+        actionUnchanged: JSON.stringify(s.actionState) === before.actionText,
+        turn: s.actionState && s.actionState.turn, turnBefore: before.turn,
+        signals: s.actionState && s.actionState.playerSignals,
+        btnDisabled: document.getElementById('btn-say').disabled
+      });
+    })()`));
+    ok("B22 写入失败：立即中止本轮演绎（模型调用次数不变、无玩家日志、无动作状态/信号残留），输入框恢复原文并显示明确错误提示，不会自动重试",
+      b22before.logLen === 2 && b22before.calls === 1 &&
+      b22fail.logLen === b22before.logLen && b22fail.logUnchanged === true && b22fail.playerCount === 0 && b22fail.calls === 1 && b22fail.seq === b22before.seq &&
+      b22fail.appendAttempts === 1 && b22fail.inputValue === "不要碰我" && b22fail.inputDisabled === false && b22fail.btnDisabled === false &&
+      b22fail.toast.indexOf("玩家输入写入日志失败") >= 0 && b22fail.actionUnchanged === true &&
+      b22fail.turn === b22fail.turnBefore && Object.keys(b22fail.signals || {}).length === 0,
+      JSON.stringify({ before: b22before, fail: b22fail }));
+
+    // 恢复真实 Memory.appendBatch，不改输入框内容直接再次提交：验证保留文本可重提、写入成功后正常演绎、不重复写玩家消息
+    const b22ready = JSON.parse(await evalJs(`(function(){
+      Game.Memory.appendBatch = window.__d1OrigAppend;
+      window.__d1AfterFailLog = JSON.stringify(Game.State.get().log);
+      var preClickValue = document.getElementById('say-input').value;
+      document.getElementById('btn-say').click();
+      return JSON.stringify({ preClickInputValue: preClickValue, calls: window.__d1Calls });
+    })()`));
+    await waitFor("!!document.querySelector('#dialog .msg.player') && document.querySelector('#dialog .msg.player').textContent.indexOf('不要碰我') >= 0 && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent.indexOf('你坐下之后，旁白继续。') >= 0; })", 6000, "B22 重提后玩家消息与演绎气泡");
+    await sleep(300);
+    const b22ok = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var input = document.getElementById('say-input'); var before = window.__d1BeforeFail;
+      var players = s.log.filter(function(r){ return r.kind === 'say' && r.speaker === 'player'; });
+      var reqText = JSON.stringify(window.__d1LastReq || {});
+      return JSON.stringify({
+        calls: window.__d1Calls, logLen: s.log.length,
+        playerCount: players.length, playerText: players[0] && players[0].text,
+        playerBatch: players[0] && players[0].batchId, playerMessageId: players[0] && players[0].messageId,
+        playerSegments: players[0] && players[0].segments,
+        playerBubbleCount: document.querySelectorAll('#dialog .msg.player').length,
+        narratorText: Array.prototype.map.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent; }).join(' | '),
+        inputValue: input && input.value, inputDisabled: !!(input && input.disabled),
+        turn: s.actionState && s.actionState.turn, turnBefore: before.turn,
+        hasRejection: !!(s.actionState && s.actionState.playerSignals && s.actionState.playerSignals.colleague && s.actionState.playerSignals.colleague.some(function(g){ return g.type === 'rejection' && g.turn === before.turn + 1; })),
+        reqHasPlayerText: reqText.indexOf("不要碰我") >= 0,
+        beforeFailLog: window.__d1AfterFailLog
+      });
+    })()`));
+    ok("B22 失败后保留的输入可直接重提：玩家消息进入正式日志并作为模型上下文的一部分；只调用一次演绎、只产生一条玩家消息，输入框清空且动作状态只推进一次",
+      b22ready.preClickInputValue === "不要碰我" && b22ready.calls === 1 &&
+      b22ok.calls === 2 && b22ok.logLen === b22before.logLen + 3 &&
+      b22ok.playerCount === 1 && b22ok.playerText === "不要碰我" && b22ok.playerBubbleCount === 1 &&
+      /:player$/.test(String(b22ok.playerBatch)) && /:player:0$/.test(String(b22ok.playerMessageId)) &&
+      Array.isArray(b22ok.playerSegments) && b22ok.playerSegments.length === 1 && b22ok.playerSegments[0].content === "不要碰我" &&
+      String(b22ok.narratorText).indexOf("开场第一句。") >= 0 && String(b22ok.narratorText).indexOf("你坐下之后，旁白继续。") >= 0 &&
+      b22ok.inputValue === "" && b22ok.inputDisabled === false &&
+      b22ok.turn === b22ok.turnBefore + 1 && b22ok.hasRejection === true && b22ok.reqHasPlayerText === true && exceptions.length === 0,
+      JSON.stringify(b22ok) + " | exceptions=" + exceptions.join(" | "));
+
     console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
     cleanup();
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}

@@ -844,6 +844,57 @@ Game.UI = (function () {
     }, { batchId: bid, origin: msg.origin, witnesses: msg.witnesses });
   }
 
+  /* 阶段 D.1：玩家输入进入正式日志是启动本轮演绎的前置事务。
+   * 成功（含 DUPLICATE_BATCH 幂等）才允许 PerformanceRunner.run；
+   * 失败则精确回滚 routePlayerInput 造成的动作状态变化，并返回恢复输入所需的信息。 */
+  function beginStoryPerformanceInput(s, route, text) {
+    var plan = route && route.plan ? route.plan : {};
+    var appendRes;
+    try {
+      appendRes = appendStoryPlayerInput(s, plan, text);
+    } catch (e) {
+      appendRes = { ok: false, code: "APPEND_ERROR", message: (e && e.message) || String(e) };
+    }
+    var duplicate = !!(appendRes && (appendRes.ok === true || appendRes.code === "DUPLICATE_BATCH"));
+    if (duplicate) {
+      return {
+        ok: true, phase: "appended",
+        duplicate: appendRes.code === "DUPLICATE_BATCH" || appendRes.duplicate === true,
+        appendRes: appendRes
+      };
+    }
+    var rolledBack = false;
+    try {
+      if (Game.StoryDirector && typeof Game.StoryDirector.rollbackPlayerInputActionState === "function") {
+        rolledBack = Game.StoryDirector.rollbackPlayerInputActionState(s, route);
+      }
+    } catch (e2) { rolledBack = false; }
+    var reason = (appendRes && (appendRes.message || appendRes.code)) || "未知错误";
+    return {
+      ok: false, phase: "append", code: (appendRes && appendRes.code) || "APPEND_FAILED",
+      message: "玩家输入写入日志失败：" + reason,
+      appendRes: appendRes || null, rolledBack: rolledBack, restoreText: text
+    };
+  }
+
+  async function runStoryPerformanceInput(s, route, text, hooks) {
+    hooks = hooks || {};
+    var plan = route && route.plan ? route.plan : {};
+    var prep = beginStoryPerformanceInput(s, route, text);
+    if (!prep.ok) {
+      if (typeof hooks.onAppendFailed === "function") hooks.onAppendFailed(prep);
+      return prep;
+    }
+    if (typeof hooks.onAppendSuccess === "function") hooks.onAppendSuccess(prep);
+    var runRes;
+    try {
+      runRes = await Game.PerformanceRunner.run(plan);
+    } catch (e) {
+      runRes = { ok: false, code: "RUN_FAILED", message: (e && e.message) || String(e) };
+    }
+    return { ok: !!(runRes && runRes.ok), phase: "run", prep: prep, runRes: runRes };
+  }
+
   function ensureStoryBubbleAfterNode(s) {
     if (!Game.StoryDirector || typeof Game.StoryDirector.ensureStoryBubble !== "function") return null;
     var r = null;
@@ -1266,26 +1317,34 @@ Game.UI = (function () {
       if (route.kind === "story_performance") {
         busy = true;
         live = null;
-        input.value = "";
         hideError();
-        var plan = route.plan || {};
-        var appendRes = appendStoryPlayerInput(sNow, plan, text);
-        if (appendRes && appendRes.ok === false && appendRes.code !== "DUPLICATE_BATCH") {
-          toast("玩家输入写入日志失败：" + (appendRes.message || appendRes.code || ""));
-        }
-        render();
-        scrollBottom();
-        try {
-          var runRes = await Game.PerformanceRunner.run(plan);
-          if (!runRes || !runRes.ok) {
-            toast("剧情演绎失败：" + ((runRes && (runRes.message || runRes.code)) || "未知错误"));
-          } else if (runRes.saved === false) {
-            toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+        var tx = await runStoryPerformanceInput(sNow, route, text, {
+          onAppendFailed: function(prep) {
+            busy = false;
+            render();
+            scrollBottom();
+            var inputAfter = $("say-input");
+            if (inputAfter) {
+              inputAfter.value = (prep && prep.restoreText != null) ? prep.restoreText : text;
+              try { inputAfter.focus(); } catch (eFocus) { /* 忽略 */ }
+            }
+            toast((prep && prep.message) || "玩家输入写入日志失败");
+          },
+          onAppendSuccess: function() {
+            render();
+            scrollBottom();
+            var inputNow = $("say-input");
+            if (inputNow) inputNow.value = "";
           }
-          ensureStoryBubbleAfterNode(sNow);
-        } catch (e3) {
-          toast("剧情演绎出错：" + ((e3 && e3.message) || e3));
+        });
+        if (tx && tx.phase === "append") return;
+        var runRes = tx && tx.runRes ? tx.runRes : { ok: false, code: "RUN_FAILED", message: "演绎没有返回结果" };
+        if (!runRes || !runRes.ok) {
+          toast("剧情演绎失败：" + ((runRes && (runRes.message || runRes.code)) || "未知错误"));
+        } else if (runRes.saved === false) {
+          toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
         }
+        ensureStoryBubbleAfterNode(sNow);
         busy = false;
         render();
         scrollBottom();
@@ -2880,6 +2939,8 @@ Game.UI = (function () {
     render: render,
     refreshAll: refreshAll,
     onStoryStarted: onStoryStarted,
+    beginStoryPerformanceInput: beginStoryPerformanceInput,
+    runStoryPerformanceInput: runStoryPerformanceInput,
     toast: toast,
     closeSheet: closeSheet,
     openSheet: openSheet,

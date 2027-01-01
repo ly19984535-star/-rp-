@@ -72,7 +72,8 @@ const LOAD_FILES = [
   "js/prompts.js",
   "js/render.js",
   "js/model.js",
-  "js/scheduler.js"
+  "js/scheduler.js",
+  "js/ui.js"
 ];
 
 /* ---------- 沙盒 ---------- */
@@ -9497,6 +9498,214 @@ async function main() {
     assert.strictEqual(pl.presentation.variant, "character-dialogue");
     const col = P.messageEnvelope({ type: "dialogue", speakerId: "colleague", content: "你好" });
     assert.strictEqual(col.presentation.variant, "character-dialogue");
+  });
+
+  /* ---------- 阶段 D.1：玩家输入事务一致性 ---------- */
+
+  await test("T93 阶段D.1 玩家消息写入失败：阻止模型调用、日志零新增、精确回滚 actionState（含 turn 与本次规则信号）并保留输入文本/错误提示", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, M = G.Memory, PR = G.PerformanceRunner, ACT = G.Actions;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.d1.append.fail";
+    assert.strictEqual((await SE.importPack(p, { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, p.packId, { force: true }).ok, true);
+
+    // 之前已经存在的日志、动作轮次、历史记录、旧信号和选择元数据都必须原样保留
+    M.append(s, { kind: "say", speaker: "player", text: "之前已经说过的话", witnesses: ["colleague"] });
+    s.actionState = {
+      turn: 4,
+      recent: [{ actionId: "old_action", charId: "colleague", turn: 2, atAbs: 3, sceneTurn: 1, source: "story" }],
+      playerSignals: {
+        colleague: [
+          { type: "rejection", strength: 0.8, turn: 2, atAbs: 1, sceneTurn: 0, replySeq: null, source: "rule" },
+          { type: "pause", strength: 0.5, turn: 3, atAbs: 2, sceneTurn: 1, replySeq: null, source: "rule" }
+        ],
+        shopkeeper: [
+          { type: "initiative", strength: 0.6, turn: 1, atAbs: 1, sceneTurn: 0, replySeq: null, source: "rule" }
+        ]
+      },
+      lastMeta: { colleague: { actionTurn: 4, replySeq: 10, actionIntent: "上一轮动作意图" } },
+      lastSelection: { colleague: { actionId: "old_action", charId: "colleague", turn: 3, atAbs: 2 } }
+    };
+    const beforeAction = JSON.stringify(s.actionState);
+    const beforeLog = JSON.stringify(s.log);
+    const text = "不要碰我";
+    const route = SD.routePlayerInput(s, text);
+    assert.strictEqual(route.ok, true, JSON.stringify(route));
+    assert.strictEqual(route.kind, "story_performance");
+    assert.ok(route.actionStateRollback && route.actionStateRollback.hadActionState === true);
+    assert.strictEqual(s.actionState.turn, 5, "routePlayerInput 先按阶段 C 规则推进动作轮次");
+    assert.ok(s.actionState.playerSignals.colleague.some((g) => g.turn === 5 && g.type === "rejection"), "本次输入应新增拒绝信号");
+
+    const origAppend = M.appendBatch;
+    const origRun = PR.run;
+    let appendCalls = 0, runCalls = 0, failedHook = null;
+    M.appendBatch = function () { appendCalls += 1; return { ok: false, code: "DISK_FULL", message: "模拟磁盘空间不足" }; };
+    PR.run = async function () { runCalls += 1; return { ok: true, committed: true, saved: true }; };
+    let res;
+    try {
+      res = await G.UI.runStoryPerformanceInput(s, route, text, {
+        onAppendFailed: function (prep) { failedHook = prep; }
+      });
+    } finally {
+      M.appendBatch = origAppend;
+      PR.run = origRun;
+    }
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.phase, "append");
+    assert.strictEqual(res.code, "DISK_FULL");
+    assert.strictEqual(appendCalls, 1, "应尝试写入一次玩家消息");
+    assert.strictEqual(runCalls, 0, "日志写入失败绝不能调用 PerformanceRunner.run()");
+    assert.strictEqual(failedHook, res, "失败回调应拿到完整事务结果，供 UI 恢复输入并提示");
+    assert.strictEqual(res.restoreText, text, "必须保留原始玩家输入文本供重新提交");
+    assert.strictEqual(res.rolledBack, true);
+    assert.ok(res.message.indexOf("玩家输入写入日志失败：") === 0 && res.message.indexOf("模拟磁盘空间不足") >= 0, res.message);
+    assert.strictEqual(JSON.stringify(s.log), beforeLog, "玩家日志不得新增半条记录，旧日志必须原样保留");
+    assert.strictEqual(JSON.stringify(s.actionState), beforeAction, "actionState 必须精确恢复到本次输入前（含旧 turn / recent / 旧信号 / lastMeta / lastSelection）");
+    assert.strictEqual(s.actionState.turn, 4);
+    assert.ok(!s.actionState.playerSignals.colleague.some((g) => g.turn === 5), "本次新增拒绝信号必须已回滚");
+    assert.strictEqual(s.actionState.playerSignals.colleague.filter((g) => g.type === "rejection").length, 1, "此前已有的拒绝信号不能被误删");
+
+    // 边界：输入前根本没有 actionState 时，回滚应删除本次新建的 actionState，而不是留下空壳
+    delete s.actionState;
+    const route2 = SD.routePlayerInput(s, "我先走了");
+    assert.strictEqual(route2.ok, true, JSON.stringify(route2));
+    assert.strictEqual(route2.kind, "story_performance");
+    assert.ok(s.actionState && s.actionState.turn === 1, "route 临时创建了 actionState");
+    let runCalls2 = 0;
+    M.appendBatch = function () { return { ok: false, code: "QUOTA_EXCEEDED", message: "模拟存储配额不足" }; };
+    PR.run = async function () { runCalls2 += 1; return { ok: true }; };
+    let res2;
+    try {
+      res2 = await G.UI.beginStoryPerformanceInput(s, route2, "我先走了");
+    } finally {
+      M.appendBatch = origAppend;
+      PR.run = origRun;
+    }
+    assert.strictEqual(res2.ok, false);
+    assert.strictEqual(res2.rolledBack, true);
+    assert.strictEqual(s.actionState, undefined, "原本没有 actionState 时，失败回滚不得留下本次新建的动作状态");
+    assert.strictEqual(runCalls2, 0);
+    assert.strictEqual(JSON.stringify(s.log), beforeLog);
+  });
+
+  await test("T94 阶段D.1 DUPLICATE_BATCH 幂等：玩家消息不重复追加、不回滚动作状态、继续正常调用 PerformanceRunner.run()", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, M = G.Memory, PR = G.PerformanceRunner;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.d1.duplicate";
+    assert.strictEqual((await SE.importPack(p, { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, p.packId, { force: true }).ok, true);
+    s.actionState = { turn: 2, recent: [], playerSignals: { colleague: [{ type: "pause", strength: 0.7, turn: 1, atAbs: 0, sceneTurn: 0, replySeq: null, source: "rule" }] }, lastMeta: {}, lastSelection: {} };
+
+    const text = "先暂停一下";
+    const route = SD.routePlayerInput(s, text);
+    assert.strictEqual(route.ok, true, JSON.stringify(route));
+    assert.strictEqual(route.kind, "story_performance");
+    // 第一次真实写入玩家消息（模拟“玩家消息已存在”的状态）
+    const first = G.UI.beginStoryPerformanceInput(s, route, text);
+    assert.strictEqual(first.ok, true, JSON.stringify(first));
+    assert.strictEqual(first.duplicate, false);
+    const logAfterFirst = JSON.stringify(s.log);
+    const actionAfterRoute = JSON.stringify(s.actionState);
+    assert.strictEqual(s.log.filter((r) => r.kind === "say" && r.speaker === "player").length, 1);
+    assert.strictEqual(s.actionState.turn, 3, "首次写入成功不回滚动作状态");
+    assert.ok(s.actionState.playerSignals.colleague.some((g) => g.turn === 3 && g.type === "pause"), "首次成功不回滚本次信号");
+
+    // 第二次写入返回 DUPLICATE_BATCH：按幂等成功处理，不重复追加、不回滚，继续跑演绎
+    const origAppend = M.appendBatch;
+    const origRun = PR.run;
+    let appendCalls = 0, runCalls = 0, runPlan = null, failed = false;
+    M.appendBatch = function () { appendCalls += 1; return { ok: false, code: "DUPLICATE_BATCH", message: "玩家消息批次已存在" }; };
+    PR.run = async function (plan) { runCalls += 1; runPlan = plan; return { ok: true, committed: true, saved: true }; };
+    let res;
+    try {
+      res = await G.UI.runStoryPerformanceInput(s, route, text, {
+        onAppendFailed: function () { failed = true; }
+      });
+    } finally {
+      M.appendBatch = origAppend;
+      PR.run = origRun;
+    }
+    assert.strictEqual(res.ok, true, JSON.stringify(res));
+    assert.strictEqual(res.phase, "run");
+    assert.strictEqual(res.prep.duplicate, true, "DUPLICATE_BATCH 应被识别为幂等成功");
+    assert.strictEqual(failed, false, "重复批次不得走失败回滚分支");
+    assert.strictEqual(appendCalls, 1);
+    assert.strictEqual(runCalls, 1, "重复写入按幂等成功后应继续调用 PerformanceRunner.run()");
+    assert.strictEqual(runPlan, route.plan);
+    assert.strictEqual(JSON.stringify(s.log), logAfterFirst, "不得因为重复提交产生第二条玩家消息或任何新日志");
+    assert.strictEqual(s.log.filter((r) => r.kind === "say" && r.speaker === "player").length, 1);
+    assert.strictEqual(JSON.stringify(s.actionState), actionAfterRoute, "重复写入不得回滚动作状态");
+    assert.strictEqual(s.actionState.turn, 3);
+  });
+
+  await test("T95 阶段D.1 成功写入后的正常演绎：先写入玩家消息，再校验 UI 清空回调，最后才调用 PerformanceRunner.run()；批次与日志结构不变", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, M = G.Memory, PR = G.PerformanceRunner;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.d1.normal";
+    assert.strictEqual((await SE.importPack(p, { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, p.packId, { force: true }).ok, true);
+    s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+
+    const text = "我坐下来，看着他们。";
+    const route = SD.routePlayerInput(s, text);
+    assert.strictEqual(route.ok, true, JSON.stringify(route));
+    assert.strictEqual(route.kind, "story_performance");
+    const plan = route.plan;
+    const expectedBid = plan.batchId + ":player";
+
+    const origAppend = M.appendBatch;
+    const origRun = PR.run;
+    const order = [];
+    let logLenAtRun = -1, playerAtRun = null, runPlan = null;
+    M.appendBatch = function () {
+      order.push("append");
+      return origAppend.apply(this, arguments);
+    };
+    PR.run = async function (planArg) {
+      order.push("run");
+      runPlan = planArg;
+      logLenAtRun = s.log.length;
+      playerAtRun = s.log.find((r) => r.kind === "say" && r.speaker === "player") || null;
+      return { ok: true, committed: true, saved: true, count: 2 };
+    };
+    let res;
+    try {
+      res = await G.UI.runStoryPerformanceInput(s, route, text, {
+        onAppendSuccess: function () { order.push("ui_clear"); },
+        onAppendFailed: function () { order.push("failed"); }
+      });
+    } finally {
+      M.appendBatch = origAppend;
+      PR.run = origRun;
+    }
+    assert.strictEqual(res.ok, true, JSON.stringify(res));
+    assert.strictEqual(res.phase, "run");
+    assert.strictEqual(res.prep.duplicate, false);
+    assert.deepStrictEqual(order, ["append", "ui_clear", "run"], "顺序必须是：写入正式日志 → UI 清空/刷新输入框 → 启动模型演绎");
+    assert.strictEqual(runPlan, plan, "传给 PerformanceRunner 的仍是原 plan，批次 ID 不变");
+    assert.strictEqual(logLenAtRun, 1, "调用模型前玩家消息已进入正式日志");
+    assert.ok(playerAtRun, "模型启动时日志里必须已经有玩家消息");
+    assert.strictEqual(playerAtRun.text, text);
+    assert.strictEqual(playerAtRun.batchId, expectedBid);
+    assert.strictEqual(playerAtRun.messageId, expectedBid + ":0");
+    assert.deepStrictEqual(J(playerAtRun.segments), [{ type: "text", content: text }]);
+    assert.deepStrictEqual(J(playerAtRun.origin), J(plan.origin));
+    assert.deepStrictEqual(J(playerAtRun.witnesses), J(plan.witnesses));
+    assert.strictEqual(s.log.filter((r) => r.kind === "say" && r.speaker === "player").length, 1, "玩家输入只写入一条，不重复追加");
+    assert.strictEqual(s.actionState.turn, 1, "成功写入保留本次动作轮次推进");
+    assert.strictEqual(s.log.length, 1);
   });
 
   /* ---------- 汇总 ---------- */

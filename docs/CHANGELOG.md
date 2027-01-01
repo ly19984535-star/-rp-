@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 阶段 D.1：演绎玩家输入事务一致性修复（2027-01-01，最新）
+
+- **问题与根因**：`js/ui.js` 的 `story_performance` 输入分支在 `appendStoryPlayerInput()` 写入失败后只 toast，仍继续 `PerformanceRunner.run(plan)`；且 `StoryDirector.routePlayerInput()` 已提前递增 `actionState.turn` 并写入拒绝/暂停/离开等规则信号，失败后会遗留半轮状态。
+- **最小修复**：`js/story-director.js` 的 `routePlayerInput()` 成功返回新增输入前动作状态快照与 `rollbackPlayerInputActionState(s, route)`，仅在本次确有修改时精确恢复原 `actionState`（原状态不存在才删除，不重置历史状态）；`js/ui.js` 新增 `beginStoryPerformanceInput()` / `runStoryPerformanceInput()`，把玩家消息成功写入正式日志（含 `DUPLICATE_BATCH` 幂等）作为调用 `PerformanceRunner.run()` 的前置条件。失败时立即中止、不调用模型、回滚本次动作状态变化、失败提示写明原因，并在重绘后把原文恢复到输入框且聚焦；成功后才清空输入框。未修改阶段 C 核心执行机制、`NarrativeProtocol`、`PerformanceRunner`、`Memory`、角色卡/剧情包/事件包/动作包、`index.html` 与存档结构，不新增模型调用。
+- **测试**：Node 新增 T93（写入失败阻止模型调用、日志零新增、输入保留、`actionState` 精确回滚且无残留拒绝信号、错误提示）、T94（`DUPLICATE_BATCH` 幂等成功、不重复追加、不回滚、正常调用演绎）、T95（先写日志再清输入再调用 runner 的顺序与正常演绎）；`tests/run-tests.js` 的 `LOAD_FILES` 末尾加入 `js/ui.js`。浏览器冒烟新增 B22：真实入口启动 performance、正常输入落日志并调用模型；故障注入写入失败后验证无模型调用/无日志/状态与信号回滚/输入保留及错误提示、不会自动重试；恢复后原文直接重提成功，只产生一条玩家消息且进入模型上下文，动作轮次只推进一次。**测试结果**：Node **101 项**全部通过；浏览器冒烟 **160 项**全部通过（无未捕获控制台异常）。
+
 ## 本地自定义地点与云端仓库隔离系统（2027-01-01，最新）
 
 - **定位**：按《〈拾光〉本地自定义地点与云端仓库隔离系统 DeepSeek 开发委托书 v1.0》完成目标 A（本地自定义地点全链路）与目标 B（云端骨架与本地内容隔离）；不重写双池/剧情/世界状态/内容管理，不改 IndexedDB 结构，不改用户角色卡与 `stories/opening.main.json`，不修三个已知旧问题，不要服务器/构建步骤。

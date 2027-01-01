@@ -710,7 +710,22 @@ Game.StoryDirector = (function () {
       if (!pr.ok) return pr;
       return { ok: true, kind: pr.kind, route: "StoryEngine", plan: pr.plan };
     }
-    return { ok: true, kind: "story_performance", route: "PerformanceRunner.run", plan: pr.plan };
+    return {
+      ok: true, kind: "story_performance", route: "PerformanceRunner.run", plan: pr.plan,
+      // 阶段 D.1：供日志写入失败时精确回滚本次输入造成的动作状态变化（含 turn 与规则信号）
+      actionStateRollback: actionMutated ? { hadActionState: hadActionState, snapshot: actionSnap } : null
+    };
+  }
+
+  /* 阶段 D.1：玩家输入没有写入正式日志时，精确恢复 routePlayerInput 之前的 actionState。
+   * 只恢复 routePlayerInput 返回的本次快照，不删除/重置此前已有的动作状态、日志或历史信号。 */
+  function rollbackPlayerInputActionState(s, route) {
+    if (!s || typeof s !== "object") return false;
+    if (!route || route.kind !== "story_performance" || !isObj(route.actionStateRollback)) return false;
+    var rb = route.actionStateRollback;
+    if (rb.hadActionState) s.actionState = clone(rb.snapshot);
+    else delete s.actionState;
+    return true;
   }
 
   /* ---------- 阶段 D：旧节点卡片气泡落库与操作协调 ---------- */
@@ -911,6 +926,7 @@ Game.StoryDirector = (function () {
     rollActionTrigger: rollActionTrigger,
     resolveActionPolicy: resolveActionPolicy,
     planTurn: planTurn,
-    routePlayerInput: routePlayerInput
+    routePlayerInput: routePlayerInput,
+    rollbackPlayerInputActionState: rollbackPlayerInputActionState
   };
 })();
