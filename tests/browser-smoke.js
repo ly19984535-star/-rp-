@@ -2106,6 +2106,16 @@ async function main() {
         var hold = localStorage.getItem("__e0_hold") === "1";
         var reply = localStorage.getItem("__e0_reply") || "";
         function respond(){
+          var httpErr = parseInt(localStorage.getItem("__e0_http_error") || "0", 10) || 0;
+          if (httpErr) {
+            var errRaw = JSON.stringify({ error: { message: "B24 模拟模型失败" } });
+            return Promise.resolve({
+              ok: false, status: httpErr,
+              headers: { get: function(){ return "application/json"; } },
+              text: function(){ return Promise.resolve(errRaw); },
+              json: function(){ return Promise.resolve(JSON.parse(errRaw)); }
+            });
+          }
           var raw = JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] });
           return Promise.resolve({
             ok: true, status: 200,
@@ -2485,6 +2495,236 @@ async function main() {
       b26aDone.cardLogs === b26aDone.expectedCardLogs && b26aDone.domCards === b26aDone.expectedCardLogs &&
       b26aDone.logLen === b26aDone.expectedLogLen + 1 && b26aDone.runStatus === "ended" && exceptions.length === 0,
       JSON.stringify({ done: b26aDone, exceptions: exceptions }));
+
+    /* ---------- B24 失败批次提示、重试、取消与草稿保留 ---------- */
+    const b24prep = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+      s.log = []; s.seq = 0; s.story = { active: null, history: [] };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.activeInteraction = null;
+      s.settings = { mock: false, endpoint: "http://fake.local/v1", model: "fake-model", apiKey: "sk-test", maxTokens: 600, stream: false };
+      var imp = await Game.StoryEngine.importPack(${JSON.stringify(perfPackForBrowser)}, { replaceExisting: true });
+      var st = Game.StoryEngine.start(s, "browser.perf.demo", { force: true, override: true });
+      if (st.ok) {
+        var p = s.story.active.performance;
+        p.status = "ready"; p.turnCount = 0; p.pending = null; p.pendingInteraction = null;
+        p.initialStart = null; p.lastBatchId = null; p.spokenIds = []; p.closing = false; p.lastActionTurn = null; p.auxiliary = null;
+      }
+      localStorage.setItem("__e0_hold", "0");
+      localStorage.setItem("__e0_http_error", "500");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B24 初次失败不应出现。"))});
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({
+        impOk: imp.ok, impErrors: imp.errors, startOk: st.ok,
+        node: s.story.active && s.story.active.nodeId,
+        status: s.story.active && s.story.active.performance.status,
+        turn: s.story.active && s.story.active.performance.turnCount,
+        init: s.story.active && s.story.active.performance.initialStart,
+        logLen: s.log.length, actionState: JSON.stringify(s.actionState)
+      });
+    })()`));
+    ok("B24 准备真实存档：活动 performance 初始节点 ready / turnCount=0 / initialStart=null，空日志",
+      b24prep.impOk === true && b24prep.startOk === true && b24prep.node === "perf.main" && b24prep.status === "ready" &&
+      b24prep.turn === 0 && b24prep.init === null && b24prep.logLen === 0,
+      JSON.stringify(b24prep));
+
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var bar=document.getElementById('perf-fail-bar'); return !!(window.__e0Fetch && window.__e0Fetch.calls===1 && p && p.status==='failed' && p.pending && p.pending.status==='failed' && bar && document.getElementById('perf-fail-text')); })()", 9000, "B24 自动开演失败后显示持久化失败提示条");
+    await sleep(200);
+    const b24fail = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var bar = document.getElementById("perf-fail-bar");
+      var txt = document.getElementById("perf-fail-text");
+      var input = document.getElementById("say-input");
+      var btnSay = document.getElementById("btn-say");
+      var btnRetry = document.getElementById("btn-perf-retry");
+      var btnCancel = document.getElementById("btn-perf-cancel");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls,
+        status: p.status, pendingStatus: p.pending && p.pending.status, pendingAttempt: p.pending && p.pending.attempt,
+        batchId: p.pending && p.pending.batchId, error: p.pending && p.pending.error,
+        marker: p.initialStart, logLen: s.log.length, actionState: JSON.stringify(s.actionState),
+        barExists: !!bar, barText: bar ? bar.textContent : "", failText: txt ? txt.textContent : "",
+        inputDisabled: !!(input && input.disabled), placeholder: input ? input.placeholder : "",
+        sayDisabled: !!(btnSay && btnSay.disabled),
+        retryDisabled: !!(btnRetry && btnRetry.disabled), cancelDisabled: !!(btnCancel && btnCancel.disabled),
+        retryTitle: btnRetry ? btnRetry.title : "", cancelTitle: btnCancel ? btnCancel.title : ""
+      });
+    })()`));
+    ok("B24 模型失败后显示持久化失败条：错误来自 pending.error，输入可编辑且提示重试/取消，取消语义明确",
+      b24fail.calls === 1 && b24fail.status === "failed" && b24fail.pendingStatus === "failed" &&
+      b24fail.pendingAttempt === 1 && typeof b24fail.batchId === "string" && !!b24fail.batchId &&
+      !!b24fail.error && b24fail.error.code === "MODEL_HTTP_ERROR" && String(b24fail.error.message).indexOf("B24 模拟模型失败") >= 0 &&
+      b24fail.marker && b24fail.marker.batchId === b24fail.batchId && b24fail.logLen === 0 &&
+      b24fail.barExists === true && b24fail.failText.indexOf(String(b24fail.error.message)) >= 0 &&
+      b24fail.barText.indexOf("取消本轮只放弃这次失败的模型演绎批次，不会删除已经写入聊天记录的玩家消息，也不会撤销已提交的剧情进度、动作状态和历史记录。") >= 0 &&
+      b24fail.cancelTitle.indexOf("不会删除已经写入聊天记录的玩家消息") >= 0 &&
+      b24fail.retryTitle.indexOf("沿用原批次") >= 0 &&
+      b24fail.inputDisabled === false && b24fail.sayDisabled === false &&
+      b24fail.placeholder.indexOf("重试演绎") >= 0 && b24fail.placeholder.indexOf("取消本轮") >= 0 &&
+      b24fail.retryDisabled === false && b24fail.cancelDisabled === false,
+      JSON.stringify(b24fail));
+
+    // 输入新文本点击发送：不触发旧批次重试，文本不丢失，pending/日志不变
+    await evalJs(`(function(){
+      var input = document.getElementById("say-input");
+      input.value = "B24 新草稿";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await sleep(450);
+    const b24blocked = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance; var input = document.getElementById("say-input");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, inputValue: input ? input.value : "",
+        pendingStatus: p.pending && p.pending.status, batchId: p.pending && p.pending.batchId,
+        attempt: p.pending && p.pending.attempt, error: p.pending && p.pending.error,
+        logLen: s.log.length, actionState: JSON.stringify(s.actionState), status: p.status
+      });
+    })()`));
+    ok("B24 失败时输入新文本点击发送：不自动重试旧批次、不丢草稿、不改日志/pending/actionState",
+      b24blocked.calls === 1 && b24blocked.inputValue === "B24 新草稿" &&
+      b24blocked.pendingStatus === "failed" && b24blocked.batchId === b24fail.batchId && b24blocked.attempt === 1 &&
+      JSON.stringify(b24blocked.error) === JSON.stringify(b24fail.error) &&
+      b24blocked.logLen === 0 && b24blocked.actionState === b24fail.actionState && b24blocked.status === "failed",
+      JSON.stringify(b24blocked));
+
+    // 点击重试演绎：沿用原 batchId、attempt 增加、不重写玩家消息、草稿保留；再次失败仍显示失败条
+    await evalJs(`(function(){ var b = document.getElementById("btn-perf-retry"); if (b) b.click(); return !!b; })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var b=document.getElementById('btn-perf-retry'); return !!(window.__e0Fetch && window.__e0Fetch.calls===2 && p && p.pending && p.pending.status==='failed' && p.pending.attempt===2 && b && !b.disabled); })()", 9000, "B24 点击重试后再次失败并恢复失败条");
+    await sleep(200);
+    const b24retry = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var input = document.getElementById("say-input"); var bar = document.getElementById("perf-fail-bar");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, inputValue: input ? input.value : "",
+        pendingStatus: p.pending && p.pending.status, batchId: p.pending && p.pending.batchId,
+        attempt: p.pending && p.pending.attempt, error: p.pending && p.pending.error,
+        logLen: s.log.length, barExists: !!bar, marker: p.initialStart,
+        actionState: JSON.stringify(s.actionState)
+      });
+    })()`));
+    ok("B24 点击重试演绎：沿用原 batchId、attempt=2、不重复写玩家消息、草稿保留，再次失败仍显示失败条",
+      b24retry.calls === 2 && b24retry.inputValue === "B24 新草稿" &&
+      b24retry.pendingStatus === "failed" && b24retry.batchId === b24fail.batchId && b24retry.attempt === 2 &&
+      !!b24retry.error && b24retry.error.code === "MODEL_HTTP_ERROR" &&
+      b24retry.logLen === 0 && b24retry.barExists === true &&
+      b24retry.marker && b24retry.marker.batchId === b24fail.batchId &&
+      b24retry.actionState === b24fail.actionState,
+      JSON.stringify(b24retry));
+
+    // 点击取消本轮：pending 清空、失败条消失、日志/actionState/initialStart/草稿保留
+    await evalJs(`(function(){ var b = document.getElementById("btn-perf-cancel"); if (b) b.click(); return !!b; })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(p && p.pending===null && !document.getElementById('perf-fail-bar')); })()", 9000, "B24 点击取消后 pending 清空、失败条消失");
+    await sleep(250);
+    const b24cancel = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance; var input = document.getElementById("say-input");
+      return JSON.stringify({
+        pending: p.pending, status: p.status, inputValue: input ? input.value : "",
+        inputDisabled: !!(input && input.disabled), logLen: s.log.length,
+        actionState: JSON.stringify(s.actionState), marker: p.initialStart,
+        barExists: !!document.getElementById("perf-fail-bar")
+      });
+    })()`));
+    ok("B24 点击取消本轮：只清当前 failed pending，失败条消失，草稿与 initialStart/日志/actionState 保留",
+      b24cancel.pending === null && b24cancel.status === "ready" &&
+      b24cancel.inputValue === "B24 新草稿" && b24cancel.inputDisabled === false &&
+      b24cancel.logLen === 0 && b24cancel.actionState === b24fail.actionState &&
+      b24cancel.marker && b24cancel.marker.batchId === b24fail.batchId && b24cancel.barExists === false,
+      JSON.stringify(b24cancel));
+
+    // 用草稿重新发送：生成新 batchId、玩家消息只新增一条、演绎成功
+    await evalJs(`(function(){
+      localStorage.setItem("__e0_http_error", "0");
+      localStorage.setItem("__e0_hold", "0");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B24 新输入成功。"))});
+      var input = document.getElementById("say-input");
+      input.value = "B24 新草稿";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(window.__e0Fetch && window.__e0Fetch.calls===3 && p && p.status==='awaiting_player' && p.pending===null && s.log.length===3 && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent.indexOf('B24 新输入成功。')>=0; })); })()", 9000, "B24 取消后用草稿重新发送成功");
+    await sleep(300);
+    const b24resend = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance; var input = document.getElementById("say-input");
+      var players = s.log.filter(function(r){ return r.kind === "say" && (r.speaker === "player" || r.speakerId === "player"); });
+      var modelRecs = s.log.filter(function(r){ return !(r.kind === "say" && (r.speaker === "player" || r.speakerId === "player")); });
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, status: p.status, pending: p.pending, logLen: s.log.length,
+        playerCount: players.length, playerText: players[0] && players[0].text,
+        playerBatch: players[0] && players[0].batchId,
+        lastBatchId: p.lastBatchId, modelBatches: modelRecs.map(function(r){ return r.batchId; }),
+        marker: p.initialStart, inputValue: input ? input.value : "",
+        actionTurn: s.actionState && s.actionState.turn
+      });
+    })()`));
+    const b24newBid = b24resend.lastBatchId;
+    ok("B24 取消后用草稿重新发送：生成新 batchId、玩家消息只新增一条并保留草稿文本、演绎成功且 initialStart 不变",
+      b24resend.calls === 3 && b24resend.status === "awaiting_player" && b24resend.pending === null &&
+      b24resend.logLen === 3 && b24resend.playerCount === 1 && b24resend.playerText === "B24 新草稿" &&
+      !!b24newBid && b24newBid !== b24fail.batchId && b24resend.playerBatch === b24newBid + ":player" &&
+      b24resend.modelBatches.length === 2 && b24resend.modelBatches.every(function(x){ return x === b24newBid; }) &&
+      b24resend.marker && b24resend.marker.batchId === b24fail.batchId &&
+      b24resend.inputValue === "" && b24resend.actionTurn === 1,
+      JSON.stringify(b24resend));
+
+    // 再制造一次失败，刷新后失败条仍在、不自动重试模型请求、日志不变
+    await evalJs(`(function(){
+      localStorage.setItem("__e0_http_error", "500");
+      var input = document.getElementById("say-input");
+      input.value = "B24 刷新前失败输入";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(window.__e0Fetch && window.__e0Fetch.calls===4 && p && p.status==='failed' && p.pending && p.pending.status==='failed' && p.pending.batchId !== " + JSON.stringify(b24newBid) + " && document.getElementById('perf-fail-bar')); })()", 9000, "B24 刷新前第二回合失败并显示失败条");
+    await sleep(250);
+    const b24secondFail = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, batchId: p.pending && p.pending.batchId,
+        attempt: p.pending && p.pending.attempt, error: p.pending && p.pending.error,
+        logLen: s.log.length, logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.batchId || "") + ":" + String(r.kind || ""); }).join("|"),
+        marker: p.initialStart
+      });
+    })()`));
+    ok("B24 第二回合失败：新 batchId、写入一条玩家消息后模型失败不再写演绎日志",
+      b24secondFail.calls === 4 && typeof b24secondFail.batchId === "string" && b24secondFail.batchId !== b24newBid &&
+      b24secondFail.attempt === 1 && b24secondFail.error && b24secondFail.error.code === "MODEL_HTTP_ERROR" &&
+      b24secondFail.logLen === 4 && b24secondFail.marker && b24secondFail.marker.batchId === b24fail.batchId,
+      JSON.stringify(b24secondFail));
+
+    await evalJs(`(function(){ localStorage.setItem("__e0_http_error", "0"); localStorage.setItem("__e0_hold", "0"); return true; })()`);
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var bar=document.getElementById('perf-fail-bar'); return !!(window.__e0Fetch && window.__e0Fetch.calls===0 && p && p.pending && p.pending.status==='failed' && bar && document.getElementById('perf-fail-text')); })()", 9000, "B24 刷新后保留失败条且不自动重试模型");
+    await sleep(350);
+    const b24reload = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var input = document.getElementById("say-input"); var bar = document.getElementById("perf-fail-bar");
+      var txt = document.getElementById("perf-fail-text");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, pendingStatus: p.pending && p.pending.status,
+        batchId: p.pending && p.pending.batchId, error: p.pending && p.pending.error,
+        barExists: !!bar, failText: txt ? txt.textContent : "",
+        logLen: s.log.length,
+        logSig: s.log.map(function(r){ return String(r.seq || "") + ":" + String(r.messageId || "") + ":" + String(r.batchId || "") + ":" + String(r.kind || ""); }).join("|"),
+        inputDisabled: !!(input && input.disabled), inputValue: input ? input.value : "",
+        placeholder: input ? input.placeholder : "", marker: p.initialStart,
+        playerCount: s.log.filter(function(r){ return r.kind === "say" && (r.speaker === "player" || r.speakerId === "player"); }).length
+      });
+    })()`));
+    ok("B24 刷新后：失败条仍来自持久化 pending.error，模型零调用、不自动重试、日志/marker 不变",
+      b24reload.calls === 0 && b24reload.pendingStatus === "failed" &&
+      b24reload.batchId === b24secondFail.batchId &&
+      JSON.stringify(b24reload.error) === JSON.stringify(b24secondFail.error) &&
+      b24reload.barExists === true && b24reload.failText.indexOf(String(b24secondFail.error.message)) >= 0 &&
+      b24reload.logLen === b24secondFail.logLen && b24reload.logSig === b24secondFail.logSig &&
+      b24reload.inputDisabled === false && b24reload.inputValue === "" &&
+      b24reload.placeholder.indexOf("重试演绎") >= 0 && b24reload.placeholder.indexOf("取消本轮") >= 0 &&
+      b24reload.marker && b24reload.marker.batchId === b24fail.batchId && b24reload.playerCount === 2 &&
+      exceptions.length === 0,
+      JSON.stringify({ done: b24reload, exceptions: exceptions }));
 
     console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
     cleanup();

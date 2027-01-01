@@ -10169,6 +10169,179 @@ async function main() {
     assert.strictEqual(rlCalls, 0, "requesting 恢复后的 failed pending 不得自动开演");
   });
 
+  await test("T99 E0-C 失败批次重试/取消：同 batchId 重试、attempt 递增、不重写玩家消息；cancel 只清 failed pending，保留日志/actionState/互动与辅助历史/剧情进度/initialStart，取消后新输入换新 batchId", async () => {
+    const { G, s } = await setupE0Perf("pack.e0.t99", (p) => {
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      n.actionPolicy = { allow: true, preferredActionRate: 0.45, characters: ["colleague"], categories: ["daily"], forbiddenActionIds: ["share_memory"], maxActionsPerTurn: 1 };
+      n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 3, maxPerTurn: 1, allowRepeat: true };
+    });
+    const SE = G.StoryEngine, SD = G.StoryDirector, PR = G.PerformanceRunner, IE = G.InteractionEvents, UI = G.UI;
+    const origRoll = G.PoolEngine.roll;
+    G.PoolEngine.roll = function () { return 0; };
+    let nextCall = null;
+    let callCount = 0;
+    G.Model.call = async function () {
+      callCount += 1;
+      return nextCall;
+    };
+    function okReply(text) {
+      return { ok: true, text: e0PerfReply("awaiting_player", text), entry: { response: { finish_reason: "stop" } } };
+    }
+    function progressOf(run) {
+      const p = run.performance;
+      return JSON.stringify({
+        runId: run.runId, packId: run.packId, nodeId: run.nodeId, visitSeq: run.visitSeq, status: run.status,
+        turnCount: p.turnCount, spokenIds: p.spokenIds, lastBatchId: p.lastBatchId,
+        auxiliary: p.auxiliary, initialStart: p.initialStart, pendingInteraction: p.pendingInteraction,
+        closing: p.closing, closingReason: p.closingReason, lastActionTurn: p.lastActionTurn,
+        lastPerformanceBatchId: run.lastPerformanceBatchId
+      });
+    }
+    try {
+      // 1) 正常初始开演：提交后得到 initialStart、已提交动作/辅助历史与剧情进度
+      nextCall = okReply("初始开演。");
+      const initRes = await PR.ensureInitialTurn(s);
+      assert.strictEqual(initRes.ok, true, JSON.stringify(initRes));
+      assert.strictEqual(initRes.started, true);
+      const perf = s.story.active.performance;
+      assert.ok(perf.initialStart && typeof perf.initialStart === "object");
+      const initialBid = perf.initialStart.batchId;
+      const initialStartJson = JSON.stringify(perf.initialStart);
+      assert.strictEqual(s.log.length, 2);
+      assert.strictEqual(perf.turnCount, 1);
+      const ie = IE.ensureState(s);
+      ie.recent.push({
+        eventId: "evt.e0.committed", category: "daily", place: s.place, slot: s.slotIndex, day: s.day,
+        participants: ["colleague"], startedTurn: 1, endedTurn: 1, status: "ended", endReason: "test", source: "manual"
+      });
+      assert.ok(perf.auxiliary && perf.auxiliary.turnCount === 1, "初始开演应记录已提交辅助事件");
+      const committedAuxInitial = JSON.stringify(perf.auxiliary);
+
+      // 2) 玩家回合失败 → 重试失败（attempt 递增、同 batchId）→ 重试成功（不重写玩家消息、清 pending）
+      const pText = "我看向窗外。";
+      const route1 = SD.routePlayerInput(s, pText);
+      assert.strictEqual(route1.ok, true, JSON.stringify(route1));
+      assert.strictEqual(route1.kind, "story_performance");
+      const failBid = route1.plan.batchId;
+      assert.notStrictEqual(failBid, initialBid);
+      const prep1 = UI.beginStoryPerformanceInput(s, route1, pText);
+      assert.strictEqual(prep1.ok, true, JSON.stringify(prep1));
+      assert.strictEqual(prep1.duplicate, false);
+      assert.strictEqual(s.log.length, 3, "玩家消息只写入一次");
+      const playerRec1 = s.log[s.log.length - 1];
+      assert.strictEqual(playerRec1.batchId, failBid + ":player");
+      assert.strictEqual(playerRec1.text, pText);
+      const actionAfterRoute1 = JSON.stringify(s.actionState);
+      assert.ok(s.actionState && s.actionState.turn >= 1, "routePlayerInput 应记录本次动作轮次");
+
+      nextCall = { ok: false, status: 500, error: "模拟模型失败" };
+      let r = await PR.run(route1.plan);
+      assert.strictEqual(r.ok, false);
+      assert.strictEqual(r.code, "MODEL_HTTP_ERROR");
+      assert.strictEqual(perf.pending.status, "failed");
+      assert.strictEqual(perf.pending.batchId, failBid);
+      assert.strictEqual(perf.pending.attempt, 1);
+      assert.strictEqual(s.log.length, 3, "失败不得写演绎日志");
+      assert.strictEqual(JSON.stringify(s.actionState), actionAfterRoute1, "失败不得改变已记录动作状态");
+      assert.strictEqual(perf.turnCount, 1);
+
+      nextCall = { ok: false, status: 503, error: "模拟重试仍失败" };
+      r = await PR.retry(s);
+      assert.strictEqual(r.ok, false);
+      assert.strictEqual(r.code, "MODEL_HTTP_ERROR");
+      assert.strictEqual(perf.pending.status, "failed");
+      assert.strictEqual(perf.pending.batchId, failBid, "retry 必须沿用原 batchId");
+      assert.strictEqual(perf.pending.attempt, 2, "retry 应递增 attempt");
+      assert.strictEqual(s.log.length, 3, "retry 失败不得重复写入玩家消息");
+      assert.strictEqual(s.log.filter((x) => x.kind === "say" && (x.speakerId === "player" || x.speaker === "player")).length, 1);
+      assert.strictEqual(JSON.stringify(s.actionState), actionAfterRoute1);
+
+      nextCall = okReply("重试成功。");
+      r = await PR.retry(s);
+      assert.strictEqual(r.ok, true, JSON.stringify(r));
+      assert.strictEqual(perf.pending, null, "重试成功后 pending 应清理");
+      assert.strictEqual(perf.status, "awaiting_player");
+      assert.strictEqual(perf.turnCount, 2);
+      assert.strictEqual(s.log.length, 5, "重试成功追加两条演绎消息");
+      assert.ok(s.log.slice(3).every((x) => x.batchId === failBid), "重试提交使用原 batchId");
+      assert.strictEqual(s.log.filter((x) => x.kind === "say" && (x.speakerId === "player" || x.speaker === "player")).length, 1, "重试不得重复写入玩家消息");
+      assert.strictEqual(s.log.filter((x) => x.text === pText).length, 1);
+      assert.strictEqual(JSON.stringify(perf.initialStart), initialStartJson, "重试不得改变 initialStart");
+      assert.strictEqual(JSON.stringify(perf.auxiliary), committedAuxInitial, "重试不得清除已提交的辅助事件快照");
+
+      // 3) 再开一个玩家回合失败，准备验证 cancel 边界
+      const pText2 = "再等一会儿。";
+      const route2 = SD.routePlayerInput(s, pText2);
+      assert.strictEqual(route2.ok, true, JSON.stringify(route2));
+      assert.strictEqual(route2.kind, "story_performance");
+      const cancelBid = route2.plan.batchId;
+      assert.notStrictEqual(cancelBid, failBid);
+      const prep2 = UI.beginStoryPerformanceInput(s, route2, pText2);
+      assert.strictEqual(prep2.ok, true, JSON.stringify(prep2));
+      assert.strictEqual(prep2.duplicate, false);
+      assert.strictEqual(s.log.length, 6, "第二回合玩家消息新增一条");
+      assert.strictEqual(s.log[s.log.length - 1].batchId, cancelBid + ":player");
+
+      nextCall = { ok: false, status: 500, error: "模拟第二回合失败" };
+      r = await PR.run(route2.plan);
+      assert.strictEqual(r.ok, false);
+      assert.strictEqual(perf.pending.status, "failed");
+      assert.strictEqual(perf.pending.batchId, cancelBid);
+      assert.strictEqual(perf.pending.attempt, 1);
+
+      const logBeforeCancel = JSON.stringify(s.log);
+      const actionBeforeCancel = JSON.stringify(s.actionState);
+      const ieBeforeCancel = JSON.stringify(IE.ensureState(s));
+      const progressBeforeCancel = progressOf(s.story.active);
+      const committedAuxBefore = JSON.stringify(perf.auxiliary);
+      const playerCountBefore = s.log.filter((x) => x.kind === "say" && (x.speakerId === "player" || x.speaker === "player")).length;
+
+      // requesting 不能取消
+      const failedPendingClone = JSON.parse(JSON.stringify(perf.pending));
+      perf.pending.status = "requesting";
+      perf.status = "requesting";
+      const busyCancel = await PR.cancel(s);
+      assert.strictEqual(busyCancel.ok, false, "requesting 取消必须被拒绝");
+      assert.strictEqual(busyCancel.code, "BUSY_CURRENT_TURN");
+      assert.strictEqual(perf.pending && perf.pending.status, "requesting", "拒绝取消不得清掉 requesting pending");
+      perf.pending = failedPendingClone;
+      perf.status = "failed";
+
+      // 真正 cancel：只清当前 failed pending，保留已提交日志/动作/互动历史/辅助历史/剧情进度/initialStart
+      const cancelRes = await PR.cancel(s);
+      assert.strictEqual(cancelRes.ok, true, JSON.stringify(cancelRes));
+      assert.strictEqual(cancelRes.cancelled, true);
+      assert.strictEqual(perf.pending, null, "cancel 应清空当前 failed pending");
+      assert.strictEqual(perf.status, "awaiting_player");
+      assert.strictEqual(JSON.stringify(s.log), logBeforeCancel, "cancel 不得删除或改动已提交日志（含玩家消息）");
+      assert.strictEqual(s.log.filter((x) => x.kind === "say" && (x.speakerId === "player" || x.speaker === "player")).length, playerCountBefore);
+      assert.strictEqual(JSON.stringify(s.actionState), actionBeforeCancel, "cancel 不得改动 actionState");
+      assert.strictEqual(JSON.stringify(IE.ensureState(s)), ieBeforeCancel, "cancel 不得改动互动事件历史与已提交辅助事件历史");
+      assert.strictEqual(JSON.stringify(perf.auxiliary), committedAuxBefore, "cancel 不得误清已提交的辅助事件快照");
+      assert.strictEqual(progressOf(s.story.active), progressBeforeCancel, "cancel 不得改动已提交剧情进度");
+      assert.strictEqual(JSON.stringify(perf.initialStart), initialStartJson, "cancel 不得清除 initialStart");
+
+      // 4) 取消后新输入：候选 batchId 与旧失败玩家消息冲突时必须换成新 batchId，只新增一条玩家消息
+      const pText3 = "新的一段输入。";
+      const route3 = SD.routePlayerInput(s, pText3);
+      assert.strictEqual(route3.ok, true, JSON.stringify(route3));
+      assert.strictEqual(route3.kind, "story_performance");
+      const prep3 = UI.beginStoryPerformanceInput(s, route3, pText3);
+      assert.strictEqual(prep3.ok, true, JSON.stringify(prep3));
+      assert.strictEqual(prep3.duplicate, false, "取消后新输入不得被当作旧批次重复提交");
+      assert.notStrictEqual(route3.plan.batchId, cancelBid, "取消后新输入必须生成新 batchId");
+      assert.notStrictEqual(route3.plan.batchId, failBid);
+      assert.strictEqual(s.log.length, 7, "新输入只新增一条玩家消息");
+      const playerRec3 = s.log[s.log.length - 1];
+      assert.strictEqual(playerRec3.text, pText3);
+      assert.strictEqual(playerRec3.batchId, route3.plan.batchId + ":player");
+      assert.strictEqual(s.log.filter((x) => x.kind === "say" && (x.speakerId === "player" || x.speaker === "player")).length, playerCountBefore + 1);
+      assert.strictEqual(JSON.stringify(perf.initialStart), initialStartJson, "新输入不得清除 initialStart");
+    } finally {
+      G.PoolEngine.roll = origRoll;
+    }
+  });
+
   /* ---------- 汇总 ---------- */
 
 

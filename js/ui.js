@@ -727,6 +727,25 @@ Game.UI = (function () {
 
   /* ---------- 大世界：完整 RP ---------- */
 
+  function perfFailureBarHTML(s) {
+    var run = (Game.StoryEngine && typeof Game.StoryEngine.getActive === "function") ? Game.StoryEngine.getActive(s) : null;
+    var perf = run && run.performance && typeof run.performance === "object" ? run.performance : null;
+    var pend = perf && perf.pending && typeof perf.pending === "object" ? perf.pending : null;
+    if (!pend || pend.status !== "failed") return "";
+    var er = pend.error && typeof pend.error === "object" ? pend.error : {};
+    var msg = er.message || er.code || "上一段演绎失败";
+    var bid = typeof pend.batchId === "string" ? pend.batchId : "";
+    var cancelNote = "取消本轮只放弃这次失败的模型演绎批次，不会删除已经写入聊天记录的玩家消息，也不会撤销已提交的剧情进度、动作状态和历史记录。";
+    return '<div id="perf-fail-bar" class="perf-fail-bar">' +
+      '<div id="perf-fail-text" class="perf-fail-text">' + esc(msg) +
+      (bid ? ' <span class="perf-fail-bid">批次：' + esc(bid) + '</span>' : '') + '</div>' +
+      '<div class="perf-fail-note">' + esc(cancelNote) + '</div>' +
+      '<div class="perf-fail-actions">' +
+      '<button id="btn-perf-retry" type="button"' + (busy ? " disabled" : "") + ' title="继续执行原来失败的这一批模型演绎，沿用原批次，不会重复写入玩家消息">重试演绎</button>' +
+      '<button id="btn-perf-cancel" type="button"' + (busy ? " disabled" : "") + ' title="' + esc(cancelNote) + '">取消本轮</button>' +
+      '</div></div>';
+  }
+
   function renderWorldPanel(s) {
     var p = Game.State.placeById(s.place);
     var present = Game.State.presentChars();
@@ -736,8 +755,10 @@ Game.UI = (function () {
       '<div class="chead-sub">公共频道 · 这里发生的一切都是当面 RP（旁白 / 动作 / 台词）；在场的人都能听见</div></div>' +
       '</div>';
 
+    var failBar = perfFailureBarHTML(s);
     var html = head +
       '<div id="chat-scroll" class="chat-scroll"><div id="dialog" class="dialog"></div></div>' +
+      failBar +
       '<div class="chat-foot">' +
       '<div id="chat-modes" class="chat-modes"></div>' +
       '<div class="composer"><input id="say-input" type="text" autocomplete="off" placeholder="输入对白、动作描写或旁白……">' +
@@ -754,6 +775,10 @@ Game.UI = (function () {
     fillComposer(s);
 
     $("btn-say").onclick = onSay;
+    var btnRetry = $("btn-perf-retry");
+    if (btnRetry) btnRetry.onclick = onPerformanceRetry;
+    var btnCancel = $("btn-perf-cancel");
+    if (btnCancel) btnCancel.onclick = onPerformanceCancel;
     var input = $("say-input");
     input.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
@@ -849,6 +874,9 @@ Game.UI = (function () {
    * 失败则精确回滚 routePlayerInput 造成的动作状态变化，并返回恢复输入所需的信息。 */
   function beginStoryPerformanceInput(s, route, text) {
     var plan = route && route.plan ? route.plan : {};
+    if (Game.PerformanceRunner && typeof Game.PerformanceRunner.preparePlayerPlanBatchId === "function") {
+      try { Game.PerformanceRunner.preparePlayerPlanBatchId(s, plan); } catch (ePrep) { /* 批次 ID 避让失败不阻断原写入流程 */ }
+    }
     var appendRes;
     try {
       appendRes = appendStoryPlayerInput(s, plan, text);
@@ -940,6 +968,103 @@ Game.UI = (function () {
       scrollBottom();
       return out;
     });
+  }
+
+  async function onPerformanceRetry() {
+    if (busy) return null;
+    var sNow = Game.State.get();
+    var run = Game.StoryEngine && Game.StoryEngine.getActive ? Game.StoryEngine.getActive(sNow) : null;
+    var perf = run && run.performance && typeof run.performance === "object" ? run.performance : null;
+    if (!perf || !perf.pending || perf.pending.status !== "failed") {
+      toast("当前没有可重试的失败演绎批次");
+      render();
+      scrollBottom();
+      return null;
+    }
+    var inputBefore = $("say-input");
+    var draft = inputBefore ? inputBefore.value : "";
+    busy = true;
+    live = null;
+    hideError();
+    var retryPromise;
+    try {
+      retryPromise = Promise.resolve(Game.PerformanceRunner.retry(sNow));
+    } catch (e) {
+      retryPromise = Promise.resolve({ ok: false, code: "RETRY_FAILED", message: (e && e.message) || String(e) });
+    }
+    render();
+    scrollBottom();
+    var retryRes = null;
+    try {
+      retryRes = await retryPromise;
+      if (!retryRes || !retryRes.ok) {
+        toast("重试失败：" + ((retryRes && (retryRes.message || retryRes.code)) || "未知错误"));
+        ensureStoryBubbleAfterNode(sNow);
+      } else {
+        if (retryRes.saved === false) toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+        await ensureInitialStoryPerformance(sNow);
+      }
+    } catch (e2) {
+      toast("重试出错：" + ((e2 && e2.message) || e2));
+      ensureStoryBubbleAfterNode(sNow);
+    }
+    busy = false;
+    render();
+    scrollBottom();
+    var inputAfter = $("say-input");
+    if (inputAfter) {
+      inputAfter.value = draft;
+      try { inputAfter.focus(); } catch (eFocus) { /* 忽略 */ }
+    }
+    return retryRes;
+  }
+
+  async function onPerformanceCancel() {
+    if (busy) return null;
+    var sNow = Game.State.get();
+    var run = Game.StoryEngine && Game.StoryEngine.getActive ? Game.StoryEngine.getActive(sNow) : null;
+    var perf = run && run.performance && typeof run.performance === "object" ? run.performance : null;
+    if (!perf || !perf.pending || perf.pending.status !== "failed") {
+      toast("当前没有可取消的失败演绎批次");
+      render();
+      scrollBottom();
+      return null;
+    }
+    var inputBefore = $("say-input");
+    var draft = inputBefore ? inputBefore.value : "";
+    busy = true;
+    live = null;
+    hideError();
+    var cancelPromise;
+    try {
+      cancelPromise = Promise.resolve(Game.PerformanceRunner.cancel(sNow));
+    } catch (e) {
+      cancelPromise = Promise.resolve({ ok: false, code: "CANCEL_FAILED", message: (e && e.message) || String(e) });
+    }
+    render();
+    scrollBottom();
+    var cancelRes = null;
+    try {
+      cancelRes = await cancelPromise;
+      if (!cancelRes || !cancelRes.ok) {
+        toast("取消失败：" + ((cancelRes && (cancelRes.message || cancelRes.code)) || "未知错误"));
+      } else {
+        toast("已取消这次失败的模型演绎批次；已写入聊天记录的玩家消息、剧情进度和历史记录都保留。");
+      }
+      ensureStoryBubbleAfterNode(sNow);
+    } catch (e2) {
+      toast("取消出错：" + ((e2 && e2.message) || e2));
+      ensureStoryBubbleAfterNode(sNow);
+    }
+    busy = false;
+    render();
+    scrollBottom();
+    var inputAfter = $("say-input");
+    if (inputAfter) {
+      inputAfter.value = draft;
+      try { inputAfter.focus(); } catch (eFocus2) { /* 忽略 */ }
+    }
+    return cancelRes;
   }
 
   function onStoryStarted() {
@@ -1094,14 +1219,15 @@ Game.UI = (function () {
         if (perfStatus === "requesting" || story.pendingStatus === "requesting") {
           disabled = true;
           placeholder = "剧情演绎进行中，请稍候…";
+        } else if (perfStatus === "failed" || story.pendingStatus === "failed") {
+          disabled = false;
+          placeholder = "上一段演绎失败：请点击上方「重试演绎」或「取消本轮」；新输入内容会保留。";
         } else if (waitingInteraction) {
           disabled = true;
           placeholder = "请在上方剧情消息气泡里做出选择或输入";
-        } else if (perfStatus === "awaiting_player" || perfStatus === "ready" || perfStatus === "failed") {
+        } else if (perfStatus === "awaiting_player" || perfStatus === "ready") {
           disabled = false;
-          placeholder = perfStatus === "failed"
-            ? "上一段演绎失败：直接发送任意文字可重试（沿用原批次，不重复记录）"
-            : "继续剧情：写下你的回应或行动……";
+          placeholder = "继续剧情：写下你的回应或行动……";
         } else {
           disabled = true;
           placeholder = "请稍候…";
@@ -1269,7 +1395,8 @@ Game.UI = (function () {
     if (busy) return;
     var input = $("say-input");
     if (!input) return;
-    var text = input.value.trim();
+    var rawInput = input.value;
+    var text = rawInput.trim();
     if (!text) return;
 
     var sNow = Game.State.get();
@@ -1295,28 +1422,16 @@ Game.UI = (function () {
         return;
       }
       if (route.kind === "retry") {
-        busy = true;
-        input.value = "";
-        live = null;
-        hideError();
-        render();
-        try {
-          var retryRes = await Game.PerformanceRunner.retry(sNow);
-          if (!retryRes || !retryRes.ok) {
-            toast("重试失败：" + ((retryRes && (retryRes.message || retryRes.code)) || "未知错误"));
-            ensureStoryBubbleAfterNode(sNow);
-          } else {
-            if (retryRes.saved === false) {
-              toast("演绎已提交，但写入存档失败；请稍后在设置/存档提示里重试保存");
-            }
-            await ensureInitialStoryPerformance(sNow);
-          }
-        } catch (e2) {
-          toast("重试出错：" + ((e2 && e2.message) || e2));
-        }
-        busy = false;
+        // 失败批次必须通过上方明确的「重试演绎 / 取消本轮」处理；发送按钮绝不自动重试旧批次，
+        // 也不修改日志/pending/actionState，新输入内容原样保留。
+        toast("上一段演绎失败：请点击上方「重试演绎」或「取消本轮」；新输入内容会保留。");
         render();
         scrollBottom();
+        var retryInput = $("say-input");
+        if (retryInput) {
+          retryInput.value = rawInput;
+          try { retryInput.focus(); } catch (eRetryFocus) { /* 忽略 */ }
+        }
         return;
       }
       if (route.kind === "story_performance") {

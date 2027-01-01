@@ -144,12 +144,62 @@ Game.PerformanceRunner = (function () {
     if (st.recent.length > maxHist) st.recent = st.recent.slice(st.recent.length - maxHist);
   }
 
+  /* E0-C：取消失败批次后，同一 turnCount 重新规划会得到相同候选 batchId；但失败轮可能已经
+   * 写入玩家消息（batchId + ":player"），而初始开演失败也可能已把 batchId 记入 initialStart。
+   * 对“新规划”的计划（非 retry 复用）在写入玩家消息/请求模型前，若候选批次已被占用则换一个
+   * 稳定唯一的新批次 ID，避免新输入被 Memory 当作重复批次吞掉。同一 plan 对象重复调用保持不变，
+   * 以保留阶段 D.1 的 DUPLICATE_BATCH 幂等路径（T94）。 */
+  var preparedPlayerPlans = typeof WeakSet === "function" ? new WeakSet() : null;
+
+  function batchIdUsedInState(s, bid) {
+    if (!s || !bid) return false;
+    var playerBid = bid + ":player";
+    var log = Array.isArray(s.log) ? s.log : [];
+    for (var i = 0; i < log.length; i++) {
+      var r = log[i];
+      if (r && (r.batchId === bid || r.batchId === playerBid)) return true;
+    }
+    var run = activeRun(s);
+    var perf = perfOf(run);
+    if (perf) {
+      if (perf.lastBatchId === bid) return true;
+      if (isObj(perf.initialStart) && perf.initialStart.batchId === bid) return true;
+    }
+    var calls = Array.isArray(s.calls) ? s.calls : [];
+    for (var j = 0; j < calls.length; j++) {
+      var c = calls[j];
+      if (c && (c.batchId === bid || c.batchId === playerBid)) return true;
+    }
+    return false;
+  }
+
+  function preparePlayerPlanBatchId(s, plan) {
+    if (!isObj(plan)) return plan;
+    if (preparedPlayerPlans) {
+      if (preparedPlayerPlans.has(plan)) return plan;
+      preparedPlayerPlans.add(plan);
+    }
+    if (plan.reusePending === true) return plan;
+    var base = str(plan.batchId);
+    if (!base || !batchIdUsedInState(s, base)) return plan;
+    var n = 1;
+    var next = base + ":r" + n;
+    while (batchIdUsedInState(s, next)) {
+      n += 1;
+      next = base + ":r" + n;
+    }
+    plan.batchId = next;
+    if (isObj(plan.context)) plan.context.batchId = next;
+    return plan;
+  }
+
   /* 执行一次完整演绎。opts 目前支持：
    *   - 无额外必填项；opts.autoRetry 仅保留接口位（首版不自动重试，手动用 retry） */
   async function run(plan, opts) {
     opts = opts || {};
     var s = Game.State && Game.State.get ? Game.State.get() : null;
     if (!s) return fail("NO_STATE", "没有可用的存档");
+    preparePlayerPlanBatchId(s, plan);
     // 幂等短路：同一 batchId 已经成功提交过，不再请求模型、不再写日志、不再推进状态
     var dupBid = isObj(plan) ? str(plan.batchId) : "";
     var runDup = activeRun(s);
@@ -597,6 +647,7 @@ Game.PerformanceRunner = (function () {
 
   return {
     run: run,
+    preparePlayerPlanBatchId: preparePlayerPlanBatchId,
     ensureInitialTurn: ensureInitialTurn,
     retry: retry,
     cancel: cancel,
