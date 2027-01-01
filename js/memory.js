@@ -24,29 +24,25 @@ Game.Memory = (function () {
   var RECENT_RAW = 12;      // 长期记忆里保留原文的最近条数
   var COMPRESS_BATCH = 12;  // 一次压缩最多塞多少条旧记录
   var MAX_COMPRESS_ROUNDS = 3; // 一次 ensureDigest 最多连续压几批（防止一口气发太多请求）
+  var api = null;
+  var legacyAppendCounter = 0;
 
+  /* 旧公开接口 Memory.append(s, entry) 保留，改为兼容封装：
+   * 转换成单条消息批次后交给 appendBatch 写入，自身不再直接操作 state.log。 */
   function append(s, entry) {
-    s.seq += 1;
-    var rec = {
-      seq: s.seq,
-      day: s.day,
-      slot: Game.State.SLOTS[s.slotIndex],
-      place: s.place,
-      chatId: entry.chatId || "scene",
-      kind: entry.kind || "narrator",
-      speaker: entry.speaker || "narrator.system",
-      text: entry.text || "",
-      witnesses: (entry.witnesses || []).slice(),
-      eventId: entry.eventId || null
-    };
-    if (entry.chatLabel) rec.chatLabel = entry.chatLabel;
-    if (entry.status) rec.status = entry.status;
-    if (entry.fixed) rec.fixed = true;
-    if (entry.raw != null) rec.raw = String(entry.raw);   // 模型原始回复，留给以后正则/高级渲染重渲染
-    // 模型思维链：只给玩家看，不进入记忆文本/提示词/摘要
-    if (entry.thinking != null && entry.thinking !== "") rec.thinking = String(entry.thinking);
-    s.log.push(rec);   // 不截断：原始记录永远保留
-    return rec;
+    entry = isObjM(entry) ? entry : {};
+    var batchId = "";
+    do {
+      legacyAppendCounter += 1;
+      batchId = "legacy:append:" + legacyAppendCounter;
+    } while (Array.isArray(s.log) && s.log.some(function (r) { return r && r.batchId === batchId; }));
+    var res = api.appendBatch(s, { batchId: batchId, legacyAppend: true, messages: [entry] }, { legacyAppend: true });
+    if (!res || !res.ok) {
+      var code = res && res.code ? res.code : "UNKNOWN";
+      var msg = res && res.message ? res.message : "未知错误";
+      throw new Error("Memory.append 兼容封装失败：" + code + " " + msg);
+    }
+    return res.records[0];
   }
 
   function isObjM(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
@@ -137,6 +133,7 @@ Game.Memory = (function () {
     if (!batchId) return { ok: false, code: "BATCH_ID_MISSING", message: "批次缺少 batchId，无法保证幂等写入" };
 
     var origin = batchOrigin(plan, firstMsg);
+    var legacyAppend = nb.legacyAppend === true || plan.legacyAppend === true;
     var computedWitnesses = batchWitnesses(s, plan, null);
     var tsDay = s.day;
     var tsSlot = (Game.State && Game.State.SLOTS) ? Game.State.SLOTS[s.slotIndex] : s.slot;
@@ -147,6 +144,26 @@ Game.Memory = (function () {
     for (var i = 0; i < rawMessages.length; i++) {
       var msg = rawMessages[i];
       if (!isObjM(msg)) return { ok: false, code: "INVALID_BATCH", message: "第 " + (i + 1) + " 条消息不是对象" };
+      if (legacyAppend) {
+        var legacyRec = {
+          day: tsDay,
+          slot: tsSlot,
+          place: tsPlace,
+          chatId: msg.chatId || "scene",
+          kind: msg.kind || "narrator",
+          speaker: msg.speaker || "narrator.system",
+          text: msg.text || "",
+          witnesses: Array.isArray(msg.witnesses) ? msg.witnesses.slice() : [],
+          eventId: msg.eventId || null
+        };
+        if (msg.chatLabel) legacyRec.chatLabel = msg.chatLabel;
+        if (msg.status) legacyRec.status = msg.status;
+        if (msg.fixed) legacyRec.fixed = true;
+        if (msg.raw != null) legacyRec.raw = String(msg.raw);
+        if (msg.thinking != null && msg.thinking !== "") legacyRec.thinking = String(msg.thinking);
+        planned.push(legacyRec);
+        continue;
+      }
       var segs = Array.isArray(msg.segments) ? msg.segments : null;
       if (!segs && typeof msg.text === "string" && msg.text) segs = [{ type: "text", content: msg.text }];
       if (!Array.isArray(segs) || !segs.length) {
@@ -638,7 +655,7 @@ Game.Memory = (function () {
     return { ok: false, reason: "找不到这条压缩摘要" };
   }
 
-  return {
+  api = {
     RECENT_RAW: RECENT_RAW,
     COMPRESS_BATCH: COMPRESS_BATCH,
     append: append,
@@ -670,4 +687,5 @@ Game.Memory = (function () {
     counts: counts,
     recentSay: recentSay
   };
+  return api;
 })();

@@ -7785,6 +7785,220 @@ async function main() {
     assert.ok(warns.some((w) => w.code === "SUSPENSION_INVALID"));
   });
 
+  /* ---------- T70–T75 阶段 B 验收修正：appendBatch 唯一日志写入入口 ---------- */
+  await test("T70 旧 Memory.append() 兼容封装：保留旧字段与调用方式，不再直接写 state.log", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.day = 3; s.slotIndex = 1; s.place = "home"; s.log = []; s.seq = 0;
+    const rec = M.append(s, {
+      kind: "inner", speaker: "colleague", text: "心里话", witnesses: ["colleague", "player"],
+      chatId: "scene", chatLabel: "私聊（和同事·林岸）", status: "old-status", fixed: true,
+      raw: "原始回复", thinking: "模型想法", eventId: "evt.old"
+    });
+    assert.strictEqual(rec.seq, 1);
+    assert.strictEqual(s.seq, 1);
+    assert.strictEqual(s.log.length, 1);
+    assert.strictEqual(s.log[0], rec);
+    assert.strictEqual(rec.day, 3);
+    assert.strictEqual(rec.slot, "noon");
+    assert.strictEqual(rec.place, "home");
+    assert.strictEqual(rec.chatId, "scene");
+    assert.strictEqual(rec.kind, "inner");
+    assert.strictEqual(rec.speaker, "colleague");
+    assert.strictEqual(rec.text, "心里话");
+    assert.deepStrictEqual(J(rec.witnesses), ["colleague", "player"], "旧接口原样保留 witnesses，不改变旧数据形状");
+    assert.strictEqual(rec.chatLabel, "私聊（和同事·林岸）");
+    assert.strictEqual(rec.status, "old-status");
+    assert.strictEqual(rec.fixed, true);
+    assert.strictEqual(rec.raw, "原始回复");
+    assert.strictEqual(rec.thinking, "模型想法");
+    assert.strictEqual(rec.eventId, "evt.old");
+    assert.ok(!("batchId" in rec) && !("messageId" in rec) && !("segments" in rec), "旧接口不额外污染旧记录形状");
+    const rec2 = M.append(s, { kind: "task", text: "第二条旧记录", witnesses: [] });
+    assert.strictEqual(rec2.seq, 2);
+    assert.strictEqual(rec2.kind, "task");
+    assert.strictEqual(rec2.speaker, "narrator.system");
+    assert.strictEqual(rec2.eventId, null);
+    assert.ok(!("chatLabel" in rec2) && !("thinking" in rec2));
+  });
+
+  await test("T71 旧 Memory.append() 实际通过 appendBatch() 写入", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.log = []; s.seq = 0;
+    const orig = M.appendBatch;
+    const calls = [];
+    M.appendBatch = function (state, batch, plan) {
+      calls.push({ state: state, batch: batch, plan: plan });
+      return orig.apply(this, arguments);
+    };
+    try {
+      const rec = M.append(s, { kind: "say", speaker: "player", text: "经唯一入口写入", witnesses: ["colleague"] });
+      assert.strictEqual(calls.length, 1, "旧 append 必须调用一次 appendBatch");
+      assert.strictEqual(calls[0].state, s);
+      assert.strictEqual(calls[0].batch.legacyAppend, true);
+      assert.strictEqual(calls[0].batch.messages.length, 1);
+      assert.strictEqual(calls[0].batch.messages[0].text, "经唯一入口写入");
+      assert.strictEqual(s.log.length, 1);
+      assert.strictEqual(s.log[0], rec, "返回的仍是实际写入的记录对象");
+    } finally {
+      M.appendBatch = orig;
+    }
+  });
+
+  await test("T72 普通世界回复仍正常写入，并经由 appendBatch 唯一入口；replaceWorldReply 保持旧替换语义", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.log = []; s.seq = 0;
+    const orig = M.appendBatch;
+    let batchCalls = 0;
+    M.appendBatch = function () { batchCalls += 1; return orig.apply(this, arguments); };
+    try {
+      const out = M.appendWorldReply(s, "colleague", "林岸说：「雨停了。」", {
+        thinking: "先看看窗外", witnesses: ["colleague"], chatId: "scene", eventId: "evt.world.1"
+      });
+      assert.strictEqual(batchCalls, 1, "appendWorldReply 经 append() 走 appendBatch");
+      assert.strictEqual(out.inner, null);
+      assert.strictEqual(s.log.length, 1);
+      assert.strictEqual(out.visible, s.log[0]);
+      assert.strictEqual(out.visible.kind, "say");
+      assert.strictEqual(out.visible.speaker, "colleague");
+      assert.strictEqual(out.visible.text, "林岸说：「雨停了。」");
+      assert.strictEqual(out.visible.raw, "林岸说：「雨停了。」");
+      assert.strictEqual(out.visible.thinking, "先看看窗外");
+      assert.deepStrictEqual(J(out.visible.witnesses), ["colleague"]);
+      assert.strictEqual(out.visible.chatId, "scene");
+      assert.strictEqual(out.visible.eventId, "evt.world.1");
+
+      const rep = M.replaceWorldReply(s, out.visible.seq, "colleague", "林岸说：「雨又停了。」", undefined);
+      assert.strictEqual(rep.ok, true);
+      assert.strictEqual(s.log.length, 1, "替换原记录不新增日志条目");
+      assert.strictEqual(s.log[0].text, "林岸说：「雨又停了。」");
+      assert.strictEqual(s.log[0].thinking, "先看看窗外", "未传 thinking 时保持旧值");
+
+      const added = M.addMemory(s, "shopkeeper", "只有店主知道的事");
+      assert.strictEqual(batchCalls, 2, "addMemory 同样经 append() → appendBatch");
+      assert.strictEqual(added.ok, true);
+      assert.strictEqual(added.record.fixed, true);
+      assert.deepStrictEqual(J(added.record.witnesses), ["shopkeeper"]);
+    } finally {
+      M.appendBatch = orig;
+    }
+  });
+
+  await test("T73 performance 多消息批次仍原子写入：合法整批落库，任一条非法整批拒绝", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.log = []; s.seq = 0;
+    const guard = { runId: "run.atomic", packId: "pack.atomic", nodeId: "node.atomic", visitSeq: 1 };
+    const good = {
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "第一段" }]),
+        perfMsg("colleague", "dialogue", [{ type: "text", content: "第二段" }])
+      ],
+      turnStatus: "awaiting_player"
+    };
+    let r = M.appendBatch(s, good, { batchId: "batch.atomic.good", guard: guard });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.duplicate, false);
+    assert.strictEqual(r.count, 2);
+    assert.strictEqual(s.log.length, 2);
+    assert.strictEqual(s.seq, 2);
+    assert.strictEqual(s.log[0].batchId, "batch.atomic.good");
+    assert.strictEqual(s.log[1].speaker, "colleague");
+
+    const beforeLog = J(s.log), beforeSeq = s.seq;
+    const bad = {
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "合法前半" }]),
+        perfMsg("colleague", "dialogue", [{ type: "text", content: 456 }])
+      ],
+      turnStatus: "awaiting_player"
+    };
+    r = M.appendBatch(s, bad, { batchId: "batch.atomic.bad", guard: guard });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "INVALID_SEGMENTS");
+    assert.deepStrictEqual(J(s.log), beforeLog, "失败批次不留下半批记录");
+    assert.strictEqual(s.seq, beforeSeq, "失败批次不推进 seq");
+  });
+
+  await test("T74 同一 batchId 重复提交仍幂等：不重复追加、不改 seq", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.log = []; s.seq = 0;
+    const guard = { runId: "run.dup", packId: "pack.dup", nodeId: "node.dup", visitSeq: 1 };
+    const batch = {
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "只应写一次一" }]),
+        perfMsg("colleague", "dialogue", [{ type: "text", content: "只应写一次二" }])
+      ],
+      turnStatus: "awaiting_player"
+    };
+    const first = M.appendBatch(s, batch, { batchId: "batch.dup.1", guard: guard });
+    assert.strictEqual(first.ok, true);
+    assert.strictEqual(first.duplicate, false);
+    const snapshot = J(s.log), seqSnapshot = s.seq;
+    const second = M.appendBatch(s, batch, { batchId: "batch.dup.1", guard: guard });
+    assert.strictEqual(second.ok, true);
+    assert.strictEqual(second.duplicate, true);
+    assert.strictEqual(second.count, 2);
+    assert.deepStrictEqual(J(second.records), snapshot.slice(), "返回已存在记录");
+    assert.deepStrictEqual(J(s.log), snapshot, "不重复追加");
+    assert.strictEqual(s.seq, seqSnapshot, "不推进 seq");
+  });
+
+  await test("T75 全项目静态审计：除 Memory.appendBatch() 外不存在绕过唯一入口的直接日志写入", async () => {
+    const jsDir = path.join(ROOT, "js");
+    const files = [];
+    (function walk(dir) {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (ent.isFile() && ent.name.endsWith(".js")) files.push(full);
+      }
+    })(jsDir);
+    assert.ok(files.length > 10);
+    const pushHits = [];
+    const unshiftHits = [];
+    const concatHits = [];
+    for (const file of files) {
+      const src = fs.readFileSync(file, "utf8");
+      const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+      const lines = src.split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        if (/\.log\s*\.\s*push\s*\(/.test(line)) pushHits.push(rel + ":" + (idx + 1));
+        if (/\.log\s*\.\s*unshift\s*\(/.test(line)) unshiftHits.push(rel + ":" + (idx + 1));
+        if (/\.log\s*=\s*[^;\n]*\.concat\s*\(/.test(line)) concatHits.push(rel + ":" + (idx + 1));
+      });
+    }
+    assert.strictEqual(pushHits.length, 1, "全项目只能有 appendBatch 内一处 .log.push()：" + pushHits.join(", "));
+    assert.ok(/^js\/memory\.js:\d+$/.test(pushHits[0]), "唯一 push 必须位于 js/memory.js：" + pushHits[0]);
+    assert.deepStrictEqual(unshiftHits, []);
+    assert.deepStrictEqual(concatHits, []);
+    const memorySrc = fs.readFileSync(path.join(jsDir, "memory.js"), "utf8");
+    const pushIdx = memorySrc.indexOf(".log.push(");
+    const batchStart = memorySrc.indexOf("function appendBatch");
+    const batchEnd = memorySrc.indexOf("function appendWorldReply");
+    assert.ok(batchStart > 0 && batchEnd > batchStart);
+    assert.ok(pushIdx > batchStart && pushIdx < batchEnd, "唯一 push 必须位于 appendBatch 函数体内");
+    assert.ok((memorySrc.match(/\.log\.push\(/g) || []).length === 1, "memory.js 内只保留一处底层 push");
+    const appendFn = memorySrc.slice(memorySrc.indexOf("function append(s, entry)"), memorySrc.indexOf("function isObjM"));
+    assert.ok(appendFn.indexOf("api.appendBatch(") >= 0, "旧 append 必须委托 appendBatch");
+    assert.ok(appendFn.indexOf(".log.push(") < 0, "旧 append 自身不得写日志");
+    const worldFn = memorySrc.slice(memorySrc.indexOf("function appendWorldReply"), memorySrc.indexOf("function replaceWorldReply"));
+    assert.ok(worldFn.indexOf("append(s, {") >= 0 && worldFn.indexOf(".log.push(") < 0, "appendWorldReply 走 append → appendBatch");
+  });
+
   /* ---------- 汇总 ---------- */
 
 
