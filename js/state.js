@@ -128,7 +128,7 @@ Game.State = (function () {
         // 生成参数（真实写入 /chat/completions 请求体）
         temperature: 0.9, topP: 1, frequencyPenalty: 0, presencePenalty: 0,
         // 分模式回复上限；reasoningReserve=0 表示按模型名自动判断是否预留思考额度
-        worldMaxTokens: 700, phoneMaxTokens: 120, reasoningReserve: 0, stream: true
+        worldMaxTokens: 700, phoneMaxTokens: 120, performanceMaxTokens: 2000, reasoningReserve: 0, stream: true
       },
       lastEndAt: 0,
       lastSettle: null,   // 上一次「结束本场」到底改了什么（调试面板用）
@@ -960,9 +960,32 @@ Game.State = (function () {
     p.charCards = next;
   }
 
+  function isNarratorCharId(id) {
+    return id === "narrator" || id === "narrator.system";
+  }
+
+  function isReservedCharId(id) {
+    return id === "player" || isNarratorCharId(id);
+  }
+
+  // 旁白只读虚拟卡：可供 Presentation/UI 取名字/头像占位，但不在角色注册表里，也不能被导入/修改/删除
+  function narratorChar() {
+    var id = (Game.Narrator && Game.Narrator.id) || "narrator.system";
+    var name = (Game.Narrator && Game.Narrator.name) || "旁白";
+    var card = Game.CCard.normalize({
+      data: {
+        name: name,
+        description: "叙事旁白（系统内置特殊身份，不可编辑、不可删除、不可导入覆盖）。",
+        extensions: { shiguang: { speakPriority: 0 } }
+      }
+    });
+    return Object.freeze(Game.CCard.attachView(card, id));
+  }
+
   // 当前生效的角色卡：玩家 / 导入的卡优先，否则用 data/characters.js 的默认卡
   function charById(id) {
     if (!id) return null;
+    if (isNarratorCharId(id)) return narratorChar();
     var stored = state && state.charCards && state.charCards[id];
     var card = stored ? Game.CCard.normalize(stored) : (rawCharById(id) ? Game.CCard.normalize(rawCharById(id)) : null);
     if (!card) return null;
@@ -974,6 +997,7 @@ Game.State = (function () {
     var seen = {};
     ids.forEach(function (id) { seen[id] = true; });
     Object.keys((state && state.charCards) || {}).forEach(function (id) {
+      if (isReservedCharId(id)) return;
       if (!seen[id]) { seen[id] = true; ids.push(id); }
     });
     return ids;
@@ -986,7 +1010,7 @@ Game.State = (function () {
 
   function charName(id) {
     if (id === "player") return "你";
-    if (id === "narrator") return "旁白";
+    if (isNarratorCharId(id)) return (Game.Narrator && Game.Narrator.name) || "旁白";
     var c = charById(id);
     return c ? Game.CCard.nameOf(c) : id;
   }
@@ -1008,6 +1032,7 @@ Game.State = (function () {
   /* 保存角色卡修改：标准字段写进 data.*，游戏扩展字段写进 data.extensions.shiguang.*。
    * data/characters.js 的默认值不被原地改；和默认卡完全一致时删除存档覆盖。 */
   function saveChar(id, patch) {
+    if (isNarratorCharId(id)) return { ok: false, reason: "旁白是内置特殊身份，不能修改" };
     var cur = charById(id);
     if (!cur) return { ok: false, reason: "没有这个角色" };
     patch = patch || {};
@@ -1129,6 +1154,7 @@ Game.State = (function () {
   }
 
   function resetChar(id) {
+    if (isNarratorCharId(id)) return { ok: false, reason: "旁白是内置特殊身份，不能重置或删除" };
     if (!charById(id)) return { ok: false, reason: "没有这个角色" };
     if (isCustomChar(id)) return { ok: false, reason: "导入的角色没有默认卡可恢复；可以直接编辑，或重新导入覆盖它" };
     if (state.charCards) delete state.charCards[id];
@@ -1169,6 +1195,9 @@ Game.State = (function () {
   /* 导入酒馆角色卡：targetId 有值 = 覆盖该角色；否则新建一个角色 */
   function importCharCard(card, opts) {
     opts = opts || {};
+    if (opts.targetId && isReservedCharId(String(opts.targetId))) {
+      return { ok: false, reason: "不能导入或覆盖内置/保留角色：" + String(opts.targetId) };
+    }
     var std;
     try { std = Game.CCard.toStandard(card); }
     catch (e) { return { ok: false, reason: (e && e.message) || "角色卡格式不对" }; }
@@ -1185,6 +1214,7 @@ Game.State = (function () {
   }
 
   function setCharAvatar(id, dataUrl) {
+    if (isNarratorCharId(id)) return { ok: false, reason: "旁白使用内置样式，不能设置头像" };
     if (!charById(id)) return { ok: false, reason: "没有这个角色" };
     var url = String(dataUrl || "");
     if (!/^data:image\//i.test(url)) return { ok: false, reason: "头像需要是图片（data:image/...）" };
@@ -1195,6 +1225,7 @@ Game.State = (function () {
   }
 
   function resetCharAvatar(id) {
+    if (isNarratorCharId(id)) return { ok: false, reason: "旁白使用内置样式，不能重置头像" };
     if (state.charAvatars) delete state.charAvatars[id];
     return { ok: true };
   }
@@ -1273,6 +1304,8 @@ Game.State = (function () {
     rawCharById: rawCharById,
     isCustomChar: isCustomChar,
     isBuiltinChar: isBuiltinChar,
+    isReservedCharId: isReservedCharId,
+    isNarratorCharId: isNarratorCharId,
     saveChar: saveChar,
     resetChar: resetChar,
     exportCharCard: exportCharCard,

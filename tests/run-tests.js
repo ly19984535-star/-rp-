@@ -47,6 +47,7 @@ const LOAD_FILES = [
   "data/tasks.js",
   "js/store.js",
   "js/ccard.js",
+  "js/narrator.js",
   "js/presentation.js",
   "js/world-state.js",
   "js/state.js",
@@ -54,6 +55,8 @@ const LOAD_FILES = [
   "js/story-engine.js",
   "js/story-cards.js",
   "js/memory.js",
+  "js/scene-context.js",
+  "js/narrative-protocol.js",
   "js/pool-engine.js",
   "js/content-rules.js",
   "js/character-context.js",
@@ -193,6 +196,67 @@ async function newStoryEnv() {
   await G.MediaStore.load();
   await G.StoryEngine.load();
   return env;
+}
+
+/* 阶段 A 表演协议测试辅助：在 state 里放一个虚构的 performance 节点快照（不落盘、不接主流程） */
+function installPerformanceStory(G, s, patch) {
+  const node = Object.assign({
+    id: "node.perf",
+    type: "performance",
+    scene: {
+      location: "cafe",
+      time: "evening",
+      description: "咖啡店的暖黄灯光落在窗边。",
+      participants: ["narrator.system", "colleague", "shopkeeper"]
+    },
+    direction: {
+      situation: "打烊前，两位客人同时留了下来。",
+      dramaticGoal: "让玩家察觉两人之间的紧张，但不揭穿原因。",
+      requiredFacts: ["咖啡机已经关了"],
+      allowedDevelopments: ["有人先开口"],
+      forbiddenDevelopments: ["直接说出秘密"]
+    },
+    completion: {
+      mode: "model_signal",
+      minTurns: 1,
+      maxTurns: 3,
+      requiredSpeakers: ["colleague"],
+      onMaxTurns: "wait",
+      critical: false
+    },
+    interactions: [
+      { id: "choose_tea", type: "choice", prompt: "你点哪一种茶？" },
+      { id: "ask_why", type: "input", prompt: "你想问什么？" }
+    ],
+    media: [{ assetId: "img.test", type: "image" }],
+    narratorStyle: { tone: "冷峻、克制", focus: ["雨声", "杯沿"], profileId: "noir" },
+    actionPolicy: { allow: true, preferredActionRate: 0.35, characters: ["colleague"], categories: ["care"], forbiddenActionIds: [] },
+    maxMessages: 8,
+    maxTextChars: 1200
+  }, patch || {});
+  s.story = s.story || {};
+  s.story.active = {
+    runId: "run.perf.1",
+    packId: "pack.perf",
+    packName: "测试剧情",
+    packVersion: "1.0.0",
+    nodeId: node.id,
+    visitSeq: 2,
+    status: "running",
+    inputs: {},
+    visited: {},
+    variables: {},
+    history: [],
+    performance: { turnCount: 1, closing: false, spokenIds: [], pendingInteraction: null },
+    packSnapshot: { packId: "pack.perf", packName: "测试剧情", packVersion: "1.0.0", nodes: [node] }
+  };
+  const plan = {
+    batchId: "batch.perf.1",
+    node: node,
+    spokenIds: [],
+    completion: node.completion
+  };
+  return { node: node, plan: plan };
 }
 
 /* ---------- 简单测试跑器 ---------- */
@@ -4298,7 +4362,7 @@ async function main() {
     assert.strictEqual(dlg.presentation.version, 1);
 
     const nar = P.messageEnvelope({ type: "narration", content: "雨落下来。" });
-    assert.strictEqual(nar.speakerId, "narrator");
+    assert.strictEqual(nar.speakerId, "narrator.system");
     assert.strictEqual(nar.presentation.variant, "narrator");
 
     const normalized = P.normalizePresentation({ variant: "bad variant", themeId: "bad id!", mediaDisplay: "weird", bubbleOpacity: 5 });
@@ -6610,6 +6674,387 @@ async function main() {
     assert.strictEqual(fullB.ok, true, JSON.stringify(fullB.errors));
     assert.strictEqual(fullB.loaded.places, 1);
     assert.strictEqual(fullB.localManifestFound, true);
+  });
+
+  /* ---------- T61 旁白身份与别名 ---------- */
+  await test("T61 旁白身份：narrator.system 只读虚拟卡与别名；不入角色列表；导入/编辑保护；Presentation/Memory 归一化", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const N = G.Narrator, S = G.State, P = G.Presentation, M = G.Memory;
+    assert.ok(N && N.id === "narrator.system");
+    assert.ok(N.aliases.includes("narrator") && N.aliases.includes("narrator.system"));
+    assert.strictEqual(N.resolveSpeaker("narrator"), "narrator.system");
+    assert.strictEqual(N.resolveSpeaker("narrator.system"), "narrator.system");
+    assert.strictEqual(N.isNarrator("narrator"), true);
+    assert.strictEqual(N.isNarrator("colleague"), false);
+    assert.ok(N.can.length > 0 && N.mustNot.length > 0 && N.defaultStyle.focus.length > 0);
+
+    const st = N.styleFor({ node: { narratorStyle: { tone: "冷峻", focus: ["雨声", "雨声", "杯沿"], profileId: "noir", can: "覆盖不了", mustNot: "覆盖不了" } } }, {});
+    assert.strictEqual(st.tone, "冷峻");
+    assert.deepStrictEqual(J(st.focus), ["雨声", "杯沿"]);
+    assert.strictEqual(st.profileId, "noir");
+    assert.strictEqual(st.can, undefined, "返回风格对象不包含 can 覆盖入口");
+    assert.ok(N.can.some((x) => x.includes("环境")), "默认 can 不被覆盖");
+    const bad = N.styleFor({ node: { narratorStyle: { tone: "x".repeat(201), focus: "不是数组", profileId: "bad id!" } } }, {});
+    assert.strictEqual(bad.tone, N.defaultStyle.tone);
+    assert.strictEqual(bad.profileId, N.defaultStyle.profileId);
+    assert.deepStrictEqual(J(bad.focus), J(N.defaultStyle.focus));
+
+    assert.strictEqual(S.charName("narrator.system"), "旁白");
+    assert.strictEqual(S.charName("narrator"), "旁白");
+    const card = S.charById("narrator.system");
+    assert.ok(card && G.CCard.nameOf(card) === "旁白");
+    assert.strictEqual(card.id, "narrator.system");
+    assert.strictEqual(S.charById("narrator").id, "narrator.system");
+    assert.ok(!S.allCharIds().includes("narrator.system") && !S.allCharIds().includes("narrator"), "旁白不入 allCharIds");
+    assert.ok(!S.presentIds().includes("narrator.system"));
+    assert.strictEqual(S.saveChar("narrator.system", { name: "假旁白" }).ok, false);
+    assert.strictEqual(S.resetChar("narrator").ok, false);
+    assert.strictEqual(S.setCharAvatar("narrator.system", "data:x").ok, false);
+    assert.strictEqual(S.importCharCard(J(card), { targetId: "narrator.system" }).ok, false);
+    assert.strictEqual(S.importCharCard(J(card), { targetId: "narrator" }).ok, false);
+
+    const envN = P.messageEnvelope({ type: "narration", content: "雨落下来。" });
+    assert.strictEqual(envN.speakerId, "narrator.system");
+    assert.strictEqual(envN.presentation.variant, "narrator");
+    const oldN = P.messageEnvelope({ type: "narration", speakerId: "narrator", content: "旧记录" });
+    assert.strictEqual(oldN.speakerId, "narrator.system", "旧 narrator 别名归一化为同一 UI 变体");
+    assert.strictEqual(oldN.presentation.variant, "narrator");
+    assert.strictEqual(P.resolveBackground({}, { kind: "narration", speakerId: "narrator.system", place: "cafe" }).backgroundId, "scene:cafe");
+    assert.strictEqual(P.resolveBackground({}, { kind: "narration", speakerId: "narrator", place: "cafe" }).backgroundId, "scene:cafe");
+
+    const s = S.get();
+    const rec = M.append(s, { kind: "narrator", text: "旁白记录" });
+    assert.strictEqual(rec.speaker, "narrator.system");
+    assert.strictEqual(M.whoOf({ speaker: "narrator" }), "旁白");
+    assert.strictEqual(M.whoOf({ speaker: "narrator.system" }), "旁白");
+  });
+
+  /* ---------- T62 SceneContext ---------- */
+  await test("T62 SceneContext：正式地点/时间读取、controller 判定、演员/权限/导演字段；纯读取冻结；参与者与舞台断言校验", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const S = G.State;
+    const s = S.get();
+    s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+    const setup = installPerformanceStory(G, s);
+
+    const ctx = G.SceneContext.build(s, { batchId: "batch.perf.1" });
+    assert.strictEqual(ctx.schemaVersion, 1);
+    assert.ok(Object.isFrozen(ctx) && Object.isFrozen(ctx.cast) && Object.isFrozen(ctx.cast.participantIds), "Context 应递归冻结（含数组）");
+    assert.strictEqual(ctx.controller, "story");
+    assert.strictEqual(ctx.location.id, "cafe");
+    assert.strictEqual(ctx.location.name, "咖啡店");
+    assert.strictEqual(ctx.time.day, 2);
+    assert.strictEqual(ctx.time.slotIndex, 2);
+    assert.strictEqual(ctx.time.slot, "evening");
+    assert.strictEqual(ctx.time.slotLabel, "晚");
+    assert.strictEqual(ctx.time.absSlot, 8);
+    assert.strictEqual(ctx.turnId, "story:run.perf.1:node.perf:2:batch.perf.1");
+    assert.strictEqual(ctx.story.nodeId, "node.perf");
+    assert.strictEqual(ctx.story.nodeType, "performance");
+    assert.strictEqual(ctx.story.visitSeq, 2);
+    assert.strictEqual(ctx.story.turnCount, 1);
+    assert.strictEqual(ctx.story.table.dramaticGoal, "让玩家察觉两人之间的紧张，但不揭穿原因。");
+    assert.deepStrictEqual(J(ctx.cast.participantIds), ["colleague", "shopkeeper"]);
+    assert.ok(ctx.cast.allowedSpeakerIds.includes("narrator.system"));
+    assert.ok(ctx.cast.allowedSpeakerIds.includes("colleague") && ctx.cast.allowedSpeakerIds.includes("shopkeeper"));
+    assert.deepStrictEqual(J(ctx.cast.requiredSpeakerIds), ["colleague"]);
+    assert.strictEqual(ctx.permissions.allowActionPool, true);
+    assert.strictEqual(ctx.permissions.preferredActionRate, 0.35);
+    assert.strictEqual(ctx.permissions.allowTravel, false);
+    assert.strictEqual(ctx.permissions.allowEndScene, false);
+    assert.strictEqual(ctx.permissions.allowIndependentInteraction, false);
+    assert.strictEqual(ctx.narrator.id, "narrator.system");
+    assert.strictEqual(ctx.narrator.style.tone, "冷峻、克制");
+    assert.strictEqual(ctx.auxiliary.allowed, false);
+    assert.deepStrictEqual(J(ctx.history), { cursorSeq: 0, sceneStartSeq: 0, recentLimit: 40 });
+    assert.strictEqual(G.SceneContext.validate(ctx, s).ok, true);
+
+    // 正式地点/时段变化后，节点 scene 断言不匹配（提醒必须经正式 effects 提交）
+    s.place = "home";
+    const misLoc = G.SceneContext.validate(ctx, s);
+    assert.strictEqual(misLoc.ok, false);
+    assert.strictEqual(misLoc.code, "SCENE_STATE_MISMATCH");
+    s.place = "cafe";
+    s.slotIndex = 0;
+    const misTime = G.SceneContext.validate(ctx, s);
+    assert.strictEqual(misTime.ok, false);
+    assert.strictEqual(misTime.code, "SCENE_STATE_MISMATCH");
+    s.slotIndex = 2;
+
+    // 参与者包含不存在角色：不静默丢弃，validate 报 UNKNOWN_PARTICIPANT
+    installPerformanceStory(G, s, { scene: { location: "cafe", time: "evening", participants: ["colleague", "ghost"] } });
+    const badCtx = G.SceneContext.build(s, { batchId: "b2" });
+    assert.deepStrictEqual(J(badCtx.cast.participantIds), ["colleague", "ghost"]);
+    const v = G.SceneContext.validate(badCtx, s);
+    assert.strictEqual(v.ok, false);
+    assert.strictEqual(v.code, "UNKNOWN_PARTICIPANT");
+    assert.deepStrictEqual(J(v.details), ["ghost"]);
+
+    // 无剧情时回到 free 控制权；在场角色为参与者
+    s.story.active = null;
+    const freeCtx = G.SceneContext.build(s, { batchId: "b3", text: "你好" });
+    assert.strictEqual(freeCtx.controller, "free");
+    assert.strictEqual(freeCtx.permissions.allowTravel, true);
+    assert.strictEqual(freeCtx.pendingPlayer.kind, "text");
+    assert.strictEqual(freeCtx.pendingPlayer.text, "你好");
+    assert.ok(freeCtx.cast.participantIds.includes("colleague") && freeCtx.cast.participantIds.includes("shopkeeper"));
+  });
+
+  /* ---------- T63 NarrativeProtocol 提示词分区与严格校验 ---------- */
+  await test("T63 NarrativeProtocol：PUBLIC/PRIVATE_ONLY 隐私分区、单批交互限制、完整错误码、stateSignals 忽略且不改状态", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const S = G.State, NP = G.NarrativeProtocol;
+    const s = S.get();
+    s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+    const setup = installPerformanceStory(G, s);
+    const node = setup.node;
+    const plan = setup.plan;
+
+    assert.strictEqual(S.saveChar("colleague", { secrets: "COL_SECRET_甲" }).ok, true);
+    assert.strictEqual(S.saveChar("shopkeeper", { secrets: "SHOP_SECRET_乙" }).ok, true);
+    const imp1 = await G.MediaStore.importFile(fakeMediaFile(pngBytes(64, 3), "perf.png", "image/png"), { assetId: "img.test" });
+    assert.strictEqual(imp1.ok, true, JSON.stringify(imp1));
+    const imp2 = await G.MediaStore.importFile(fakeMediaFile(pngBytes(80, 4), "perf2.png", "image/png"), { assetId: "img.other" });
+    assert.strictEqual(imp2.ok, true, JSON.stringify(imp2));
+
+    G.Memory.append(s, { kind: "say", speaker: "colleague", text: "公开对话：打烊了。", witnesses: ["colleague", "shopkeeper"] });
+    G.Memory.append(s, { kind: "say", speaker: "colleague", text: "只有同事知道的话", witnesses: ["colleague"] });
+    G.Memory.append(s, { kind: "say", speaker: "shopkeeper", text: "只有店主知道的话", witnesses: ["shopkeeper"] });
+
+    const ctx = G.SceneContext.build(s, { batchId: plan.batchId });
+    const planWithAction = Object.assign({}, plan, { selectedActions: [{ charId: "colleague", name: "递茶", narrativeIntent: "把杯子推过去" }] });
+    const built = NP.buildRequest(planWithAction, ctx, s);
+    assert.strictEqual(built.messages.length, 2);
+    assert.strictEqual(built.messages[0].role, "system");
+    assert.strictEqual(built.messages[1].role, "user");
+    assert.strictEqual(built.system, built.messages[0].content);
+    assert.strictEqual(built.user, built.messages[1].content);
+    const sys = built.system, user = built.user;
+    assert.ok(sys.includes("最多只能出现 1 个 choice 或 input"));
+    assert.ok(sys.includes("不允许 stateSignals"));
+    assert.ok(sys.includes("PRIVATE_ONLY:<charId>"));
+    assert.ok(user.includes("【PUBLIC 公共场景区】"));
+    assert.ok(user.includes("【旁白规则】"));
+    assert.ok(user.includes("【可用交互】") && user.includes("choose_tea") && user.includes("ask_why"));
+    assert.ok(user.includes("【可用媒体白名单】") && user.includes("img.test"));
+    assert.ok(user.includes("【节点导演指令】") && user.includes("让玩家察觉两人之间的紧张"));
+    assert.ok(user.includes("【当前导演指令】") && user.includes("\"completion\""));
+
+    const beforePrivate = user.slice(0, user.indexOf("【PRIVATE_ONLY:colleague】"));
+    assert.ok(beforePrivate.includes("公开对话：打烊了。"), "公共区包含全体参与者见证的公共历史");
+    assert.ok(!beforePrivate.includes("只有同事知道的话"), "公共区不得出现仅同事知道的记录");
+    assert.ok(!beforePrivate.includes("只有店主知道的话"), "公共区不得出现仅店主知道的记录");
+    assert.ok(!beforePrivate.includes("COL_SECRET_甲") && !beforePrivate.includes("SHOP_SECRET_乙"), "公共区/旁白规则不得出现任何角色秘密");
+    assert.ok(!sys.includes("COL_SECRET_甲") && !sys.includes("SHOP_SECRET_乙"), "系统提示不得含角色私有秘密");
+
+    const cStart = user.indexOf("【PRIVATE_ONLY:colleague】");
+    const cEnd = user.indexOf("【/PRIVATE_ONLY:colleague】");
+    const sStart = user.indexOf("【PRIVATE_ONLY:shopkeeper】");
+    const sEnd = user.indexOf("【/PRIVATE_ONLY:shopkeeper】");
+    assert.ok(cStart > 0 && cEnd > cStart && sStart > cEnd && sEnd > sStart, "私有区块顺序/边界正确");
+    const colBlock = user.slice(cStart, cEnd);
+    const shopBlock = user.slice(sStart, sEnd);
+    assert.ok(colBlock.includes("COL_SECRET_甲") && colBlock.includes("只有同事知道的话"));
+    assert.ok(!colBlock.includes("SHOP_SECRET_乙") && !colBlock.includes("只有店主知道的话"), "同事私有区不应包含店主秘密/私有记忆");
+    assert.ok(colBlock.includes("递茶") && colBlock.includes("把杯子推过去"), "动作意图只进入对应角色私有区");
+    assert.ok(shopBlock.includes("SHOP_SECRET_乙") && shopBlock.includes("只有店主知道的话"));
+    assert.ok(!shopBlock.includes("COL_SECRET_甲") && !shopBlock.includes("只有同事知道的话"));
+    assert.ok(!shopBlock.includes("递茶"), "其他角色私有区不应包含他人动作意图");
+
+    // 解析：合法输出（围栏、旧 narrator 别名归一化）
+    const stateLogLen = s.log.length;
+    const rawValid = "```json\n" + JSON.stringify({
+      schemaVersion: 1,
+      messages: [
+        { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: "雨停了。" }] },
+        { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "你来了。" }, { type: "image", assetId: "img.test", display: "cover", maxWidth: 320 }] }
+      ],
+      turnStatus: "awaiting_player"
+    }) + "\n```";
+    let r = NP.parseAndValidate(rawValid, plan, ctx, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.batch.schemaVersion, 1);
+    assert.strictEqual(r.batch.messages[0].speakerId, "narrator.system", "旧 narrator 归一化");
+    assert.strictEqual(r.batch.messages[1].segments[1].type, "image");
+    assert.strictEqual(r.batch.messages[1].segments[1].display, "cover");
+    assert.strictEqual(r.batch.turnStatus, "awaiting_player");
+    assert.deepStrictEqual(J(r.warnings), []);
+
+    // 顶层 stateSignals / 任意状态建议字段：仅 warning 并丢弃，不产生任何状态修改
+    const rawSignal = JSON.stringify({
+      schemaVersion: 1,
+      messages: [{ speakerId: "narrator.system", messageType: "narration", segments: [{ type: "text", content: "旁白。" }] }],
+      turnStatus: "awaiting_player",
+      stateSignals: [{ field: "player.stamina", delta: 10 }],
+      worldStateChanges: [{ path: "world.foo", op: "set", value: 1 }]
+    });
+    const wsBefore = JSON.stringify(s.worldState);
+    r = NP.parseAndValidate(rawSignal, plan, ctx, s);
+    assert.strictEqual(r.ok, true);
+    assert.ok(r.batch.warnings.some((w) => w.code === "UNSUPPORTED_FIELD" && w.path === "stateSignals"));
+    assert.ok(r.batch.warnings.some((w) => w.code === "UNSUPPORTED_FIELD" && w.path === "worldStateChanges"));
+    assert.ok(!("stateSignals" in r.batch) && !("worldStateChanges" in r.batch));
+    assert.strictEqual(s.log.length, stateLogLen);
+    assert.strictEqual(JSON.stringify(s.worldState), wsBefore);
+
+    const parseCode = (raw, p, c) => { const x = NP.parseAndValidate(raw, p || plan, c || ctx, s); assert.strictEqual(x.ok, false, JSON.stringify(x)); return x.code; };
+    const msg = (speakerId, messageType, segments, extra) => Object.assign({ speakerId, messageType, segments: segments || [{ type: "text", content: "内容" }] }, extra || {});
+    const enc = (obj) => JSON.stringify(obj);
+    assert.strictEqual(parseCode("", plan, ctx), "EMPTY_OUTPUT");
+    assert.strictEqual(parseCode("坏文本", plan, ctx), "NARRATIVE_PARSE_FAILED");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [] }), plan, ctx), "NARRATIVE_SCHEMA_FAILED");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 2, messages: [msg("narrator.system", "narration")], turnStatus: "awaiting_player" }), plan, ctx), "NARRATIVE_SCHEMA_FAILED");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1 }), plan, ctx), "NARRATIVE_SCHEMA_FAILED");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration")], turnStatus: "weird" }), plan, ctx), "INVALID_TURN_STATUS");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration"), msg("colleague", "dialogue"), msg("narrator.system", "narration")], turnStatus: "awaiting_player" }), Object.assign({}, plan, { maxMessages: 2 }), ctx), "TOO_MANY_MESSAGES");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration")], turnStatus: "awaiting_player" }) + "{}", plan, ctx), "NARRATIVE_PARSE_FAILED");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("player", "dialogue")], turnStatus: "awaiting_player" }), plan, ctx), "SPEAKER_PLAYER_FORBIDDEN");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("ghost", "dialogue")], turnStatus: "awaiting_player" }), plan, ctx), "UNKNOWN_SPEAKER");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "dialogue")], turnStatus: "awaiting_player" }), plan, ctx), "INVALID_SEGMENT");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("colleague", "narration")], turnStatus: "awaiting_player" }), plan, ctx), "INVALID_SEGMENT");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [])], turnStatus: "awaiting_player" }), plan, ctx), "EMPTY_MESSAGE");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "text", content: "   " }])], turnStatus: "awaiting_player" }), plan, ctx), "EMPTY_MESSAGE");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "text", content: "字".repeat(121) }])], turnStatus: "awaiting_player" }), Object.assign({}, plan, { maxTextChars: 120 }), ctx), "TEXT_TOO_LONG");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "hologram" }])], turnStatus: "awaiting_player" }), plan, ctx), "UNKNOWN_SEGMENT_TYPE");
+
+    // 媒体校验
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "image", assetId: "bad id" }])], turnStatus: "awaiting_player" }), plan, ctx), "INVALID_ASSET_ID");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "image", assetId: "img.none" }])], turnStatus: "awaiting_player" }), plan, ctx), "ASSET_NOT_FOUND");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "video", assetId: "img.test" }])], turnStatus: "awaiting_player" }), plan, ctx), "ASSET_TYPE_MISMATCH");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "image", assetId: "img.other" }])], turnStatus: "awaiting_player" }), plan, ctx), "ASSET_NOT_AUTHORIZED");
+    r = NP.parseAndValidate(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration", [{ type: "image", assetId: "img.test", display: "cover", maxWidth: 320, alt: "咖啡杯" }])], turnStatus: "awaiting_player" }), plan, ctx, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    // 交互授权与单批最多一个待处理交互（整批拒绝；先于授权细项）
+    const choiceMsg = (id) => msg("colleague", "dialogue", [{ type: "text", content: "你选吧。" }, { type: "choice", interactionId: id, options: [{ text: "模型伪造选项", nextNodeId: "hack" }] }]);
+    r = NP.parseAndValidate(enc({ schemaVersion: 1, messages: [choiceMsg("choose_tea")], turnStatus: "awaiting_player" }), plan, ctx, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.deepStrictEqual(J(r.batch.messages[0].segments[1]), { type: "choice", interactionId: "choose_tea" }, "模型自带的 options/nextNodeId 被剥离");
+    assert.ok(r.batch.warnings.some((w) => w.code === "UNSUPPORTED_FIELD" && w.path.includes("options")));
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [choiceMsg("not_allowed")], turnStatus: "awaiting_player" }), plan, ctx), "UNAUTHORIZED_INTERACTION");
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("colleague", "dialogue", [{ type: "input", interactionId: "choose_tea" }])], turnStatus: "awaiting_player" }), plan, ctx), "INVALID_CHOICE_BRANCH");
+    const noInter = Object.assign({}, plan, { node: Object.assign({}, node, { interactions: [] }) });
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [choiceMsg("choose_tea")], turnStatus: "awaiting_player" }), noInter, ctx), "INVALID_CHOICE_BRANCH");
+    const multi = enc({ schemaVersion: 1, messages: [choiceMsg("choose_tea"), msg("narrator.system", "narration", [{ type: "input", interactionId: "ask_why" }])], turnStatus: "awaiting_player" });
+    let mr = NP.parseAndValidate(multi, plan, ctx, s);
+    assert.strictEqual(mr.ok, false);
+    assert.strictEqual(mr.code, "MULTIPLE_PENDING_INTERACTIONS");
+    assert.strictEqual(mr.retryable, true);
+    assert.ok(!("batch" in mr), "整批拒绝不返回部分 batch");
+    const multiUnknown = enc({ schemaVersion: 1, messages: [choiceMsg("choose_tea"), msg("narrator.system", "narration", [{ type: "input", interactionId: "ghost" }])], turnStatus: "awaiting_player" });
+    assert.strictEqual(NP.parseAndValidate(multiUnknown, plan, ctx, s).code, "MULTIPLE_PENDING_INTERACTIONS", "多交互检查先于授权细项");
+    const dup = enc({ schemaVersion: 1, messages: [msg("colleague", "dialogue", [{ type: "choice", interactionId: "choose_tea" }, { type: "choice", interactionId: "choose_tea" }])], turnStatus: "awaiting_player" });
+    assert.strictEqual(NP.parseAndValidate(dup, plan, ctx, s).code, "MULTIPLE_PENDING_INTERACTIONS", "同批重复同一 interactionId 也拒绝");
+    assert.strictEqual(s.log.length, stateLogLen, "所有解析/拒绝路径都不写日志");
+
+    // 完成条件与 requiredSpeakers / player 模式不可提前完成
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration")], turnStatus: "completed" }), plan, ctx), "REQUIRED_SPEAKERS_MISSING");
+    r = NP.parseAndValidate(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration"), msg("colleague", "dialogue")], turnStatus: "completed" }), plan, ctx, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const playerMode = Object.assign({}, plan, { completion: { mode: "player_choice", minTurns: 1, maxTurns: 2, requiredSpeakers: [], onMaxTurns: "wait", critical: false } });
+    assert.strictEqual(parseCode(enc({ schemaVersion: 1, messages: [msg("narrator.system", "narration")], turnStatus: "completed" }), playerMode, ctx), "PREMATURE_COMPLETION");
+    const playerCtx = G.SceneContext.build(s, { batchId: plan.batchId });
+    r = NP.parseAndValidate(enc({ schemaVersion: 1, messages: [choiceMsg("choose_tea")], turnStatus: "awaiting_player" }), Object.assign({}, plan, { completion: { mode: "player_choice", minTurns: 1, maxTurns: 2, requiredSpeakers: [], onMaxTurns: "wait", critical: false } }), playerCtx, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+
+    // forbiddenSpeakers（重新构建带禁用名单的 context）
+    installPerformanceStory(G, s, { forbiddenSpeakers: ["shopkeeper"] });
+    const ctxF = G.SceneContext.build(s, { batchId: "b.forbid" });
+    assert.ok(!ctxF.cast.allowedSpeakerIds.includes("shopkeeper"));
+    assert.strictEqual(NP.parseAndValidate(enc({ schemaVersion: 1, messages: [msg("shopkeeper", "dialogue")], turnStatus: "awaiting_player" }), plan, ctxF, s).code, "FORBIDDEN_SPEAKER");
+    assert.strictEqual(s.log.length, stateLogLen, "所有校验路径都不改日志");
+  });
+
+  /* ---------- T64 Model 最小适配 ---------- */
+  await test("T64 Model 最小适配：performanceMaxTokens 独立预算、buildPerformanceRequest、performance mock JSON、调用记录附批次信息", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const S = G.State, M = G.Model;
+    const s = S.get();
+    s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.bootstrapped = true;
+    const setup = installPerformanceStory(G, s);
+    const ctx = G.SceneContext.build(s, { batchId: setup.plan.batchId });
+
+    s.settings.maxTokens = 1200;
+    s.settings.performanceMaxTokens = 2000;
+    s.settings.reasoningReserve = 0;
+    s.settings.model = "fake-model";
+    const perfReq = { mode: "performance" };
+    assert.strictEqual(M.maxTokensFor(s.settings, perfReq), 2000, "默认/配置的 performanceMaxTokens 不被旧 1200 截断");
+    s.settings.maxTokens = 2000;
+    assert.strictEqual(M.maxTokensFor(s.settings, perfReq), 2800, "沿用 legacyExtra 预留");
+    s.settings.maxTokens = 1200;
+    s.settings.reasoningReserve = 300;
+    assert.strictEqual(M.maxTokensFor(s.settings, perfReq), 2300, "沿用 reasoningReserve 预留");
+    s.settings.reasoningReserve = 0;
+    delete s.settings.performanceMaxTokens;
+    assert.strictEqual(M.maxTokensFor(s.settings, perfReq), 2000, "缺省回退 DEFAULT_PERFORMANCE_MAX_TOKENS");
+
+    const req = M.buildPerformanceRequest(setup.plan, ctx, s);
+    assert.strictEqual(req.kind, "performance");
+    assert.strictEqual(req.mode, "performance");
+    assert.strictEqual(req.to, "__performance__");
+    assert.strictEqual(req.batchId, "batch.perf.1");
+    assert.strictEqual(req.messages.length, 2);
+    assert.strictEqual(req.messages[0].role, "system");
+    assert.ok(req.performance && req.performance.allowedSpeakerIds.includes("colleague"));
+    assert.deepStrictEqual(J(req.performance.interactions.map((x) => x.id)), ["choose_tea", "ask_why"]);
+
+    // mock 模式走 performance mock：合法 JSON，可被协议校验；不写 state.log
+    s.settings.mock = true;
+    s.calls = [];
+    const logLen = s.log.length;
+    const r = await M.call(req, s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.log.length, logLen, "模型调用本身不写日志");
+    assert.strictEqual(s.calls.length, 1);
+    const entry = s.calls[0];
+    assert.strictEqual(entry.kind, "performance");
+    assert.strictEqual(entry.mode, "performance");
+    assert.strictEqual(entry.batchId, "batch.perf.1");
+    assert.strictEqual(entry.runId, "run.perf.1");
+    assert.strictEqual(entry.nodeId, "node.perf");
+    assert.strictEqual(entry.visitSeq, 2);
+    assert.strictEqual(entry.request.messages.length, 2);
+    assert.strictEqual(entry.response.ok, true);
+    assert.strictEqual(entry.response.finish_reason, "mock");
+    const parsed = G.NarrativeProtocol.parseAndValidate(entry.response.text, setup.plan, ctx, s);
+    assert.strictEqual(parsed.ok, true, "mock 输出必须是合法 performance batch：" + JSON.stringify(parsed) + " / " + entry.response.text);
+    assert.ok(parsed.batch.messages.some((m) => m.speakerId === "colleague"), "mock 应包含 requiredSpeaker 同事的台词");
+    assert.ok(parsed.batch.messages.some((m) => m.speakerId === "narrator.system"));
+
+    // 真实 fetch 路径：performance 分支把 max_tokens 设为 performanceMaxTokens，且不因旧 1200 截断
+    s.settings.mock = false;
+    s.settings.endpoint = "http://fake.local/v1";
+    s.settings.apiKey = "sk-test-KEY-perf";
+    s.settings.model = "fake-model";
+    s.settings.maxTokens = 1200;
+    s.settings.performanceMaxTokens = 2200;
+    s.settings.stream = false;
+    s.calls = [];
+    env.fetchLog.length = 0;
+    const r2 = await M.call(req, s);
+    assert.strictEqual(r2.ok, true, JSON.stringify(r2));
+    assert.strictEqual(env.fetchLog.length, 1);
+    assert.strictEqual(env.fetchLog[0].body.max_tokens, 2200);
+    assert.strictEqual(s.calls[0].mode, "performance");
+    assert.strictEqual(s.calls[0].batchId, "batch.perf.1");
+    assert.ok(!JSON.stringify(s.calls[0]).includes("sk-test-KEY-perf"), "调用记录不含密钥");
+
+    // finish_reason 保留在响应记录中（截断判定由后续 PerformanceRunner 负责）
+    env.sandbox.fetch = async function () {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: "{\"schemaVersion\":1" }, finish_reason: "length" }] })
+      };
+    };
+    s.calls = [];
+    const r3 = await M.call(req, s);
+    assert.strictEqual(r3.ok, true, "Model.call 保持旧语义：finish_reason=length 仍返回 ok（由上层识别截断）");
+    assert.strictEqual(s.calls[0].response.finish_reason, "length");
   });
 
   /* ---------- 汇总 ---------- */

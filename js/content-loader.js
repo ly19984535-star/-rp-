@@ -299,7 +299,7 @@
         addError(report, "characters", file, id, "INVALID_ID", "角色 id 不合法：" + id);
         continue;
       }
-      if (id === "player" || id === "narrator" || (State.isBuiltinChar && State.isBuiltinChar(id))) {
+      if (id === "player" || id === "narrator" || id === "narrator.system" || (State.isBuiltinChar && State.isBuiltinChar(id))) {
         addError(report, "characters", file, id, "ID_CONFLICT", "角色 id「" + id + "」与内置/保留角色冲突，已忽略");
         continue;
       }

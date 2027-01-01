@@ -54,6 +54,19 @@ Game.Presentation = (function () {
 
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function str(v) { return typeof v === "string" ? v.trim() : ""; }
+  function isNarratorId(id) {
+    var s = str(id);
+    if (Game.Narrator && Game.Narrator.isNarrator) return Game.Narrator.isNarrator(s);
+    return s === "narrator" || s === "narrator.system";
+  }
+  function normalizeSpeakerId(id, type) {
+    var s = str(id);
+    if (isNarratorId(s)) return (Game.Narrator && Game.Narrator.id) || "narrator.system";
+    if (!s && (type === "narration" || type === "event" || type === "system" || type === "summary")) {
+      return (Game.Narrator && Game.Narrator.id) || "narrator.system";
+    }
+    return s;
+  }
   function safeId(v, fallback) {
     var s = str(v);
     if (!s) return fallback || "";
@@ -142,9 +155,9 @@ Game.Presentation = (function () {
   function messageEnvelope(input) {
     var src = isObj(input) ? input : {};
     var type = MESSAGE_TYPES.indexOf(src.type) >= 0 ? src.type : "dialogue";
-    var speakerId = str(src.speakerId);
+    var speakerId = normalizeSpeakerId(str(src.speakerId), type);
     if (!speakerId) {
-      if (type === "narration" || type === "event" || type === "system" || type === "summary") speakerId = "narrator";
+      if (type === "narration" || type === "event" || type === "system" || type === "summary") speakerId = (Game.Narrator && Game.Narrator.id) || "narrator.system";
       else if (type === "dialogue") speakerId = "player";
     }
     var variant = VARIANT_DEFAULT_BY_TYPE[type] || "default";
@@ -156,7 +169,7 @@ Game.Presentation = (function () {
     return {
       id: str(src.id) || "",
       type: type,
-      speakerId: speakerId || "narrator",
+      speakerId: speakerId || ((Game.Narrator && Game.Narrator.id) || "narrator.system"),
       content: src.content === undefined || src.content === null ? "" : src.content,
       presentation: p
     };
@@ -194,10 +207,10 @@ Game.Presentation = (function () {
     }
 
     if (mode === "fixed") return { backgroundId: str(ctx.fixedBackgroundId) || "default", mode: "fixed", source: "fixed", assetId: "", scenePlace: scenePlace };
-    if (mode === "speaker" && speakerId && speakerId !== "narrator" && speakerId !== "player") {
+    if (mode === "speaker" && speakerId && !isNarratorId(speakerId) && speakerId !== "player") {
       return { backgroundId: "speaker:" + speakerId, mode: "speaker", source: "speaker", assetId: "", speakerId: speakerId, scenePlace: scenePlace };
     }
-    if (speakerId && speakerId !== "narrator" && speakerId !== "player" && kind !== "narration") {
+    if (speakerId && !isNarratorId(speakerId) && speakerId !== "player" && kind !== "narration") {
       return { backgroundId: "speaker:" + speakerId, mode: "speaker", source: "speaker", assetId: "", speakerId: speakerId, scenePlace: scenePlace };
     }
     // 旁白 / 玩家 / 无发言人 / 场景模式：默认使用场景背景
@@ -285,6 +298,8 @@ Game.Presentation = (function () {
     getTheme: getTheme,
     resolveTheme: resolveTheme,
     listThemes: listThemes,
+    isNarratorId: isNarratorId,
+    normalizeSpeakerId: normalizeSpeakerId,
     messageEnvelope: messageEnvelope,
     resolveBackground: resolveBackground,
     messageData: messageData,

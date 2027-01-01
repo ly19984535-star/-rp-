@@ -34,7 +34,7 @@ Game.Memory = (function () {
       place: s.place,
       chatId: entry.chatId || "scene",
       kind: entry.kind || "narrator",
-      speaker: entry.speaker || "narrator",
+      speaker: entry.speaker || "narrator.system",
       text: entry.text || "",
       witnesses: (entry.witnesses || []).slice(),
       eventId: entry.eventId || null
@@ -104,7 +104,7 @@ Game.Memory = (function () {
 
   function whoOf(r) {
     if (r.speaker === "player") return "玩家";
-    if (r.speaker === "narrator") return "旁白";
+    if (r.speaker === "narrator" || r.speaker === "narrator.system") return "旁白";
     return Game.State.charName(r.speaker);
   }
 

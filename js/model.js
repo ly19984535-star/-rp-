@@ -23,6 +23,7 @@ Game.Model = (function () {
   var MAX_CALLS = 30;
   var TIMEOUT_MS = 45000;
   var BASE_GLOBAL_MAX = 1200;        // 设置里默认的「每次最多生成」
+  var DEFAULT_PERFORMANCE_MAX_TOKENS = 2000; // 剧情演绎 JSON 输出默认上限
   var REASONING_RESERVE = 3072;      // 已知推理模型自动预留的思考额度
   var RETRY_REASONING_BOOST = 3072;  // 遇到“思考占满额度”时，重试额外增加的额度
 
@@ -426,6 +427,47 @@ Game.Model = (function () {
     };
   }
 
+  /* ---- 剧情演绎请求：一次调用同时生成旁白 + 多个 NPC ----
+   * 不按角色逐个调用；上下文由 NarrativeProtocol 组织（PUBLIC / PRIVATE_ONLY:<charId>）。
+   * 与旧 buildRequest 分开，但共用同一个 Model.call() 网络适配层。 */
+  function buildPerformanceRequest(plan, context, s) {
+    plan = plan || {};
+    context = context || {};
+    s = s || (Game.State && Game.State.get ? Game.State.get() : null);
+    if (!Game.NarrativeProtocol || !Game.NarrativeProtocol.buildRequest) {
+      throw new Error("NarrativeProtocol 模块未加载，无法构建剧情演绎请求");
+    }
+    var built = Game.NarrativeProtocol.buildRequest(plan, context, s);
+    var spec = Game.NarrativeProtocol.specFor ? Game.NarrativeProtocol.specFor(plan, context, s) : { interactions: [], completion: { mode: "model_signal" } };
+    var story = context.story || {};
+    var cast = context.cast || {};
+    var meta = {
+      batchId: plan.batchId || plan.turnId || context.turnId || "",
+      runId: story.runId || plan.runId || null,
+      nodeId: story.nodeId || plan.nodeId || null,
+      visitSeq: story.visitSeq != null ? story.visitSeq : (plan.visitSeq != null ? plan.visitSeq : null),
+      allowedSpeakerIds: Array.isArray(cast.allowedSpeakerIds) ? cast.allowedSpeakerIds.slice() : [],
+      requiredSpeakerIds: Array.isArray(cast.requiredSpeakerIds) ? cast.requiredSpeakerIds.slice() : [],
+      participantIds: Array.isArray(cast.participantIds) ? cast.participantIds.slice() : [],
+      interactions: (spec.interactions || []).map(function (x) { return { id: x.id, type: x.type }; }),
+      completionMode: (spec.completion && spec.completion.mode) || "model_signal",
+      mockInteractionId: plan.mockInteractionId || null,
+      mockTurnStatus: plan.mockTurnStatus || null
+    };
+    return {
+      kind: "performance",
+      mode: "performance",
+      to: "__performance__",
+      toName: "剧情演绎",
+      audience: meta.participantIds.slice(),
+      chatId: "scene",
+      eventId: null,
+      batchId: meta.batchId,
+      performance: meta,
+      messages: built.messages
+    };
+  }
+
   /* ---- 回复解析 ---- */
 
   var META_OPEN = "[[SHIGUANG_META]]";
@@ -714,7 +756,7 @@ Game.Model = (function () {
     var audience = Array.isArray(req.audience)
       ? req.audience.slice()
       : (/^__/.test(to) ? [] : [to]);
-    return {
+    var out = {
       n: nextN(s),
       at: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
       atTs: Date.now(),
@@ -737,6 +779,14 @@ Game.Model = (function () {
       leaks: [],
       ms: 0
     };
+    if (req.performance && typeof req.performance === "object") {
+      var pm = req.performance;
+      if (pm.batchId) out.batchId = String(pm.batchId);
+      if (pm.runId) out.runId = String(pm.runId);
+      if (pm.nodeId) out.nodeId = String(pm.nodeId);
+      if (pm.visitSeq != null && isFinite(Number(pm.visitSeq))) out.visitSeq = Number(pm.visitSeq);
+    }
+    return out;
   }
 
   function push(s, entry) {
@@ -777,6 +827,15 @@ Game.Model = (function () {
     var mode = req && req.mode;
     var modeMax = (mode && defs[mode] && Number(defs[mode].maxTokens) > 0) ? Number(defs[mode].maxTokens) : 0;
     var boost = Number(opts && opts.reasoningBoost) || 0;
+    if (mode === "performance") {
+      // 剧情演绎 JSON 输出：使用独立预算，不被旧 maxTokens=1200 截断
+      var pbase = Number(cfg.performanceMaxTokens) > 0 ? Number(cfg.performanceMaxTokens) : DEFAULT_PERFORMANCE_MAX_TOKENS;
+      var pLegacyExtra = Math.max(0, globalMax - BASE_GLOBAL_MAX);
+      var pManualReserve = Number(cfg.reasoningReserve) > 0 ? Number(cfg.reasoningReserve) : 0;
+      var pAutoReserve = looksLikeReasoningModel(cfg.model) ? REASONING_RESERVE : 0;
+      var pReserve = pManualReserve > 0 ? pManualReserve : pAutoReserve;
+      return pbase + Math.max(pLegacyExtra, pReserve) + boost;
+    }
     if (modeMax <= 0) return globalMax + boost;
 
     // 模式回复上限：优先用设置页的分模式值，没填则回落到 data/rules.js 的默认值
@@ -812,7 +871,59 @@ Game.Model = (function () {
     return payload;
   }
 
+  function mockPerformanceReply(req, s) {
+    var meta = req.performance || {};
+    var narratorId = (Game.Narrator && Game.Narrator.id) || "narrator.system";
+    var allowed = Array.isArray(meta.allowedSpeakerIds) ? meta.allowedSpeakerIds.slice() : [];
+    var participants = Array.isArray(meta.participantIds) ? meta.participantIds.slice() : [];
+    var required = Array.isArray(meta.requiredSpeakerIds) ? meta.requiredSpeakerIds.slice() : [];
+    var messages = [];
+    var narratorAllowed = !allowed.length || allowed.indexOf(narratorId) >= 0;
+    if (narratorAllowed) {
+      messages.push({
+        speakerId: narratorId,
+        messageType: "narration",
+        segments: [{ type: "text", content: "〔模拟〕场景安静下来，光线和声音都慢了一拍。" }]
+      });
+    }
+    var speakers = required.filter(function (id) { return id !== narratorId && allowed.indexOf(id) >= 0; });
+    if (!speakers.length) {
+      var first = participants.filter(function (id) { return allowed.indexOf(id) >= 0; })[0];
+      if (!first) first = allowed.filter(function (id) { return id !== narratorId && id !== "player"; })[0];
+      if (first) speakers.push(first);
+    }
+    speakers.forEach(function (id) {
+      messages.push({
+        speakerId: id,
+        messageType: "dialogue",
+        segments: [{ type: "text", content: "〔模拟〕" + Game.State.charName(id) + "看了你一眼，像是在等你的回应。" }]
+      });
+    });
+    if (!messages.length) {
+      messages.push({
+        speakerId: narratorId,
+        messageType: "narration",
+        segments: [{ type: "text", content: "〔模拟〕……" }]
+      });
+    }
+    var interId = meta.mockInteractionId || null;
+    if (interId) {
+      var inter = (meta.interactions || []).filter(function (x) { return x && x.id === interId; })[0];
+      if (inter) {
+        var type = inter.type === "input" ? "input" : "choice";
+        messages.push({
+          speakerId: narratorId,
+          messageType: "narration",
+          segments: [{ type: type, interactionId: interId }]
+        });
+      }
+    }
+    var turnStatus = meta.mockTurnStatus === "completed" ? "completed" : "awaiting_player";
+    return JSON.stringify({ schemaVersion: 1, messages: messages, turnStatus: turnStatus });
+  }
+
   function mockReply(req, s) {
+    if (req.mode === "performance") return mockPerformanceReply(req, s);
     if (req.mode === "world") {
       var wpool = MOCK_WORLD[req.to] || MOCK_WORLD._default;
       var wi = (s.seq + (req.eventId ? req.eventId.length : 0)) % wpool.length;
@@ -887,7 +998,8 @@ Game.Model = (function () {
     if (opts.noThink) entry.noThink = true;
 
     var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
-    var timer = setTimeout(function () { if (controller) controller.abort(); }, TIMEOUT_MS);
+    var timedOut = false;
+    var timer = setTimeout(function () { timedOut = true; if (controller) controller.abort(); }, TIMEOUT_MS);
 
     try {
       var resp = await fetch(url, {
@@ -977,6 +1089,10 @@ Game.Model = (function () {
     } catch (err) {
       clearTimeout(timer);
       entry.response.error = describeError(err);
+      if (timedOut) {
+        entry.code = "MODEL_TIMEOUT";
+        return done({ ok: false, error: entry.response.error, code: "MODEL_TIMEOUT" });
+      }
       return done({ ok: false, error: entry.response.error });
     }
   }
@@ -1040,8 +1156,10 @@ Game.Model = (function () {
 
   return {
     MAX_CALLS: MAX_CALLS,
+    DEFAULT_PERFORMANCE_MAX_TOKENS: DEFAULT_PERFORMANCE_MAX_TOKENS,
     buildRequest: buildRequest,
     buildPhoneRequest: buildPhoneRequest,
+    buildPerformanceRequest: buildPerformanceRequest,
     call: call,
     ping: ping,
     listModels: listModels,
