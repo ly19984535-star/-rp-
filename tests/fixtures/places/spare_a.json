@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "fixture_spare_a",
+  "name": "测试空地甲",
+  "description": "未提供地图坐标的测试地点，用于验证默认布局不重叠。",
+  "tags": ["测试", "无坐标"],
+  "extensions": {}
+}

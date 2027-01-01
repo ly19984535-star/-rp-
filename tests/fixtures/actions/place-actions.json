@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "packType": "actions",
+  "packId": "fixture.place.actions",
+  "packName": "本地地点测试 · 动作包",
+  "packVersion": "1.0.0",
+  "description": "动作 context.places 引用自定义地点 fixture_spot。",
+  "enabled": true,
+  "actions": [
+    {
+      "id": "fixture_spot_action",
+      "name": "在测试地点打个招呼",
+      "category": "daily",
+      "enabled": true,
+      "description": "在自定义地点里自然地向对方打个招呼。",
+      "intent": "表达友好",
+      "interaction": "none",
+      "requirements": { "minAffection": 0, "minTrust": 0 },
+      "considerations": {
+        "relationship": 0.25,
+        "context": 0.15,
+        "personality": 0.15,
+        "emotion": 0.15,
+        "playerSignal": 0.20,
+        "freshness": 0.10
+      },
+      "context": {
+        "base": 0.55,
+        "places": { "fixture_spot": 0.85 },
+        "slots": { "morning": 0.6, "evening": 0.7 },
+        "alone": 0.1,
+        "crowd": -0.05
+      },
+      "personalityPref": { "warm": 0.6 },
+      "emotionFit": { "calm": 0.5 },
+      "signalAffinity": { "warmth": 0.5 },
+      "signalAvoid": { "rejection": 0.5 },
+      "cooldownTurns": 2,
+      "repeatPenalty": 0.2,
+      "effects": { "onInitiate": [], "onAccepted": [], "onRejected": [] }
+    }
+  ]
+}

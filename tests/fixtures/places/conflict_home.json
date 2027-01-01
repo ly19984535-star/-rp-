@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "home",
+  "name": "冲突测试地点",
+  "description": "与内置地点 home 同 ID，加载器必须拒绝并保留内置地点。",
+  "extensions": {}
+}

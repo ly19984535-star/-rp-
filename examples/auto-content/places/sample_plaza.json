@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "sample_plaza",
+  "name": "示例广场",
+  "description": "示例地点：用于演示 places/ 自定义地点与角色日程、事件、动作、剧情及地图的配合。",
+  "category": "public",
+  "map": {
+    "region": "city",
+    "x": 0.5,
+    "y": 0.3
+  },
+  "tags": ["示例", "公共空间"],
+  "extensions": {}
+}

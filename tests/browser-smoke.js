@@ -28,11 +28,52 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 
-const ROOT = path.join(__dirname, "..");
-const INDEX = path.join(ROOT, "index.html");
+const SOURCE_ROOT = path.join(__dirname, "..");
 const EDGE = process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const PORT = 9333;
-const url = "file:///" + INDEX.replace(/\\/g, "/");
+const CONTENT_DIRS = ["characters", "places", "events", "actions", "stories"];
+let SITE_ROOT = null;
+
+/* 把通用游戏骨架复制到临时目录，排除用户本地内容与本地清单，再生成空基础清单。
+ * 测试只操作临时副本，绝不清理/覆盖真实仓库里的角色卡、剧情、地点和 content-manifest.local.js。 */
+function prepareIsolatedSite() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "textgame-smoke-site-"));
+  function copyTree(src, dst, depth) {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+      const name = ent.name;
+      if (name === ".git" || name === "node_modules") continue;
+      if (depth === 0 && CONTENT_DIRS.includes(name)) continue; // 根内容目录单独重建，不复制任何用户 JSON/子目录
+      if (depth === 0 && (name === "content-manifest.local.js" || name === "content-manifest.local.js.tmp")) continue;
+      const s = path.join(src, name);
+      const d = path.join(dst, name);
+      if (ent.isDirectory()) copyTree(s, d, depth + 1);
+      else if (ent.isFile()) fs.copyFileSync(s, d);
+    }
+  }
+  copyTree(SOURCE_ROOT, tmp, 0);
+  for (const dir of CONTENT_DIRS) {
+    const target = path.join(tmp, dir);
+    fs.mkdirSync(target, { recursive: true });
+    const keep = path.join(SOURCE_ROOT, dir, ".gitkeep");
+    if (fs.existsSync(keep)) fs.copyFileSync(keep, path.join(target, ".gitkeep"));
+  }
+  const emptyManifest = {
+    schemaVersion: 1,
+    generatedAt: "2026-01-01T00:00:00Z",
+    characters: [],
+    places: [],
+    interactionEvents: [],
+    actions: [],
+    stories: []
+  };
+  fs.writeFileSync(
+    path.join(tmp, "content-manifest.js"),
+    "/* 浏览器测试临时空基础清单 */\nwindow.SHIGUANG_CONTENT_MANIFEST = " + JSON.stringify(emptyManifest, null, 2) + ";\n",
+    "utf8"
+  );
+  return tmp;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -58,6 +99,9 @@ async function main() {
   if (!fs.existsSync(EDGE)) throw new Error("找不到浏览器：" + EDGE + "（可以用环境变量 EDGE_PATH 指定）");
   // 清掉上次异常退出残留的无头测试浏览器（只匹配本测试专用临时 profile 前缀，不影响用户正常浏览器）
   killSmokeBrowsers("textgame-smoke-");
+  SITE_ROOT = prepareIsolatedSite();
+  const INDEX = path.join(SITE_ROOT, "index.html");
+  const url = "file:///" + INDEX.replace(/\\/g, "/");
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "textgame-smoke-"));
   const proc = spawn(EDGE, [
     "--headless=new",
@@ -81,6 +125,7 @@ async function main() {
         spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
       } else proc.kill();
     } catch (e) {}
+    try { if (SITE_ROOT) fs.rmSync(SITE_ROOT, { recursive: true, force: true }); } catch (e) {}
   };
   try {
     // 等调试端口
@@ -1641,11 +1686,14 @@ async function main() {
         status: (Game.ContentLoader && Game.ContentLoader.status) ? Game.ContentLoader.status() : null
       });
     })()`));
-    ok("B18 启动时已加载 content-manifest.js 并执行自动内容加载（根清单为空时正常启动）",
+    ok("B18 启动时已加载基础清单 + 缺失的本地清单正常启动并给出提醒（根清单为空时 loaded=0 / failed=0）",
       initialLoader.hasManifest === true && initialLoader.version === 1 && !!initialLoader.status &&
-      initialLoader.status.manifestFound === true && initialLoader.status.loaded.total === 0 && initialLoader.status.failed.total === 0,
+      initialLoader.status.manifestFound === true && initialLoader.status.localManifestFound === false &&
+      initialLoader.status.discovered.places === 0 &&
+      initialLoader.status.loaded.total === 0 && initialLoader.status.failed.total === 0 &&
+      initialLoader.status.warnings.some((w) => String(w.file || "").indexOf("content-manifest.local.js") >= 0),
       JSON.stringify(initialLoader));
-    const sampleContentDir = path.join(ROOT, "examples", "auto-content");
+    const sampleContentDir = path.join(SOURCE_ROOT, "examples", "auto-content");
     const sampleManifestForBrowser = {
       schemaVersion: 1,
       generatedAt: "2026-01-01T00:00:00Z",
@@ -1702,6 +1750,79 @@ async function main() {
       b18again.ok === true && b18again.loaded === 0 && b18again.skipped === 4 &&
       b18again.errors === 0 && b18again.sisterCount === 1, JSON.stringify(b18again));
 
+    /* ---------- B19 本地自定义地点（tests/fixtures）与地图数据驱动 ---------- */
+    const fixturesDir = path.join(SOURCE_ROOT, "tests", "fixtures");
+    const fixtureManifest = {
+      schemaVersion: 1,
+      generatedAt: "2026-02-01T00:00:00Z",
+      characters: [{
+        file: "characters/schedule_tester.json",
+        id: "fixture_schedule_char",
+        card: JSON.parse(fs.readFileSync(path.join(fixturesDir, "characters", "schedule_tester.json"), "utf8"))
+      }],
+      places: [
+        { file: "places/sample_spot.json", id: "fixture_spot", place: JSON.parse(fs.readFileSync(path.join(fixturesDir, "places", "sample_spot.json"), "utf8")) },
+        { file: "places/spare_a.json", id: "fixture_spare_a", place: JSON.parse(fs.readFileSync(path.join(fixturesDir, "places", "spare_a.json"), "utf8")) },
+        { file: "places/spare_b.json", id: "fixture_spare_b", place: JSON.parse(fs.readFileSync(path.join(fixturesDir, "places", "spare_b.json"), "utf8")) }
+      ],
+      interactionEvents: [{ file: "events/place-event.json", pack: JSON.parse(fs.readFileSync(path.join(fixturesDir, "events", "place-event.json"), "utf8")) }],
+      actions: [{ file: "actions/place-actions.json", pack: JSON.parse(fs.readFileSync(path.join(fixturesDir, "actions", "place-actions.json"), "utf8")) }],
+      stories: [{ file: "stories/place-story.json", pack: JSON.parse(fs.readFileSync(path.join(fixturesDir, "stories", "place-story.json"), "utf8")) }]
+    };
+    const b19 = JSON.parse(await evalJs(`(async function(){
+      var rep = await Game.ContentLoader.load(${JSON.stringify(fixtureManifest)});
+      Game.UI.render();
+      var spots = {};
+      document.querySelectorAll("#map-box .hotspot").forEach(function(g){
+        var dot = g.querySelector(".hs-dot");
+        spots[g.getAttribute("data-go")] = { x: Number(dot.getAttribute("cx")), y: Number(dot.getAttribute("cy")) };
+      });
+      return JSON.stringify({
+        ok: rep.ok, errors: rep.errors, loaded: rep.loaded, failed: rep.failed,
+        builtinCount: GameData.places.filter(function(p){ return ["home","company","cafe"].indexOf(p.id) >= 0; }).length,
+        totalPlaces: GameData.places.length,
+        validIds: Game.ContentRules.getValidPlaceIds(),
+        hasChar: Game.State.isCustomChar("fixture_schedule_char"),
+        hasEvent: Game.ContentPacks.activeEvents().some(function(e){ return e.id === "fixture_spot_event" && e.packId === "fixture.place.events"; }),
+        hasAction: Game.ContentPacks.activeActions().some(function(a){ return a.id === "fixture_spot_action" && a.packId === "fixture.place.actions"; }),
+        hasStory: !!Game.StoryEngine.getPack("fixture.place.story"),
+        mapCount: document.querySelectorAll("#map-box .hotspot").length,
+        spots: spots
+      });
+    })()`));
+    ok("B19 本地自定义地点与角色/事件/动作/剧情经清单自动加载并合并到统一注册表",
+      b19.ok === true && b19.errors.length === 0 && b19.loaded.places === 3 && b19.loaded.characters === 1 &&
+      b19.loaded.interactionEvents === 1 && b19.loaded.actions === 1 && b19.loaded.stories === 1 && b19.loaded.total === 7 &&
+      b19.failed.total === 0 && b19.builtinCount === 3 && b19.totalPlaces === 6 &&
+      b19.validIds.indexOf("fixture_spot") >= 0 && b19.validIds.indexOf("moon_base") < 0 &&
+      b19.hasChar && b19.hasEvent && b19.hasAction && b19.hasStory, JSON.stringify(b19));
+    const sp = b19.spots || {};
+    const noCoordA = sp.fixture_spare_a, noCoordB = sp.fixture_spare_b;
+    ok("B19 地图从 GameData.places 渲染全部地点：自定义坐标生效，无坐标地点使用不重叠的稳定默认位",
+      b19.mapCount === 6 && !!sp.fixture_spot && Math.abs(sp.fixture_spot.x - 111) < 0.2 && Math.abs(sp.fixture_spot.y - 104.4) < 0.2 &&
+      !!noCoordA && !!noCoordB && (Math.abs(noCoordA.x - noCoordB.x) > 1 || Math.abs(noCoordA.y - noCoordB.y) > 1) &&
+      !(noCoordA.x === 150 && noCoordA.y === 100) && !(noCoordB.x === 150 && noCoordB.y === 100),
+      JSON.stringify(sp));
+    await evalJs("Game.UI.closeSheet(); document.getElementById('btn-debug').click(); true");
+    await waitFor("document.getElementById('sheet-body').textContent.indexOf('自动内容清单') >= 0", 4000, "B19 调试面板自动内容清单区块");
+    const dbgLoader19 = await evalJs("document.getElementById('sheet-body').textContent");
+    ok("B19 调试面板显示地点分类与本次加载数量",
+      dbgLoader19.indexOf("自动内容清单") >= 0 && dbgLoader19.indexOf("成功加载 7") >= 0 &&
+      dbgLoader19.indexOf("发现 7") >= 0 && dbgLoader19.indexOf("地点") >= 0 &&
+      dbgLoader19.indexOf("角色卡") >= 0 && dbgLoader19.indexOf("互动事件包") >= 0 &&
+      dbgLoader19.indexOf("动作包") >= 0 && dbgLoader19.indexOf("剧情包") >= 0,
+      dbgLoader19.slice(dbgLoader19.indexOf("自动内容清单"), dbgLoader19.indexOf("自动内容清单") + 420));
+    await evalJs("Game.UI.closeSheet(); true");
+    const conflictPlace = JSON.parse(fs.readFileSync(path.join(fixturesDir, "places", "conflict_home.json"), "utf8"));
+    const b19conflict = JSON.parse(await evalJs(`(async function(){
+      var rep = await Game.ContentLoader.load({ schemaVersion: 1, places: [{ file: "places/conflict_home.json", place: ${JSON.stringify(conflictPlace)} }] });
+      return JSON.stringify({ ok: rep.ok, failed: rep.failed, errors: rep.errors, homeName: Game.State.placeById("home").name, totalPlaces: GameData.places.length, mapCount: document.querySelectorAll("#map-box .hotspot").length });
+    })()`));
+    ok("B19 本地地点与内置地点 ID 冲突时明确拒绝并保留内置地点与已有地图",
+      b19conflict.ok === false && b19conflict.failed.places === 1 && b19conflict.errors.length === 1 &&
+      b19conflict.errors[0].id === "home" && b19conflict.errors[0].code === "ID_CONFLICT" &&
+      b19conflict.homeName === "家" && b19conflict.totalPlaces === 6 && b19conflict.mapCount === 6, JSON.stringify(b19conflict));
+
     /* ---------- B5 保存失败横幅 ---------- */
     await evalJs(`(function(){ window.__origWrite = Game.Store.write; Game.Store.write = function(){ return Promise.reject(new Error('模拟写不进去')); }; return true; })()`);
     await evalJs("(function(){ Game.State.get().day = 6; Game.State.save(); return Game.State.flush(); })()");
@@ -1714,6 +1835,29 @@ async function main() {
 
     ok("B6 全程没有未捕获的运行时错误", exceptions.length === 0, exceptions.join(" | "));
     await evalJs("Game.State.flush()");
+
+    /* ---------- B20 真实本地清单文件：file:// 下次启动自动合并（不经过测试手动 load） ---------- */
+    fs.writeFileSync(
+      path.join(SITE_ROOT, "content-manifest.local.js"),
+      "/* 浏览器测试临时本地清单 */\nwindow.SHIGUANG_CONTENT_MANIFEST_LOCAL = " + JSON.stringify(fixtureManifest) + ";\n",
+      "utf8"
+    );
+    await navigate(url + "?test=0");
+    const b20 = JSON.parse(await evalJs(`(function(){
+      var st = Game.ContentLoader.status();
+      return JSON.stringify({
+        manifestFound: st.manifestFound, localManifestFound: st.localManifestFound, ok: st.ok,
+        discovered: st.discovered, loaded: st.loaded, skipped: st.skipped, failed: st.failed, errors: st.errors,
+        totalPlaces: GameData.places.length,
+        hasSpot: !!Game.State.placeById("fixture_spot"),
+        mapCount: document.querySelectorAll("#map-box .hotspot").length
+      });
+    })()`));
+    ok("B20 真实 content-manifest.local.js 在 file:// 启动时被自动读取并与基础清单合并（预加载地点先于已安装内容包校验）",
+      b20.manifestFound === true && b20.localManifestFound === true && b20.ok === true && b20.errors.length === 0 &&
+      b20.discovered.places === 3 && b20.loaded.places === 3 && b20.totalPlaces === 6 && b20.hasSpot === true &&
+      b20.mapCount === 6 && b20.failed.total === 0 && exceptions.length === 0,
+      JSON.stringify(b20) + " | exceptions=" + exceptions.join(" | "));
 
     console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
     cleanup();

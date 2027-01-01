@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "fixture_spot",
+  "name": "测试地点·实践角",
+  "description": "用于验证本地自定义地点的自动化测试地点。",
+  "category": "service",
+  "map": {
+    "region": "city",
+    "x": 0.35,
+    "y": 0.62
+  },
+  "tags": ["测试", "本地"],
+  "extensions": {}
+}

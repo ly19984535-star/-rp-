@@ -2,7 +2,9 @@
 
 纯前端，双击就能玩；接真实模型时多一个可选的小转发脚本（只在你自己电脑上跑）。
 
-> **当前版本变更（2027-01-01，最新）**：新增 **《拾光》自动内容发现与加载系统**。根目录新增 `characters/`、`events/`、`actions/`、`stories/` 四个内容目录与 `tools/build-content-manifest.py`；把角色卡或内容包 JSON 放进去后运行 `python tools/build-content-manifest.py`，自动生成根目录 `content-manifest.js`，双击 `index.html` 启动时由轻量模块 `js/content-loader.js`（`Game.ContentLoader`）统一读取并分别交给现有 `State.importCharCard` / `ContentPacks.importPack` / `StoryEngine.importPack` 注册，再在调试面板「自动内容清单」汇总显示。保留纯前端与现有 Schema/IndexedDB 结构，不改双池、剧情引擎、世界状态或内容管理机制；同 ID 冲突保留现有数据不覆盖，重复加载全部跳过，单文件损坏不影响其他内容。当前测试：自动 **65 项**、浏览器冒烟 **150 项**全部通过（新增 T59、B18）。详见 `docs/自动内容发现与加载.md`。
+> **当前版本变更（2027-01-01，最新）**：新增 **《拾光》本地自定义地点与云端仓库隔离系统**。`places/` 支持用户本地地点 JSON（`schemaVersion:1`，可选 `map.x/y` 归一化坐标），由 `tools/build-content-manifest.py` 扫进 **本地清单 `content-manifest.local.js`**（被 `.gitignore` 忽略），`js/content-loader.js` 合并云端跟踪的 **基础空清单 `content-manifest.js`** 后，启动时 `main.js` 先 `ContentLoader.preloadPlaces()` 注册合并 `GameData.places`（内置 + 本地地点），再 `ContentPacks.load()`（让已安装事件/动作包校验时能识别自定义地点），然后加载角色卡/事件包/动作包/剧情包（`ContentLoader.load()` 消费预加载缓存、不重复注册），最后才 `Scheduler.validate()`；`ContentRules.getValidPlaceIds()` 取代静态地点白名单，`Scheduler.travel()` 校验地点存在；地图改为完全数据驱动（无坐标地点用稳定不重叠默认位）；角色空日程给诊断提醒。`.gitignore` 隔离五个内容目录（含嵌套子目录，仅保留 `.gitkeep`）和本地清单；浏览器冒烟测试改在临时干净副本中运行，不会读取或覆盖真实本地内容。当前测试：自动 **66 项**、浏览器冒烟 **155 项**全部通过（新增 T60、B19；B18 适配空基础清单与缺失本地清单提醒）。详见 `docs/自动内容发现与加载.md`。
+
+> 上一版（2027-01-01）：新增 **《拾光》自动内容发现与加载系统**（基础版）。根目录新增 `characters/`、`events/`、`actions/`、`stories/` 四个内容目录与 `tools/build-content-manifest.py`；把角色卡或内容包 JSON 放进去后运行 `python tools/build-content-manifest.py`，自动生成根目录 `content-manifest.js`，双击 `index.html` 启动时由轻量模块 `js/content-loader.js`（`Game.ContentLoader`）统一读取并分别交给现有 `State.importCharCard` / `ContentPacks.importPack` / `StoryEngine.importPack` 注册，再在调试面板「自动内容清单」汇总显示。保留纯前端与现有 Schema/IndexedDB 结构，不改双池、剧情引擎、世界状态或内容管理机制；同 ID 冲突保留现有数据不覆盖，重复加载全部跳过，单文件损坏不影响其他内容。当时测试：自动 65 项、浏览器冒烟 150 项（新增 T59、B18）。
 
 > 上一版（2027-01-01）：新增 **《拾光》世界状态系统与可扩展属性架构**。`data/world-fields.js` 集中声明世界（天数/时段/时钟/地点/天气/季节/剧情标记）、玩家外观（发型/发色/瞳色）、身体（胸围/腰围/臀围）、旧穿着文本、关系与结构化穿着槽位；`js/world-state.js`（`Game.WorldState`）提供统一字段注册表、读写/条件/效果事务与回滚、500 条变更历史、dry-run 与模型建议预览、防泄漏的模型上下文、剧情 `story.flags` 与穿着 API。旧 `playerStats / charStats / state.day·slotIndex·place` 仍是唯一权威值，通过存储映射与别名适配，不复制第二份。玩家新字段可在「我的档案」自动显示并一次事务保存；剧情节点/选项新增 `when / fallbackNodeId / effects` 与效果回滚；事件包/动作包新增 `stateConditions / scoreFields / requiresFields` 与 `stateFit` 维度（默认权重 0.15）；新增 `docs/世界状态系统.md`。存档仍 `SAVE_VERSION = 6`、`state.worldState.version = 1`，旧档自动补默认且幂等。当前测试：自动 **64 项**、浏览器冒烟 **146 项**全部通过（新增 T48–T58、B17）。详见 `docs/世界状态系统.md`。
 
@@ -12,7 +14,22 @@
 
 > 上一版（2026-12-31）：动作系统升级为 **「互动事件池 + 动作池」双机制**。事件与动作各自走「硬性准入 + 动态评分 + 重复惩罚 + 高分候选窗口（默认 5）+ 加权随机」，模型不选动作 id，只在回复末尾上报 `playerSignals`；不增加任何模型调用，元数据不进入正文和记忆；动作不直接改好感/信任/时间/事件，微信私聊不注入事件或动作。**「本场摘要」已停用**，「重开 / 重新开始」只回滚游戏内容并保留模型配置（接口/模型/密钥/采样参数/模式）、角色卡（含世界书）和自定义头像。
 
-## 自动内容发现与加载系统（2027-01-01 最新）
+## 本地自定义地点与云端仓库隔离系统（2027-01-01 最新）
+
+| 项目 | 现在怎么做 |
+|---|---|
+| 本地内容目录 | 根目录 `characters/`（角色卡）、`places/`（本地自定义地点）、`events/`（互动事件包）、`actions/`（动作包）、`stories/`（剧情包）各放 `.json`（第一层，不递归/ZIP）；各目录仅 `.gitkeep` 进 Git，其余（含嵌套子目录）被 `.gitignore` 忽略 |
+| 双清单 | 云端跟踪空基础清单 `content-manifest.js`（`window.SHIGUANG_CONTENT_MANIFEST`）；用户运行 `python tools/build-content-manifest.py` 生成本地完整清单 `content-manifest.local.js`（`window.SHIGUANG_CONTENT_MANIFEST_LOCAL`，被忽略）；`index.html` 先加载基础再加载本地（本地不存在正常启动并给提醒）；`ContentLoader.load()` 合并两份清单后统一注册；`--base-only` 可重新生成空基础清单；`--root` 指定样例/测试根目录 |
+| 地点 Schema | `{ schemaVersion:1, id, name, description?, category?, map:{region?,x?,y?}?, tags?, extensions? }`；`id` 不可与内置地点重名；兼容旧内置地点 `ambient`；样例见 `examples/auto-content/places/sample_plaza.json` |
+| 地点注册与合并 | `data/places.js` 保留内置地点并新增 `GameData.registerPlace / placeById / getValidPlaceIds`；本地地点成功注册后进入同一个 `GameData.places`；启动时先 `preloadPlaces()` 注册地点，再让已安装内容包经 `ContentPacks.load()` 校验，再 `ContentLoader.load()` 加载其余内容，最后 `Scheduler.validate()`；内置冲突/本地重复 ID 报错拒绝，同 ID 不同内容报 `ID_CONFLICT` 保留现有数据，单个坏文件不阻断其他地点 |
+| 地点引用动态化 | `js/content-rules.js` 移除静态地点白名单，提供 `getValidPlaceIds()` 动态读取 `GameData.places`（`PLACES` 为兼容 getter）；`ContentPacks` 的事件 `eligible.places`、动作 `context.places` 校验改用动态列表；`Scheduler.travel()` 拒绝不存在地点；剧情沿用 `world.place` 条件识别自定义地点（不改剧情 Schema） |
+| 日程与诊断 | `presentChars()` 三时段语义不变；空日程在 `Scheduler.validate().warnings` 提醒并在调试「依赖检查」显示；日程引用不存在地点报角色 ID + 时段 + 地点 ID |
+| 地图 UI | `mapSVG()` 遍历 `GameData.places`，优先读地点 `map.x/y`（0~1 归一化），无坐标使用基于 ID 的稳定不重叠默认位；不写死地点坐标、不按地点 ID 写地图分支；不新增地图编辑器 |
+| 测试隔离 | `tests/browser-smoke.js` 复制通用源码到临时干净目录（排除五个内容目录内容与本地清单、写空基础清单）后启动 `file://`，结束清理临时目录；`tests/fixtures/` 提供通用地点/日程角色/事件/动作/剧情样例；测试不清空不读取真实用户内容 |
+| 测试 | 自动 **66 项**（新增 T60：地点注册合并、日程/事件/动作/剧情识别、内置/本地冲突、重复 ID、坏文件隔离、空日程警告、travel 保护）；浏览器冒烟 **155 项**（B18 适配双清单缺失提醒，新增 B19：真实 `file://` 加载 fixtures 地点/角色/事件/动作/剧情、地图数据驱动与无坐标布局、调试面板地点计数、内置地点冲突拒绝；新增 B20：写入真实 `content-manifest.local.js` 后重载，验证 file:// 自动合并、预加载顺序与幂等跳过） |
+| 文档与样例 | 更新 `docs/自动内容发现与加载.md`、`README.md`、`AGENTS.md`、`docs/CHANGELOG.md`、`docs/决策记录.md`（D-026）；`examples/auto-content/` 增加 `places/sample_plaza.json` 及双清单样例 |
+
+## 自动内容发现与加载系统（基础版，2027-01-01；已被上一节升级）
 
 | 项目 | 现在怎么做 |
 |---|---|
@@ -456,7 +473,9 @@ node tests/run-tests.js
 
 | 想改什么 | 改哪个文件 |
 |---|---|
-| 加地点、改地点描述 | `data/places.js` |
+| 加内置地点、改内置地点默认描述 | `data/places.js` |
+| 加本地自定义地点（不改核心代码） | 在 `places/` 放地点 JSON（第一层），运行 `python tools/build-content-manifest.py`，刷新 `index.html` |
+| 放角色卡、事件包、动作包、剧情包 | 分别放 `characters/`、`events/`、`actions/`、`stories/` 第一层，再运行 `python tools/build-content-manifest.py`；本地清单 `content-manifest.local.js` 不进 Git |
 | 加角色、改人设、改他几点在哪、改谁先开口 | `data/characters.js` |
 | 加事件、改奖励惩罚、改"本场谁开口" | `data/events.js` |
 | 加/改测试事件 | `data/events.test.js`（默认不加载） |
@@ -497,13 +516,20 @@ node tests/run-tests.js
 
 ```
 （仓库根目录；本地文件夹名通常为 text-game/）
-├─ index.html          入口（先加载 data/，再 store.js → state → … → main）
+├─ index.html          入口（先加载 data/，再 content-manifest.js → content-manifest.local.js → store.js → … → main）
+├─ .gitignore          忽略五个本地内容目录（保留 .gitkeep）与 content-manifest.local.js
+├─ content-manifest.js 云端基础空清单（Git 跟踪，勿手改；--base-only 生成）
+├─ content-manifest.local.js 本地完整清单（工具生成，Git 忽略，不提交）
+├─ characters/ places/ events/ actions/ stories/  本地内容目录（第一层 .json，仅 .gitkeep 进 Git）
+├─ tools/build-content-manifest.py 扫描五目录并生成本地清单 / --base-only 生成空基础清单
 ├─ README.md
 ├─ proxy.py            可选的本地转发（只在真实接口被跨域拦住时用）
 ├─ start-proxy.bat     Windows 双击启动转发
 ├─ css/style.css
+├─ examples/auto-content/ 五类样例 JSON + 样例双清单（通用测试样例，不含用户内容）
+├─ tests/fixtures/     通用测试数据（自定义地点/无坐标地点/冲突地点/测试角色/事件/动作/剧情）
 ├─ data/               剧情数据（只改这里）
-│  ├─ places.js
+│  ├─ places.js        内置地点 + 统一注册表接口（registerPlace / placeById / getValidPlaceIds）
 │  ├─ characters.js
 │  ├─ actions.js       动作库：20 个动作定义（日常/情绪/关系/亲密）
 │  ├─ interaction-events.js 互动事件库：6 个中性互动事件（咖啡店/公司）
@@ -528,8 +554,9 @@ node tests/run-tests.js
 │  ├─ ui.js            界面（顶栏、地图热点、场景插画与信息、频道列表、大世界对话区、微信私聊、日志/任务/调试/设置弹窗）
 │  └─ main.js          异步装配（先等 State.load 再启动界面）
 └─ tests/
-   ├─ run-tests.js     自动测试（纯 Node，64 项）
-   └─ browser-smoke.js 可选：Edge 无头浏览器冒烟（146 项）
+   ├─ run-tests.js     自动测试（纯 Node，当前 66 项）
+   ├─ browser-smoke.js 可选：Edge 无头浏览器冒烟（当前 155 项；在临时干净副本中运行）
+   └─ fixtures/        通用测试数据（不含用户真实内容）
 ```
 
 ## 存档

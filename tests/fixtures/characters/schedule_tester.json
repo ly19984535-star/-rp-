@@ -1,0 +1,30 @@
+{
+  "spec": "chara_card_v2",
+  "spec_version": "2.0",
+  "id": "fixture_schedule_char",
+  "data": {
+    "name": "日程测试角色",
+    "description": "仅用于自动化测试的本地角色，日程引用自定义地点 fixture_spot。",
+    "personality": "简洁、配合测试。",
+    "scenario": "测试本地地点与角色日程校验。",
+    "first_mes": "",
+    "mes_example": "",
+    "creator_notes": "tests/fixtures 测试数据。",
+    "system_prompt": "",
+    "post_history_instructions": "",
+    "alternate_greetings": [],
+    "character_book": { "entries": [] },
+    "tags": ["测试"],
+    "creator": "拾光测试",
+    "character_version": "1.0.0",
+    "extensions": {
+      "shiguang": {
+        "schedule": {
+          "morning": "fixture_spot",
+          "noon": "home",
+          "evening": "fixture_spot"
+        }
+      }
+    }
+  }
+}

@@ -212,7 +212,7 @@
       if (!isObj(entry.eligible)) errors.push(tag + ".eligible 必须是对象");
       else {
         var el = entry.eligible;
-        if (el.places != null) checkStrArray(errors, tag + ".eligible.places", el.places, { allowed: R.PLACES, maxItems: 20 });
+        if (el.places != null) checkStrArray(errors, tag + ".eligible.places", el.places, { allowed: R.getValidPlaceIds ? R.getValidPlaceIds() : R.PLACES, maxItems: 20 });
         if (el.slots != null) checkStrArray(errors, tag + ".eligible.slots", el.slots, { allowed: R.SLOTS, maxItems: R.SLOTS.length });
         if (el.participants != null) checkStrArray(errors, tag + ".eligible.participants", el.participants, { maxItems: 20 });
         if (el.requiredFlags != null) checkStrArray(errors, tag + ".eligible.requiredFlags", el.requiredFlags, { maxItems: 40 });
@@ -325,7 +325,7 @@
         if (entry.context.base != null) checkNumberField(errors, tag + ".context.base", entry.context.base, 0, 1, false);
         if (entry.context.alone != null) checkNumberField(errors, tag + ".context.alone", entry.context.alone, -0.5, 0.5, false);
         if (entry.context.crowd != null) checkNumberField(errors, tag + ".context.crowd", entry.context.crowd, -0.5, 0.5, false);
-        checkUnitMap(errors, tag + ".context.places", entry.context.places, { allowed: R.PLACES });
+        checkUnitMap(errors, tag + ".context.places", entry.context.places, { allowed: R.getValidPlaceIds ? R.getValidPlaceIds() : R.PLACES });
         checkUnitMap(errors, tag + ".context.slots", entry.context.slots, { allowed: R.SLOTS });
         Object.keys(entry.context).forEach(function (k) { if (!inList(["base", "alone", "crowd", "places", "slots"], k)) warns.push(tag + ".context 未知字段 " + k); });
       }

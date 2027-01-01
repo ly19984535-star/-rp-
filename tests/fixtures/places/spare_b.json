@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "fixture_spare_b",
+  "name": "测试空地乙",
+  "description": "第二个未提供地图坐标的测试地点。",
+  "tags": ["测试", "无坐标"],
+  "extensions": {}
+}

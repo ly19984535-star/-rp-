@@ -450,13 +450,78 @@ Game.UI = (function () {
     return '<svg class="art-svg" viewBox="0 0 640 320" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' + body + '</svg>';
   }
 
+  function mapNorm(v) {
+    return (typeof v === "number" && isFinite(v) && v >= 0 && v <= 1) ? v : null;
+  }
+
+  function mapPixel(nx, ny) {
+    return { x: 20 + nx * 260, y: 30 + ny * 120 };
+  }
+
+  function mapHash(str) {
+    var h = 2166136261;
+    var s = String(str || "");
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function mapPoints(s) {
+    var used = [];
+    var out = {};
+    function tooClose(pt) {
+      for (var i = 0; i < used.length; i++) {
+        if (Math.abs(used[i].x - pt.x) < 26 && Math.abs(used[i].y - pt.y) < 22) return true;
+      }
+      return false;
+    }
+    var noCoord = [];
+    (GameData.places || []).forEach(function (p) {
+      if (!p || !p.id) return;
+      var mp = (p.map && typeof p.map === "object") ? p.map : {};
+      var nx = mapNorm(mp.x), ny = mapNorm(mp.y);
+      if (nx != null && ny != null) {
+        var pt = mapPixel(nx, ny);
+        out[p.id] = pt;
+        used.push(pt);
+      } else {
+        noCoord.push(p);
+      }
+    });
+    var cols = 5, rows = 3;
+    var slots = [];
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        slots.push(mapPixel(0.10 + c * 0.20, 0.16 + r * 0.33));
+      }
+    }
+    noCoord.forEach(function (p) {
+      var start = mapHash(p.id) % slots.length;
+      var chosen = null;
+      for (var k = 0; k < slots.length; k++) {
+        var cand = slots[(start + k) % slots.length];
+        if (!tooClose(cand)) { chosen = cand; break; }
+      }
+      if (!chosen) {
+        for (var t = 0; t < 200; t++) {
+          var nx = (mapHash(p.id + ":x:" + t) % 997) / 996;
+          var ny = (mapHash(p.id + ":y:" + t) % 991) / 990;
+          var pt2 = mapPixel(0.06 + nx * 0.88, 0.12 + ny * 0.74);
+          if (!tooClose(pt2)) { chosen = pt2; break; }
+        }
+      }
+      if (!chosen) chosen = mapPixel(0.5, 0.5);
+      out[p.id] = chosen;
+      used.push(chosen);
+    });
+    return out;
+  }
+
   function mapSVG(s) {
     var locked = Game.Scheduler.sceneLocked(s) || !!s.activeInteraction || busy;
-    var pts = {
-      company: { x: 78, y: 58, label: "公司" },
-      cafe: { x: 205, y: 82, label: "咖啡店" },
-      home: { x: 104, y: 142, label: "家" }
-    };
+    var pts = mapPoints(s);
     var html = '<svg class="map-svg" viewBox="0 0 300 190" preserveAspectRatio="xMidYMid meet">';
     html += '<defs><linearGradient id="mg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d2331"/><stop offset="1" stop-color="#141926"/></linearGradient></defs>';
     html += '<rect x="4" y="4" width="292" height="182" rx="12" fill="url(#mg)" stroke="#2b3548"/>';
@@ -469,17 +534,18 @@ Game.UI = (function () {
     html += '<path d="M20 30 C 80 78, 170 88, 282 150" fill="none" stroke="#39465e" stroke-width="2.5" stroke-dasharray="6 5"/>';
     html += '<path d="M78 58 C 92 90, 100 110, 104 142" fill="none" stroke="#39465e" stroke-width="2" stroke-dasharray="5 5"/>';
     html += '<path d="M205 82 C 160 104, 130 122, 104 142" fill="none" stroke="#39465e" stroke-width="2" stroke-dasharray="5 5"/>';
-    GameData.places.forEach(function (p) {
-      var pt = pts[p.id] || { x: 150, y: 100, label: p.name };
+    (GameData.places || []).forEach(function (p) {
+      if (!p || !p.id) return;
+      var pt = pts[p.id] || mapPixel(0.5, 0.5);
       var here = p.id === s.place;
       var disabled = here || s.actionUsed || locked || busy;
       var cls = "hotspot" + (here ? " here" : "") + (disabled ? " disabled" : "");
       var title = here ? "你就在这里" : (locked ? "这一场还没结束，不能换地点" : (s.actionUsed ? "本时段已经行动过了" : "前往" + p.name));
-      html += '<g class="' + cls + '" data-go="' + p.id + '">' +
+      html += '<g class="' + cls + '" data-go="' + esc(p.id) + '" data-place-x="' + esc(pt.x) + '" data-place-y="' + esc(pt.y) + '">' +
         '<title>' + esc(title) + '</title>' +
         '<circle cx="' + pt.x + '" cy="' + pt.y + '" r="17" class="hs-halo"/>' +
         '<circle cx="' + pt.x + '" cy="' + pt.y + '" r="9" class="hs-dot"/>' +
-        '<text x="' + pt.x + '" y="' + (pt.y + 30) + '" text-anchor="middle" class="hs-label">' + esc(pt.label) + '</text>' +
+        '<text x="' + pt.x + '" y="' + (pt.y + 30) + '" text-anchor="middle" class="hs-label">' + esc(p.name || p.id) + '</text>' +
         '</g>';
     });
     html += '<text x="286" y="26" text-anchor="end" class="map-compass">N ↑</text>';

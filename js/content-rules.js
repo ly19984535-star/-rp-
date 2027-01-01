@@ -19,7 +19,6 @@
     CATEGORIES: ["daily", "emotion", "relationship", "intimacy"],
     CATEGORY_LABEL: { daily: "日常", emotion: "情绪", relationship: "关系", intimacy: "亲密" },
     TRAIT_KEYS: ["outgoing", "playful", "warm", "assertive", "expressive", "cautious"],
-    PLACES: ["home", "cafe", "company", "park", "street"],
     SLOTS: ["morning", "noon", "evening"],
     SIGNAL_TYPES: ["warmth", "flirtation", "initiative", "rejection", "distance", "vulnerability", "jealousy", "comfortSeeking", "conflict", "dateInterest", "pause", "leave"],
     EMOTION_DIMS: ["calm", "playful", "tender", "romantic", "tense", "distress"],
@@ -85,6 +84,26 @@
       actions: { packId: "builtin.actions", packName: "内置动作包", packVersion: "1.0.0", description: "游戏自带的 20 个角色动作。不可卸载，可停用。" }
     }
   };
+
+  /* 有效地点以统一注册表 GameData.places 为准（内置 + 已成功注册的本地地点），不再使用静态白名单。
+   * 未注册的地点不会因为出现在角色卡或内容包文本里就自动合法。 */
+  function getValidPlaceIds() {
+    var gd = (typeof window !== "undefined" && window.GameData) ? window.GameData : (typeof GameData !== "undefined" ? GameData : null);
+    var list = gd && Array.isArray(gd.places) ? gd.places : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (p && typeof p.id === "string" && p.id && out.indexOf(p.id) < 0) out.push(p.id);
+    }
+    return out;
+  }
+  R.getValidPlaceIds = getValidPlaceIds;
+  /* 兼容旧读取位置：R.PLACES 改为动态 getter，始终反映当前已注册地点。 */
+  Object.defineProperty(R, "PLACES", {
+    enumerable: false,
+    configurable: true,
+    get: getValidPlaceIds
+  });
 
   if (!Game.ContentRules) Game.ContentRules = R;
   if (typeof module !== "undefined" && module.exports) module.exports = R;

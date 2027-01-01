@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "packType": "story",
+  "packId": "fixture.place.story",
+  "packName": "本地地点测试 · 剧情包",
+  "packVersion": "1.0.0",
+  "description": "通过世界状态 world.place 条件读取自定义地点 fixture_spot。",
+  "entryNodeId": "at_spot",
+  "nodes": [
+    {
+      "id": "at_spot",
+      "type": "text",
+      "title": "到达测试地点",
+      "body": "条件满足：玩家当前位于自定义地点 fixture_spot。",
+      "when": { "path": "world.place", "op": "eq", "value": "fixture_spot" },
+      "fallbackNodeId": "fallback",
+      "nextNodeId": "done"
+    },
+    {
+      "id": "fallback",
+      "type": "text",
+      "title": "不在这里",
+      "body": "玩家当前不在自定义地点 fixture_spot。",
+      "nextNodeId": "done"
+    },
+    {
+      "id": "done",
+      "type": "end",
+      "title": "测试结束",
+      "body": "本地地点剧情测试结束。",
+      "confirmLabel": "返回"
+    }
+  ]
+}

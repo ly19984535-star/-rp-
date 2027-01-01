@@ -6295,7 +6295,7 @@ async function main() {
     r = await G.ContentLoader.load(mkManifest());
     assert.strictEqual(r.ok, true, JSON.stringify(r.errors));
     assert.strictEqual(r.discovered.total, 4);
-    assert.deepStrictEqual(J(r.loaded), { characters: 1, interactionEvents: 1, actions: 1, stories: 1, total: 4 });
+    assert.deepStrictEqual(J(r.loaded), { characters: 1, places: 0, interactionEvents: 1, actions: 1, stories: 1, total: 4 });
     assert.deepStrictEqual(J(r.errors), []);
     assert.strictEqual(G.State.isCustomChar("sister"), true);
     assert.ok(G.State.allChars().some((c) => c.id === "sister"), "角色应进入 allChars");
@@ -6389,6 +6389,227 @@ async function main() {
     assert.strictEqual(r.skipped.actions, 1);
     assert.strictEqual(r.loaded.total, 0);
     await G.State.flush();
+  });
+
+  /* ---------- T60 本地自定义地点与隔离测试数据 ---------- */
+  await test("T60 本地自定义地点：注册合并、日程/事件/动作/剧情识别、冲突拒绝、坏文件隔离、空日程提醒", async () => {
+    const env = createEnv();
+    const { G, D } = env;
+    await G.State.load();
+    await G.ContentPacks.load();
+    await G.MediaStore.load();
+    await G.StoryEngine.load();
+    const fx = path.join(ROOT, "tests", "fixtures");
+    const cp = (x) => JSON.parse(JSON.stringify(x));
+    const rd = (rel) => JSON.parse(fs.readFileSync(path.join(fx, rel), "utf8"));
+
+    const emptyManifest = { schemaVersion: 1, generatedAt: "2026-02-01T00:00:00Z", characters: [], places: [], interactionEvents: [], actions: [], stories: [] };
+    let r = await G.ContentLoader.load(emptyManifest);
+    assert.strictEqual(r.ok, true, JSON.stringify(r.errors));
+    assert.strictEqual(r.loaded.total, 0);
+    assert.deepStrictEqual(J(D.places.map((p) => p.id)), ["home", "company", "cafe"], "空地点目录时内置地点仍正常");
+
+    const spot = rd("places/sample_spot.json");
+    const spareA = rd("places/spare_a.json");
+    const spareB = rd("places/spare_b.json");
+    const conflictHome = rd("places/conflict_home.json");
+    const testerCard = rd("characters/schedule_tester.json");
+    const evPack = rd("events/place-event.json");
+    const actPack = rd("actions/place-actions.json");
+    const storyPack = rd("stories/place-story.json");
+
+    // 自定义地点注册前：事件/动作引用它必须校验失败（不能因为写进文本就自动合法）；剧情条件静态校验正常
+    assert.strictEqual(G.ContentPacks.validatePack(evPack).ok, false);
+    assert.ok(G.ContentPacks.validatePack(evPack).errors.some((e) => e.includes("fixture_spot")));
+    assert.strictEqual(G.ContentPacks.validatePack(actPack).ok, false);
+    assert.ok(G.ContentPacks.validatePack(actPack).errors.some((e) => e.includes("fixture_spot")));
+    assert.strictEqual(G.StoryEngine.validatePack(storyPack).ok, true, "剧情世界状态地点条件应静态通过");
+
+    const manifest = {
+      schemaVersion: 1,
+      generatedAt: "2026-02-01T00:00:00Z",
+      characters: [{ file: "characters/schedule_tester.json", id: "fixture_schedule_char", card: cp(testerCard) }],
+      places: [
+        { file: "places/sample_spot.json", id: "fixture_spot", place: cp(spot) },
+        { file: "places/spare_a.json", id: "fixture_spare_a", place: cp(spareA) },
+        { file: "places/spare_b.json", id: "fixture_spare_b", place: cp(spareB) },
+        { file: "places/conflict_home.json", id: "home", place: cp(conflictHome) }
+      ],
+      interactionEvents: [{ file: "events/place-event.json", pack: cp(evPack) }],
+      actions: [{ file: "actions/place-actions.json", pack: cp(actPack) }],
+      stories: [{ file: "stories/place-story.json", pack: cp(storyPack) }]
+    };
+    r = await G.ContentLoader.load(manifest);
+    assert.strictEqual(r.loaded.places, 3, JSON.stringify(r.errors));
+    assert.strictEqual(r.loaded.characters, 1);
+    assert.strictEqual(r.loaded.interactionEvents, 1);
+    assert.strictEqual(r.loaded.actions, 1);
+    assert.strictEqual(r.loaded.stories, 1);
+    assert.strictEqual(r.failed.places, 1);
+    assert.ok(r.errors.some((e) => e.file === "places/conflict_home.json" && e.id === "home" && e.code === "ID_CONFLICT"), JSON.stringify(r.errors));
+    assert.deepStrictEqual(J(D.places.map((p) => p.id)), ["home", "company", "cafe", "fixture_spot", "fixture_spare_a", "fixture_spare_b"], "内置与自定义地点合并到统一注册表");
+    assert.strictEqual(G.State.placeById("home").name, "家", "内置地点冲突时保留内置数据");
+    assert.strictEqual(G.State.placeById("fixture_spot").name, "测试地点·实践角");
+    assert.strictEqual(G.State.placeById("fixture_spot").map.x, 0.35);
+    const validIds = J(G.ContentRules.getValidPlaceIds());
+    assert.ok(validIds.includes("home") && validIds.includes("fixture_spot") && validIds.includes("fixture_spare_b"));
+    assert.ok(J(G.ContentRules.PLACES).includes("fixture_spot"), "旧 PLACES 读取位置也动态反映注册地点");
+    assert.ok(!validIds.includes("moon_base"));
+
+    // 事件、动作均经现有 ContentPacks 校验并进入活动库
+    assert.strictEqual(G.ContentPacks.getPack("fixture.place.events").packType, "interaction-events");
+    assert.ok(G.ContentPacks.activeEvents().some((e) => e.id === "fixture_spot_event" && e.packId === "fixture.place.events"));
+    assert.ok(G.ContentPacks.activeActions().some((a) => a.id === "fixture_spot_action" && a.packId === "fixture.place.actions"));
+
+    // 角色日程引用自定义地点；presentChars() 按原三时段语义识别在场
+    const s = G.State.get();
+    s.slotIndex = 0;
+    s.place = "fixture_spot";
+    assert.ok(G.State.presentChars().some((c) => c.id === "fixture_schedule_char"), "早晨应在 fixture_spot 识别到测试角色");
+    s.slotIndex = 1;
+    s.place = "fixture_spot";
+    assert.ok(!G.State.presentChars().some((c) => c.id === "fixture_schedule_char"), "中午日程在 home，不应在 fixture_spot 出现");
+    s.slotIndex = 1;
+    s.place = "home";
+    assert.ok(G.State.presentChars().some((c) => c.id === "fixture_schedule_char"), "中午在 home 应识别到测试角色");
+
+    // 剧情通过 world.place 识别自定义地点
+    s.slotIndex = 0;
+    s.place = "fixture_spot";
+    let st = G.StoryEngine.start(s, "fixture.place.story", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(st.nodeId, "at_spot", "在自定义地点时剧情条件命中");
+    s.place = "home";
+    st = G.StoryEngine.start(s, "fixture.place.story", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(st.nodeId, "fallback", "离开自定义地点时剧情走 fallback");
+    s.story.active = null;
+
+    // 日程/事件地点引用在注册后通过校验；不存在的目标不能通过 travel 进入
+    let probs = G.Scheduler.validate();
+    assert.deepStrictEqual(J(probs.badPlace), []);
+    assert.deepStrictEqual(J(probs.badSchedule), []);
+    assert.deepStrictEqual(J(probs.warnings), []);
+    s.slotIndex = 0;
+    s.place = "home";
+    s.actionUsed = false;
+    s.active = [];
+    s.queue = [];
+    s.activeInteraction = null;
+    const tr = G.Scheduler.travel(s, "no_such_place");
+    assert.strictEqual(tr.ok, false);
+    assert.strictEqual(s.place, "home");
+    assert.strictEqual(s.actionUsed, false);
+
+    // 已有同 ID 本地地点：同内容跳过，不同内容报冲突并保留现有数据
+    const changedSpot = cp(spot);
+    changedSpot.name = "改过的测试地点";
+    r = await G.ContentLoader.load({ schemaVersion: 1, places: [{ file: "places/sample_spot.json", place: changedSpot }] });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.failed.places, 1);
+    assert.strictEqual(r.errors[0].code, "ID_CONFLICT");
+    assert.strictEqual(G.State.placeById("fixture_spot").name, "测试地点·实践角");
+    r = await G.ContentLoader.load({
+      schemaVersion: 1,
+      places: [
+        { file: "places/sample_spot.json", place: cp(spot) },
+        { file: "places/spare_a.json", place: cp(spareA) }
+      ]
+    });
+    assert.strictEqual(r.ok, true, JSON.stringify(r.errors));
+    assert.strictEqual(r.loaded.places, 0);
+    assert.strictEqual(r.skipped.places, 2);
+    assert.strictEqual(D.places.length, 6);
+
+    // Manifest 内重复地点 ID：保留先出现的合法项，后者报 DUPLICATE_ID
+    r = await G.ContentLoader.load({
+      schemaVersion: 1,
+      places: [
+        { file: "places/dup_a.json", place: { schemaVersion: 1, id: "fixture_dup", name: "重复测试甲" } },
+        { file: "places/dup_b.json", place: { schemaVersion: 1, id: "fixture_dup", name: "重复测试乙" } }
+      ]
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.loaded.places, 1);
+    assert.strictEqual(r.failed.places, 1);
+    assert.ok(r.errors.some((e) => e.file === "places/dup_b.json" && e.code === "DUPLICATE_ID"));
+    assert.strictEqual(G.State.placeById("fixture_dup").name, "重复测试甲");
+
+    // 单个坏地点文件被报告且不阻断其他有效地点
+    r = await G.ContentLoader.load({
+      schemaVersion: 1,
+      places: [
+        { file: "places/bad.json", place: { schemaVersion: 2, id: "fixture_bad_place", name: "坏地点" } },
+        { file: "places/good.json", place: { schemaVersion: 1, id: "fixture_good_after_bad", name: "坏文件后的好地点" } }
+      ]
+    });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.loaded.places, 1);
+    assert.strictEqual(r.failed.places, 1);
+    assert.strictEqual(r.errors[0].file, "places/bad.json");
+    assert.strictEqual(G.State.placeById("fixture_bad_place"), null);
+    assert.strictEqual(G.State.placeById("fixture_good_after_bad").name, "坏文件后的好地点");
+
+    // 空日程给出警告；引用不存在地点报错并指出角色、时段、地点 ID
+    const emptyCard = cp(testerCard);
+    emptyCard.id = "fixture_empty_char";
+    emptyCard.data.name = "空日程测试角色";
+    emptyCard.data.extensions.shiguang.schedule = { morning: null, noon: null, evening: null };
+    assert.strictEqual(G.State.importCharCard(emptyCard, { targetId: "fixture_empty_char" }).ok, true);
+    const badCard = cp(testerCard);
+    badCard.id = "fixture_bad_sched";
+    badCard.data.name = "坏日程测试角色";
+    badCard.data.extensions.shiguang.schedule = { morning: "no_such_place", noon: null, evening: null };
+    assert.strictEqual(G.State.importCharCard(badCard, { targetId: "fixture_bad_sched" }).ok, true);
+    probs = G.Scheduler.validate();
+    assert.ok(probs.warnings.some((w) => w.includes("fixture_empty_char") && w.includes("日程为空")));
+    assert.ok(probs.badSchedule.some((w) => w.includes("fixture_bad_sched") && w.includes("morning") && w.includes("no_such_place")));
+    await G.State.flush();
+
+    // 启动顺序：已安装的内容包引用本地地点时，preloadPlaces() 必须先于 ContentPacks.load() 注册地点
+    const localManifest = {
+      schemaVersion: 1,
+      generatedAt: "2026-02-01T00:00:00Z",
+      characters: [],
+      places: [{ file: "places/sample_spot.json", id: "fixture_spot", place: cp(spot) }],
+      interactionEvents: [],
+      actions: [],
+      stories: []
+    };
+    const envA = createEnv();
+    const GA = envA.G;
+    envA.sandbox.SHIGUANG_CONTENT_MANIFEST = cp(emptyManifest);
+    envA.sandbox.SHIGUANG_CONTENT_MANIFEST_LOCAL = cp(localManifest);
+    await GA.State.load();
+    const preA = await GA.ContentLoader.preloadPlaces();
+    assert.strictEqual(preA.loaded.places, 1);
+    const fullA = await GA.ContentLoader.load();
+    assert.strictEqual(fullA.loaded.places, 1, "完整加载应保留预注册地点的成功计数且不重复注册");
+    assert.strictEqual(fullA.skipped.places, 0);
+    assert.strictEqual(fullA.discovered.places, 1);
+    assert.strictEqual(fullA.discovered.total, 1, "预加载后完整报告的发现总数不应重复统计地点");
+    await GA.ContentPacks.load();
+    const impA = await GA.ContentPacks.importPack(cp(evPack));
+    assert.strictEqual(impA.ok, true, JSON.stringify(impA));
+    const cpKeys = Object.keys(envA.store).filter((k) => k.indexOf("contentpack") >= 0);
+    assert.ok(cpKeys.length > 0, "内容包应已持久化到存储");
+
+    const envB = createEnv();
+    const GB = envB.G;
+    cpKeys.forEach((k) => { envB.store[k] = envA.store[k]; });
+    envB.sandbox.SHIGUANG_CONTENT_MANIFEST = cp(emptyManifest);
+    envB.sandbox.SHIGUANG_CONTENT_MANIFEST_LOCAL = cp(localManifest);
+    await GB.State.load();
+    const preB = await GB.ContentLoader.preloadPlaces();
+    assert.strictEqual(preB.loaded.places, 1);
+    const cpLoadB = await GB.ContentPacks.load();
+    assert.strictEqual(cpLoadB.ok, true, JSON.stringify(cpLoadB));
+    assert.ok(!cpLoadB.error, "启动时已安装包不应因自定义地点未注册而校验失败：" + cpLoadB.error);
+    assert.ok(GB.ContentPacks.activeEvents().some((e) => e.id === "fixture_spot_event"), "启动时已安装的事件包引用自定义地点应校验通过");
+    const fullB = await GB.ContentLoader.load();
+    assert.strictEqual(fullB.ok, true, JSON.stringify(fullB.errors));
+    assert.strictEqual(fullB.loaded.places, 1);
+    assert.strictEqual(fullB.localManifestFound, true);
   });
 
   /* ---------- 汇总 ---------- */

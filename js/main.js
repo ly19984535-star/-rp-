@@ -2,8 +2,9 @@
  *
  * 启动顺序（阶段一改成异步）：
  *   1 await State.load()   打开存储（IndexedDB→localStorage 回退）＋自动迁移 v1 旧档
- *   2 数据检查 + Scheduler.boot
- *   3 UI.init ＋ 挂上“存档失败”提示
+ *   2 ContentLoader.preloadPlaces() 先注册本地自定义地点（供 ContentPacks.load 校验已安装内容包）
+ *   3 读取内容包/媒体/剧情库 → ContentLoader.load() 合并清单加载其余内容 → 数据检查 + Scheduler.boot
+ *   4 UI.init ＋ 挂上“存档失败”提示
  */
 (async function () {
   "use strict";
@@ -12,6 +13,16 @@
     await Game.State.load();
   } catch (e) {
     console.error("读取存档失败（会从新的一局开始）：", e);
+  }
+
+  /* 先只注册本地自定义地点（合并基础+本地清单），再让 ContentPacks.load() 校验已安装的事件/动作包；
+   * 这样已持久化的内容包引用自定义地点时不会在启动校验时被误判为“地点不存在”。 */
+  try {
+    if (Game.ContentLoader && Game.ContentLoader.preloadPlaces) {
+      await Game.ContentLoader.preloadPlaces();
+    }
+  } catch (e) {
+    console.warn("预加载地点失败（不影响游戏主体启动）：", e);
   }
 
   var s = Game.State.get();
@@ -46,12 +57,12 @@
     console.warn("读取剧情库失败：", e);
   }
 
-  // 自动内容清单（characters/ events/ actions/ stories/ 经工具生成 content-manifest.js）
+  // 自动内容清单（characters/ places/ events/ actions/ stories/ 经工具生成 content-manifest.local.js，合并云端基础清单）
   try {
     if (Game.ContentLoader && Game.ContentLoader.load) {
       var clLoad = await Game.ContentLoader.load();
       if (clLoad && clLoad.manifestFound === false) {
-        setTimeout(function () { Game.UI.toast("未找到 content-manifest.js，可运行 python tools/build-content-manifest.py 生成"); }, 950);
+        setTimeout(function () { Game.UI.toast("未找到 content-manifest.js，可运行 python tools/build-content-manifest.py 生成本地清单"); }, 950);
       } else if (clLoad && clLoad.errors && clLoad.errors.length) {
         console.warn("自动内容加载有问题（调试面板里能看到）：", clLoad.errors);
         setTimeout(function () { Game.UI.toast("自动内容加载：" + clLoad.errors.length + " 项未加载，详情见调试面板"); }, 850);

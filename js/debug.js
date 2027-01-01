@@ -417,9 +417,12 @@ Game.Debug = (function () {
     var legacy = p.legacy && p.legacy.length
       ? '<div class="mini" style="margin-top:6px">旧字段提示（不算错）：' + p.legacy.map(esc).join("；") + '</div>'
       : "";
+    var warns = p.warnings && p.warnings.length
+      ? '<div class="warn-mark mini">日程提醒：' + p.warnings.map(esc).join("；") + '</div>'
+      : "";
 
     if (!p.total) {
-      return '<div class="sec"><h4>依赖检查</h4><div class="ok-mark">✔ 没有缺失，没有循环依赖</div>' + legacy + '</div>';
+      return '<div class="sec"><h4>依赖检查</h4><div class="ok-mark">✔ 没有缺失，没有循环依赖</div>' + warns + legacy + '</div>';
     }
     var lines = [];
     if (p.missing.length) lines.push('<div class="bad-mark">前置缺失：' + p.missing.map(esc).join("；") + '</div>');
@@ -430,7 +433,7 @@ Game.Debug = (function () {
     if (p.badChar.length) lines.push('<div class="bad-mark">角色不存在：' + p.badChar.map(esc).join("；") + '</div>');
     if (p.badSchedule.length) lines.push('<div class="bad-mark">日程地点不存在：' + p.badSchedule.map(esc).join("；") + '</div>');
     if (p.badField && p.badField.length) lines.push('<div class="bad-mark">字段写法不对：' + p.badField.map(esc).join("；") + '</div>');
-    return '<div class="sec"><h4>依赖检查</h4>' + lines.join("") + legacy + '</div>';
+    return '<div class="sec"><h4>依赖检查</h4>' + lines.join("") + warns + legacy + '</div>';
   }
 
   function sectionStatLog(s) {
@@ -788,16 +791,19 @@ Game.Debug = (function () {
       return html;
     }
     if (!r.manifestFound) {
-      html += '<div class="row"><span class="k">状态</span><span class="v">未找到 content-manifest.js</span></div>' +
-        '<div class="mini">' + esc(r.message || "可在项目根目录运行 python tools/build-content-manifest.py 生成。") + '</div></div>';
+      html += '<div class="row"><span class="k">状态</span><span class="v">未找到 content-manifest.js / content-manifest.local.js</span></div>' +
+        '<div class="mini">' + esc(r.message || "可在项目根目录运行 python tools/build-content-manifest.py 生成本地清单。") + '</div></div>';
       return html;
     }
     html += '<div class="row"><span class="k">清单生成时间</span><span class="v">' + esc(r.generatedAt || "（无）") + ' · schema v' + esc(r.schemaVersion) + '</span></div>';
+    html += '<div class="row"><span class="k">清单来源</span><span class="v">基础 content-manifest.js' +
+      (r.localManifestFound ? ' + 本地 content-manifest.local.js' : '（未找到 content-manifest.local.js，仅基础清单）') + '</span></div>';
     html += '<div class="row"><span class="k">汇总</span><span class="v">发现 ' + esc(r.discovered.total) +
       ' · 成功加载 ' + esc(r.loaded.total) + ' · 跳过 ' + esc(r.skipped.total) +
       ' · 加载失败 ' + esc(r.failed.total) + '</span></div>';
     var names = [
       ["characters", "角色卡"],
+      ["places", "地点"],
       ["interactionEvents", "互动事件包"],
       ["actions", "动作包"],
       ["stories", "剧情包"]

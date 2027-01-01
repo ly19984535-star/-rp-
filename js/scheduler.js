@@ -810,6 +810,7 @@ Game.Scheduler = (function () {
     if (s.activeInteraction) return { ok: false, reason: "互动事件还没结束，先聊完或点「结束本场」" };
     if (s.actionUsed) return { ok: false, reason: "这个时段已经行动过了" };
     if (placeId === s.place) return { ok: false, reason: "你已经在这里了" };
+    if (!Game.State.placeById(placeId)) return { ok: false, reason: "地点不存在：" + placeId };
 
     applyAction(s, "travel");
     if (Game.WorldState && Game.WorldState.set) {
@@ -1167,7 +1168,7 @@ Game.Scheduler = (function () {
   function validate() {
     var problems = {
       missing: [], cycles: [], badStat: [], badPlace: [], badChar: [], dupId: [], badSchedule: [],
-      badField: [], legacy: []
+      badField: [], legacy: [], warnings: []
     };
     var ids = {};
 
@@ -1256,12 +1257,16 @@ Game.Scheduler = (function () {
     });
 
     Game.State.allChars().forEach(function (c) {
-      Object.keys(c.schedule || {}).forEach(function (slot) {
-        var pid = c.schedule[slot];
+      var sch = c.schedule || {};
+      var hasAny = false;
+      Object.keys(sch).forEach(function (slot) {
+        var pid = sch[slot];
+        if (pid) hasAny = true;
         if (pid && !Game.State.placeById(pid)) {
           problems.badSchedule.push(c.id + " 的 " + slot + " 排到了不存在的地点 " + pid);
         }
       });
+      if (!hasAny) problems.warnings.push(c.id + " 的日程为空，所有时段都不会在任何地点出现");
     });
 
     // 循环依赖
