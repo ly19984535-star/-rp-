@@ -2615,25 +2615,45 @@ async function main() {
       b24retry.actionState === b24fail.actionState,
       JSON.stringify(b24retry));
 
-    // 点击取消本轮：pending 清空、失败条消失、日志/actionState/initialStart/草稿保留
-    await evalJs(`(function(){ var b = document.getElementById("btn-perf-cancel"); if (b) b.click(); return !!b; })()`);
-    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(p && p.pending===null && !document.getElementById('perf-fail-bar')); })()", 9000, "B24 点击取消后 pending 清空、失败条消失");
+    // 点击取消本轮（注入保存失败）：内存取消生效，但提示刷新后可能恢复原失败批次，草稿/已提交状态保留、不重调模型、存档错误横幅可见
+    await evalJs(`(function(){
+      window.__e01OrigWrite = Game.Store.write;
+      Game.Store.write = function(){ return Promise.reject(new Error("B24.1 模拟取消写入失败")); };
+      var b = document.getElementById("btn-perf-cancel"); if (b) b.click(); return !!b;
+    })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; var t=document.getElementById('toast'); var se=document.getElementById('save-error'); return !!(p && p.pending===null && !document.getElementById('perf-fail-bar') && t && t.textContent.indexOf('刷新后可能恢复原失败批次')>=0 && se && !se.classList.contains('hidden')); })()", 9000, "B24 点击取消后内存取消且显示保存失败警告与会话错误横幅");
     await sleep(250);
     const b24cancel = JSON.parse(await evalJs(`(function(){
       var s = Game.State.get(); var p = s.story.active.performance; var input = document.getElementById("say-input");
+      var t = document.getElementById("toast"); var se = document.getElementById("save-error"); var st = document.getElementById("save-error-text");
       return JSON.stringify({
         pending: p.pending, status: p.status, inputValue: input ? input.value : "",
         inputDisabled: !!(input && input.disabled), logLen: s.log.length,
         actionState: JSON.stringify(s.actionState), marker: p.initialStart,
-        barExists: !!document.getElementById("perf-fail-bar")
+        barExists: !!document.getElementById("perf-fail-bar"),
+        calls: window.__e0Fetch.calls, toast: t ? t.textContent : "",
+        saveErrorVisible: !!(se && !se.classList.contains("hidden")), saveErrorText: st ? st.textContent : "",
+        runStatus: s.story.active.status
       });
     })()`));
-    ok("B24 点击取消本轮：只清当前 failed pending，失败条消失，草稿与 initialStart/日志/actionState 保留",
+    ok("B24 取消失败批次但保存失败：提示刷新后可能恢复原失败批次、草稿保留、不重调模型、存档错误横幅可见，内存取消生效且状态/日志/initialStart 保留",
       b24cancel.pending === null && b24cancel.status === "ready" &&
       b24cancel.inputValue === "B24 新草稿" && b24cancel.inputDisabled === false &&
       b24cancel.logLen === 0 && b24cancel.actionState === b24fail.actionState &&
-      b24cancel.marker && b24cancel.marker.batchId === b24fail.batchId && b24cancel.barExists === false,
+      b24cancel.marker && b24cancel.marker.batchId === b24fail.batchId && b24cancel.barExists === false &&
+      b24cancel.calls === 2 && b24cancel.toast.indexOf("当前页面已取消这次失败批次，但存档写入失败。刷新后可能恢复原失败批次，请先检查存档保存状态。") >= 0 &&
+      b24cancel.saveErrorVisible === true && b24cancel.saveErrorText.indexOf("B24.1 模拟取消写入失败") >= 0 &&
+      b24cancel.runStatus === "running",
       JSON.stringify(b24cancel));
+
+    // 恢复存档写入并点击现有保存重试：失败横幅收起，后续可继续正常发送
+    await evalJs(`(function(){ Game.Store.write = window.__e01OrigWrite; var r = document.getElementById("save-error-retry"); if (r) r.click(); return true; })()`);
+    await waitFor("document.getElementById('save-error').classList.contains('hidden')", 5000, "B24 取消保存失败后重试保存成功");
+    await sleep(200);
+    const b24saveRetry = JSON.parse(await evalJs(`(function(){ var se = document.getElementById('save-error'); return JSON.stringify({ hidden: !!(se && se.classList.contains('hidden')), saveError: Game.State.saveError() }); })()`));
+    ok("B24 取消保存失败后：现有存档错误横幅可重试保存并清除",
+      b24saveRetry.hidden === true && b24saveRetry.saveError === "",
+      JSON.stringify(b24saveRetry));
 
     // 用草稿重新发送：生成新 batchId、玩家消息只新增一条、演绎成功
     await evalJs(`(function(){

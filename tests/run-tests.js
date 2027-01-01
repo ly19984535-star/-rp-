@@ -10425,6 +10425,133 @@ async function main() {
     }
   });
 
+  await test("T101 E0.1 取消保存结果提示：saved=true 正常成功、saved=false 保存失败警告、ok=false 失败语义、saved 缺失兼容；保存失败不调模型且保留已提交日志/剧情/历史", async () => {
+    const { G, s } = await setupE0Perf("pack.e0.t101");
+    const SE = G.StoryEngine, SD = G.StoryDirector, PR = G.PerformanceRunner, IE = G.InteractionEvents, UI = G.UI;
+    const SUCCESS_MSG = "已取消这次失败的模型演绎批次；已写入聊天记录的玩家消息、剧情进度和历史记录都保留。";
+    const SAVE_WARN_MSG = "当前页面已取消这次失败批次，但存档写入失败。刷新后可能恢复原失败批次，请先检查存档保存状态。";
+    function okReply(text) {
+      return { ok: true, text: e0PerfReply("awaiting_player", text), entry: { response: { finish_reason: "stop" } } };
+    }
+    let nextCall = null;
+    let callCount = 0;
+    G.Model.call = async function () { callCount += 1; return nextCall; };
+
+    // 先提交一轮初始开演与玩家消息，再制造玩家回合模型失败，验证取消保存失败不会动已提交内容
+    nextCall = okReply("T101 初始开演。");
+    const initRes = await PR.ensureInitialTurn(s);
+    assert.strictEqual(initRes.ok, true, JSON.stringify(initRes));
+    assert.strictEqual(callCount, 1);
+    const perf = s.story.active.performance;
+    const initialStartJson = JSON.stringify(perf.initialStart);
+    IE.ensureState(s).recent.push({
+      eventId: "evt.e0.t101.committed", category: "daily", place: s.place, slot: s.slotIndex, day: s.day,
+      participants: ["colleague"], startedTurn: 1, endedTurn: 1, status: "ended", endReason: "test", source: "manual"
+    });
+    const pText = "T101 玩家输入保持。";
+    const route = SD.routePlayerInput(s, pText);
+    assert.strictEqual(route.ok, true, JSON.stringify(route));
+    assert.strictEqual(route.kind, "story_performance");
+    const prep = UI.beginStoryPerformanceInput(s, route, pText);
+    assert.strictEqual(prep.ok, true, JSON.stringify(prep));
+    assert.strictEqual(prep.duplicate, false);
+    assert.strictEqual(s.log.length, 3, "初始开演两条 + 玩家消息一条");
+    nextCall = { ok: false, status: 500, error: "T101 模拟模型失败" };
+    const failRes = await PR.run(route.plan);
+    assert.strictEqual(failRes.ok, false);
+    assert.strictEqual(callCount, 2);
+    assert.strictEqual(perf.pending.status, "failed");
+
+    const logBefore = JSON.stringify(s.log);
+    const actionBefore = JSON.stringify(s.actionState);
+    const ieBefore = JSON.stringify(IE.ensureState(s));
+    const progressBefore = JSON.stringify({
+      runId: s.story.active.runId, nodeId: s.story.active.nodeId, visitSeq: s.story.active.visitSeq,
+      runStatus: s.story.active.status, turnCount: perf.turnCount, spokenIds: perf.spokenIds,
+      lastBatchId: perf.lastBatchId, pendingInteraction: perf.pendingInteraction, initialStart: perf.initialStart,
+      lastActionTurn: perf.lastActionTurn, closing: perf.closing
+    });
+
+    // UI 提示语义：四种返回值
+    const fbOk = UI.performanceCancelFeedback({ ok: true, cancelled: true, saved: true });
+    assert.strictEqual(fbOk.kind, "ok");
+    assert.strictEqual(fbOk.message, SUCCESS_MSG);
+    const fbSavedFail = UI.performanceCancelFeedback({ ok: true, cancelled: true, saved: false });
+    assert.strictEqual(fbSavedFail.kind, "save_failed");
+    assert.strictEqual(fbSavedFail.message, SAVE_WARN_MSG);
+    const fbLegacy = UI.performanceCancelFeedback({ ok: true, cancelled: true });
+    assert.strictEqual(fbLegacy.kind, "ok", "saved 缺失应按旧兼容语义视为成功");
+    assert.strictEqual(fbLegacy.message, SUCCESS_MSG);
+    const fbBizFail = UI.performanceCancelFeedback({ ok: false, code: "NO_ACTIVE_STORY", message: "当前没有进行中的专属剧情" });
+    assert.strictEqual(fbBizFail.kind, "failed");
+    assert.strictEqual(fbBizFail.message, "取消失败：当前没有进行中的专属剧情");
+    const fbBizFailCode = UI.performanceCancelFeedback({ ok: false, code: "BUSY_CURRENT_TURN" });
+    assert.strictEqual(fbBizFailCode.kind, "failed");
+    assert.strictEqual(fbBizFailCode.message, "取消失败：BUSY_CURRENT_TURN");
+
+    // 真实 cancel + 保存失败：内存取消生效，返回 saved:false，提示为警告；不调模型，已提交内容全部保持
+    const origSave = G.State.save, origFlush = G.State.flush, origSaveError = G.State.saveError;
+    G.State.save = function () { };
+    G.State.flush = async function () { return false; };
+    G.State.saveError = function () { return "T101 模拟存档写入失败"; };
+    let cancelRes;
+    const callsBeforeCancel = callCount;
+    try {
+      cancelRes = await PR.cancel(s);
+    } finally {
+      G.State.save = origSave;
+      G.State.flush = origFlush;
+      G.State.saveError = origSaveError;
+    }
+    assert.strictEqual(cancelRes.ok, true, JSON.stringify(cancelRes));
+    assert.strictEqual(cancelRes.cancelled, true);
+    assert.strictEqual(cancelRes.saved, false, "保存失败时 cancel 必须返回 saved:false");
+    const fbActualSavedFail = UI.performanceCancelFeedback(cancelRes);
+    assert.strictEqual(fbActualSavedFail.kind, "save_failed");
+    assert.strictEqual(fbActualSavedFail.message, SAVE_WARN_MSG);
+    assert.strictEqual(callCount, callsBeforeCancel, "取消失败批次不得触发任何模型调用");
+    assert.strictEqual(perf.pending, null, "内存中 failed pending 应已清理");
+    assert.strictEqual(perf.status, "awaiting_player");
+    assert.strictEqual(JSON.stringify(s.log), logBefore, "取消保存失败不得删除或改动已提交日志（含玩家消息）");
+    assert.strictEqual(JSON.stringify(s.actionState), actionBefore, "取消保存失败不得改动 actionState");
+    assert.strictEqual(JSON.stringify(IE.ensureState(s)), ieBefore, "取消保存失败不得改动互动事件历史");
+    assert.strictEqual(JSON.stringify(perf.initialStart), initialStartJson, "取消保存失败不得清除 initialStart");
+    assert.strictEqual(JSON.stringify({
+      runId: s.story.active.runId, nodeId: s.story.active.nodeId, visitSeq: s.story.active.visitSeq,
+      runStatus: s.story.active.status, turnCount: perf.turnCount, spokenIds: perf.spokenIds,
+      lastBatchId: perf.lastBatchId, pendingInteraction: perf.pendingInteraction, initialStart: perf.initialStart,
+      lastActionTurn: perf.lastActionTurn, closing: perf.closing
+    }), progressBefore, "取消保存失败不得改动已提交剧情进度");
+
+    // 第二次失败后用正常保存取消：saved:true 走正常成功提示，仍不调模型且保留已提交内容
+    const pText2 = "T101 第二次玩家输入。";
+    const route2 = SD.routePlayerInput(s, pText2);
+    assert.strictEqual(route2.ok, true, JSON.stringify(route2));
+    assert.strictEqual(route2.kind, "story_performance");
+    const prep2 = UI.beginStoryPerformanceInput(s, route2, pText2);
+    assert.strictEqual(prep2.ok, true, JSON.stringify(prep2));
+    const logBefore2 = JSON.stringify(s.log);
+    const actionBefore2 = JSON.stringify(s.actionState);
+    const ieBefore2 = JSON.stringify(IE.ensureState(s));
+    nextCall = { ok: false, status: 503, error: "T101 第二次模拟模型失败" };
+    const failRes2 = await PR.run(route2.plan);
+    assert.strictEqual(failRes2.ok, false);
+    const callsBeforeCancel2 = callCount;
+    const cancelRes2 = await PR.cancel(s);
+    assert.strictEqual(cancelRes2.ok, true, JSON.stringify(cancelRes2));
+    assert.strictEqual(cancelRes2.cancelled, true);
+    assert.strictEqual(cancelRes2.saved, true, "正常写入应返回 saved:true");
+    const fbActualOk = UI.performanceCancelFeedback(cancelRes2);
+    assert.strictEqual(fbActualOk.kind, "ok");
+    assert.strictEqual(fbActualOk.message, SUCCESS_MSG);
+    assert.strictEqual(callCount, callsBeforeCancel2, "取消失败批次不得触发模型调用");
+    assert.strictEqual(perf.pending, null);
+    assert.strictEqual(JSON.stringify(s.log), logBefore2, "取消不得改动已提交日志");
+    assert.strictEqual(JSON.stringify(s.actionState), actionBefore2, "取消不得改动 actionState");
+    assert.strictEqual(JSON.stringify(IE.ensureState(s)), ieBefore2, "取消不得改动互动事件历史");
+    assert.strictEqual(JSON.stringify(perf.initialStart), initialStartJson, "取消不得清除 initialStart");
+  });
+
   /* ---------- 汇总 ---------- */
 
 

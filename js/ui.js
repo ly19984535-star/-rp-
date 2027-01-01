@@ -1040,6 +1040,24 @@ Game.UI = (function () {
     return retryRes;
   }
 
+  /* E0.1：取消失败批次的提示语义。saved === false 表示内存已取消但未落盘；
+   * saved 缺失按旧兼容语义视为正常成功，不误报保存失败。 */
+  function performanceCancelFeedback(cancelRes) {
+    if (!cancelRes || cancelRes.ok !== true) {
+      return { kind: "failed", message: "取消失败：" + ((cancelRes && (cancelRes.message || cancelRes.code)) || "未知错误") };
+    }
+    if (cancelRes.saved === false) {
+      return {
+        kind: "save_failed",
+        message: "当前页面已取消这次失败批次，但存档写入失败。刷新后可能恢复原失败批次，请先检查存档保存状态。"
+      };
+    }
+    return {
+      kind: "ok",
+      message: "已取消这次失败的模型演绎批次；已写入聊天记录的玩家消息、剧情进度和历史记录都保留。"
+    };
+  }
+
   async function onPerformanceCancel() {
     if (busy) return null;
     var sNow = Game.State.get();
@@ -1067,11 +1085,7 @@ Game.UI = (function () {
     var cancelRes = null;
     try {
       cancelRes = await cancelPromise;
-      if (!cancelRes || !cancelRes.ok) {
-        toast("取消失败：" + ((cancelRes && (cancelRes.message || cancelRes.code)) || "未知错误"));
-      } else {
-        toast("已取消这次失败的模型演绎批次；已写入聊天记录的玩家消息、剧情进度和历史记录都保留。");
-      }
+      toast(performanceCancelFeedback(cancelRes).message);
       ensureStoryBubbleAfterNode(sNow);
     } catch (e2) {
       toast("取消出错：" + ((e2 && e2.message) || e2));
@@ -3086,6 +3100,7 @@ Game.UI = (function () {
     ensureInitialStoryPerformance: ensureInitialStoryPerformance,
     beginStoryPerformanceInput: beginStoryPerformanceInput,
     runStoryPerformanceInput: runStoryPerformanceInput,
+    performanceCancelFeedback: performanceCancelFeedback,
     toast: toast,
     closeSheet: closeSheet,
     openSheet: openSheet,
