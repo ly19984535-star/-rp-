@@ -1,6 +1,14 @@
 # CHANGELOG
 
-## 阶段 E0：闭环缺口修复（2027-01-01，最新）
+## 阶段 E0.1：E0 独立审查 P2 缺陷修复（2027-01-01，最新）
+
+- **定位**：只修复 E0 独立代码审查发现的两个 P2 缺陷，不重新开发 E0、不重构已验收模块；不修改 `SAVE_VERSION`、存档整体结构、`PerformanceRunner` 状态机、`StoryDirector`、`Memory`、`Scheduler`、事件池/动作池/WorldState 与用户内容；用户本地 `index.html` 的 `local-boot.js` 未提交改动保持原样。
+- **问题 1 与修复（`js/story-engine.js`，提交 `8ebeb264112a1979aaa388209cb3d7292e92799c`）**：原 `normalizePerformanceState()` 对 `initialStart` 只校验 `runId/nodeId/visitSeq`，缺 `batchId` 或 `attemptedAt` 的身份匹配对象会被补成 `batchId:""`、`attemptedAt:0`，随后被 `initialStartMatchesVisit()` 当成已认领而阻止真正初始开演。现要求完整五字段：`runId/nodeId` 非空字符串、`visitSeq` 有效非负整数、`batchId` 非空字符串、`attemptedAt` 为有限数字且 >0；缺字段、空值、null、类型错误、0/负数/NaN/Infinity 一律清空 `initialStart` 并产生 `PERFORMANCE_INVALID` warning；合法但 `runId/nodeId/visitSeq` 与当前访问实例不匹配的标记继续静默清陈旧，不误报结构非法。清理后当前节点仍满足资格时可由 `ensureInitialTurn()` 正常认领并开演。
+- **问题 2 与修复（`js/ui.js`，提交 `277b6e981b76ce72df3c1b8a5de36c91d1473bf0`）**：原 `onPerformanceCancel()` 只判 `cancelRes.ok`，当 `PerformanceRunner.cancel()` 返回 `{ok:true,cancelled:true,saved:false}` 时仍 toast 普通成功文案。现新增并导出判定函数 `performanceCancelFeedback(cancelRes)`：`ok===true && saved===false` 返回 `kind:"save_failed"` 与警告「当前页面已取消这次失败批次，但存档写入失败。刷新后可能恢复原失败批次，请先检查存档保存状态。」；`ok===true && saved!==false`（含 `saved` 缺失的旧兼容返回）返回 `kind:"ok"` 与原成功文案；`ok!==true` 返回 `kind:"failed"` 与「取消失败：…」。`onPerformanceCancel()` 改用该函数 toast；不修改 `PerformanceRunner.cancel()` 清理 `pending`、保留日志/剧情/动作/互动历史/`initialStart` 的语义，不自动重试模型，不清空草稿，现有 `State` 保存错误横幅与重试保存继续生效。
+- **测试**：Node 新增 T100（完整合法标记保留并可识别、缺 batchId/attemptedAt、batchId 空串/空白/null/非字符串、attemptedAt 0/负数/NaN/Infinity/字符串、visitSeq 非整数均清理并告警且不阻止 `ensureInitialTurn` 真实开演、合法陈旧标记静默清理后正常开演）与 T101（`performanceCancelFeedback` 的 saved=true/false/缺失/ok=false 语义；真实 `cancel()` 保存失败返回 `saved:false`、不调模型、内存 pending 清空且已提交玩家消息/剧情进度/actionState/互动事件历史/initialStart 全部保持；正常保存取消返回 `saved:true`）。浏览器扩展 B24：注入取消时 `Game.Store.write` 保存失败，验证真实 UI 弹出保存失败警告、输入框草稿保留、模型调用次数不变、存档错误横幅可见，恢复写入后可点「重试保存」清除横幅并继续后续流程。**实际结果**：`node tests/run-tests.js` **107 项**全部通过；`node tests/browser-smoke.js` **189 项**全部通过（无未捕获异常）。
+- **文档**：同步 `AGENTS.md` 测试计数、E0.1 说明与交付清单；本文件记录两个缺陷原因、修改文件、两个提交 SHA 与测试结果。E0.1 完成后 E0 正式冻结。
+
+## 阶段 E0：闭环缺口修复（2027-01-01）
 
 - **定位**：按《〈拾光〉E0 闭环缺口修复 DeepSeek 开发委托书 v1.0》与五条修订约束，分 E0-A→E0-D 独立提交；A–D.1 已验收模块保持冻结，未改 `SAVE_VERSION`、存档整体结构、用户内容包与本地 `index.html` 改动。
 - **E0-A 统一幂等初始开演（`de3c95a`）**：`js/story-engine.js` 的 `freshPerformance()` 增加 `initialStart:null`；`normalizePerformanceState()` 兼容缺失（清 null 不报 warning）、非法结构（清 null + `PERFORMANCE_INVALID`）、按 `runId/nodeId/visitSeq` 清理陈旧标记，保留匹配标记。`js/performance-runner.js` 的 `run()` 对未认领的 `story_enter` 写入 `{runId,nodeId,visitSeq,batchId,attemptedAt}`，与 requesting pending 共用同一次 preSave；preSave 失败精确恢复 `prevInitialStart` 并保持 `SAVE_FAILED` 语义，模型/协议/提交/提交后保存失败保留标记。新增 `ensureInitialTurn(s,opts)`：校验 run running、performance 节点、身份匹配、ready/turnCount=0/pending=null/pendingInteraction=null/closing!==true/未认领及旧存档兜底；持久化标记 + 按 state 对象身份与访问实例隔离的并发锁双保护；`maxHops` 默认 3 含首节点；仅在 `runRes.ok && committed && saved!==false && !saveFailed && result.ok && transitioned===true` 且新访问实例不同时继续衔接，达上限返回 `HOP_LIMIT`。
