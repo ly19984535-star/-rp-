@@ -519,8 +519,17 @@ Game.UI = (function () {
     return out;
   }
 
+  function storyRunning(s) {
+    if (!Game.StoryEngine || typeof Game.StoryEngine.getActive !== "function") return false;
+    try {
+      var run = Game.StoryEngine.getActive(s);
+      return !!(run && run.status === "running");
+    } catch (e) { return false; }
+  }
+
   function mapSVG(s) {
-    var locked = Game.Scheduler.sceneLocked(s) || !!s.activeInteraction || busy;
+    var storyActive = storyRunning(s);
+    var locked = Game.Scheduler.sceneLocked(s) || !!s.activeInteraction || busy || storyActive;
     var pts = mapPoints(s);
     var html = '<svg class="map-svg" viewBox="0 0 300 190" preserveAspectRatio="xMidYMid meet">';
     html += '<defs><linearGradient id="mg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d2331"/><stop offset="1" stop-color="#141926"/></linearGradient></defs>';
@@ -540,7 +549,7 @@ Game.UI = (function () {
       var here = p.id === s.place;
       var disabled = here || s.actionUsed || locked || busy;
       var cls = "hotspot" + (here ? " here" : "") + (disabled ? " disabled" : "");
-      var title = here ? "你就在这里" : (locked ? "这一场还没结束，不能换地点" : (s.actionUsed ? "本时段已经行动过了" : "前往" + p.name));
+      var title = here ? "你就在这里" : (storyActive ? "专属剧情进行中，不能切换地点" : (locked ? "这一场还没结束，不能换地点" : (s.actionUsed ? "本时段已经行动过了" : "前往" + p.name)));
       html += '<g class="' + cls + '" data-go="' + esc(p.id) + '" data-place-x="' + esc(pt.x) + '" data-place-y="' + esc(pt.y) + '">' +
         '<title>' + esc(title) + '</title>' +
         '<circle cx="' + pt.x + '" cy="' + pt.y + '" r="17" class="hs-halo"/>' +
@@ -557,15 +566,17 @@ Game.UI = (function () {
     var p = Game.State.placeById(s.place);
     var slot = Game.State.slotName();
     var present = Game.State.presentChars();
+    var storyActive = storyRunning(s);
 
     // 街区地图
     els.mapBox.innerHTML = mapSVG(s);
     Array.prototype.forEach.call(els.mapBox.querySelectorAll(".hotspot"), function (g) {
-      g.onclick = function () { onTravel(g.getAttribute("data-go")); };
+      g.onclick = function () { if (storyRunning(s)) return; onTravel(g.getAttribute("data-go")); };
     });
     var locked = Game.Scheduler.sceneLocked(s);
     var note;
-    if (locked) note = "这一场还没结束，不能换地点";
+    if (storyActive) note = "专属剧情进行中，不能切换地点";
+    else if (locked) note = "这一场还没结束，不能换地点";
     else if (s.activeInteraction) note = "当前互动还没结束，聊完或点「结束本场」再换地点";
     else if (s.actionUsed) note = "本时段已经行动过了，点「结束本场」把这个时段过掉";
     else note = "点地图上的地点前往（每移动一次算本时段行动）";
@@ -592,7 +603,9 @@ Game.UI = (function () {
       html += '<div class="scene-live">' +
         '<div class="sl-row"><span class="sl-tag">场景中</span><span class="sl-title">' + esc(scTitle) + '</span></div>' +
         (q.left ? '<div class="sl-queue">本时段还排着 ' + q.left + ' 场' + (q.nextTitle ? '，下一场：' + esc(q.nextTitle) : "") + '</div>' : '') +
-        '<div class="sl-lock">本场结束前不能换地点，也不能推进时段。聊完点「结束本场」结算' + (q.left ? '，接着演下一场' : '') + '。</div>' +
+        '<div class="sl-lock">' + (storyActive
+          ? '专属剧情进行中，固定场景已暂停；剧情结束前不能切换地点，也不能结束本场。'
+          : '本场结束前不能换地点，也不能推进时段。聊完点「结束本场」结算' + (q.left ? '，接着演下一场' : '') + '。') + '</div>' +
         '</div>';
     }
 
@@ -601,7 +614,11 @@ Game.UI = (function () {
       if (ev) html += cardHTML(ev);
     });
 
-    if (!s.active.length) {
+    if (storyActive) {
+      html += '<div class="hint">专属剧情进行中：请继续上方剧情内容，剧情结束前不能切换地点，也不能结束本场。</div>';
+    }
+
+    if (!s.active.length && !storyActive) {
       // 任务系统：有待回应的邀约 / 已经答应的约定
       var allTasks = Game.Tasks.list(s);
       var openT = allTasks.filter(function (t) { return t.status === "open"; });
@@ -623,9 +640,13 @@ Game.UI = (function () {
       html += '<div class="hint">' + esc(hint) + '</div>';
     }
 
-    html += '<div class="sc-actions"><button id="btn-end"' + (locked ? ' class="primary"' : '') + (busy ? ' disabled' : '') + '>结束本场</button></div>';
+    var endDisabled = busy || storyActive;
+    html += '<div class="sc-actions"><button id="btn-end"' + (locked ? ' class="primary"' : '') + (endDisabled ? ' disabled' : '') + (storyActive ? ' title="专属剧情进行中，不能结束本场"' : '') + '>结束本场</button></div>';
     els.sceneInfo.innerHTML = html;
-    $("btn-end").onclick = onEnd;
+    $("btn-end").onclick = function () {
+      if (storyRunning(Game.State.get())) return;
+      return onEnd();
+    };
   }
 
   function endText(ev) {

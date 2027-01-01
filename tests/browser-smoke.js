@@ -2104,8 +2104,8 @@ async function main() {
         window.__e0Fetch.lastBody = init && init.body ? String(init.body) : "";
         window.__e0Fetch.urls.push(url);
         var hold = localStorage.getItem("__e0_hold") === "1";
-        var reply = localStorage.getItem("__e0_reply") || "";
         function respond(){
+          var reply = localStorage.getItem("__e0_reply") || "";
           var httpErr = parseInt(localStorage.getItem("__e0_http_error") || "0", 10) || 0;
           if (httpErr) {
             var errRaw = JSON.stringify({ error: { message: "B24 模拟模型失败" } });
@@ -2725,6 +2725,226 @@ async function main() {
       b24reload.marker && b24reload.marker.batchId === b24fail.batchId && b24reload.playerCount === 2 &&
       exceptions.length === 0,
       JSON.stringify({ done: b24reload, exceptions: exceptions }));
+
+    /* ---------- B25 连续 performance 自动衔接、剧情期间地图/结束按钮锁定与结束后恢复 ---------- */
+    const b25BaseNode = JSON.parse(JSON.stringify(perfPackForBrowser.nodes.find(function(n){ return n.id === "perf.main"; })));
+    b25BaseNode.interactions = [];
+    b25BaseNode.actionPolicy = { allow: false };
+    b25BaseNode.completion = { mode: "model_signal", minTurns: 1, maxTurns: 2, requiredSpeakers: ["colleague"], onMaxTurns: "wait", critical: false };
+    b25BaseNode.id = "b25.a"; b25BaseNode.nextNodeId = "b25.b";
+    const b25BNode = JSON.parse(JSON.stringify(b25BaseNode));
+    b25BNode.id = "b25.b"; b25BNode.nextNodeId = "b25.end";
+    const b25Pack = {
+      schemaVersion: 1, packType: "story", packId: "browser.e0.b25", packName: "E0 B25 测试", packVersion: "1.0.0",
+      variables: {}, entryNodeId: "b25.a",
+      nodes: [b25BaseNode, b25BNode, { id: "b25.end", type: "end", title: "结束", body: "B25 剧情结束。" }]
+    };
+    const b25prep = JSON.parse(await evalJs(`(async function(){
+      var s = Game.State.get();
+      s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+      s.log = []; s.seq = 0; s.story = { active: null, history: [] };
+      s.actionState = { turn: 0, recent: [], playerSignals: {}, lastMeta: {}, lastSelection: {} };
+      s.activeInteraction = null; s.active = []; s.queue = []; s.queueTrace = null; s.scene = null;
+      s.actionUsed = false; s.lastSettle = null;
+      s.settings = { mock: false, endpoint: "http://fake.local/v1", model: "fake-model", apiKey: "sk-test", maxTokens: 600, stream: false };
+      var imp = await Game.StoryEngine.importPack(${JSON.stringify(b25Pack)}, { replaceExisting: true });
+      var st = Game.StoryEngine.start(s, "browser.e0.b25", { force: true, override: true });
+      if (st.ok) {
+        var p = s.story.active.performance;
+        p.status = "ready"; p.turnCount = 0; p.pending = null; p.pendingInteraction = null;
+        p.initialStart = null; p.lastBatchId = null; p.spokenIds = []; p.closing = false; p.lastActionTurn = null; p.auxiliary = null;
+      }
+      localStorage.setItem("__e0_hold", "1");
+      localStorage.setItem("__e0_http_error", "0");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("completed", "B25 A 完成。"))});
+      await Game.State.save(); await Game.State.flush();
+      return JSON.stringify({
+        impOk: imp.ok, impErrors: imp.errors, startOk: st.ok,
+        node: s.story.active && s.story.active.nodeId,
+        status: s.story.active && s.story.active.performance.status,
+        turn: s.story.active && s.story.active.performance.turnCount,
+        init: s.story.active && s.story.active.performance.initialStart,
+        place: s.place, day: s.day, slot: s.slotIndex, actionUsed: !!s.actionUsed,
+        logLen: s.log.length, storyActive: !!(Game.StoryEngine.getActive(s) && Game.StoryEngine.getActive(s).status === "running")
+      });
+    })()`));
+    ok("B25 准备真实存档：A performance 初始节点 ready/turnCount=0/initialStart=null，固定场景为空",
+      b25prep.impOk === true && b25prep.startOk === true && b25prep.node === "b25.a" && b25prep.status === "ready" &&
+      b25prep.turn === 0 && b25prep.init === null && b25prep.logLen === 0 && b25prep.place === "cafe" &&
+      b25prep.actionUsed === false && b25prep.storyActive === true,
+      JSON.stringify(b25prep));
+
+    await navigate(url + "?test=0&e0=1");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(window.__e0Fetch && window.__e0Fetch.calls===1 && window.__e0Fetch.held===true && s.story.active.nodeId==='b25.a' && p && p.status==='requesting' && document.getElementById('btn-end') && document.getElementById('btn-end').disabled && document.getElementById('map-note')); })()", 9000, "B25 A 自动开演请求中");
+    const b25aHeld = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var spots = Array.prototype.map.call(document.querySelectorAll(".hotspot"), function(g){
+        return { go: g.getAttribute("data-go"), disabled: g.classList.contains("disabled"), title: (g.querySelector("title") && g.querySelector("title").textContent) || "" };
+      });
+      var btn = document.getElementById("btn-end");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, held: window.__e0Fetch.held, node: s.story.active.nodeId,
+        perfStatus: p.status, pendingStatus: p.pending && p.pending.status,
+        mapNote: document.getElementById("map-note").textContent,
+        spots: spots, btnDisabled: !!(btn && btn.disabled), btnTitle: btn ? btn.title : "",
+        sceneInfo: document.getElementById("scene-info").textContent
+      });
+    })()`));
+    ok("B25 A 请求期间即锁定地图与结束本场：非当前地点禁用并提示专属剧情，UI 无矛盾文案",
+      b25aHeld.calls === 1 && b25aHeld.held === true && b25aHeld.node === "b25.a" && b25aHeld.perfStatus === "requesting" &&
+      b25aHeld.pendingStatus === "requesting" && b25aHeld.mapNote === "专属剧情进行中，不能切换地点" &&
+      b25aHeld.spots.filter(function(x){ return x.go !== "cafe"; }).length > 0 &&
+      b25aHeld.spots.every(function(x){ return x.disabled === true && (x.go === "cafe" ? x.title === "你就在这里" : x.title === "专属剧情进行中，不能切换地点"); }) &&
+      b25aHeld.btnDisabled === true && b25aHeld.btnTitle.indexOf("专属剧情进行中") >= 0 &&
+      b25aHeld.sceneInfo.indexOf("可以点地图换个地方") < 0 && b25aHeld.sceneInfo.indexOf("点地图去别处") < 0 && b25aHeld.sceneInfo.indexOf("点「结束本场」把") < 0,
+      JSON.stringify(b25aHeld));
+
+    // 放行 A → A completed 自动进入 B 并自动开演（B 的请求保持挂起）
+    await evalJs("(function(){ if (window.__e0ReleaseFetch) window.__e0ReleaseFetch(); return true; })()");
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(window.__e0Fetch && window.__e0Fetch.calls===2 && window.__e0Fetch.held===true && s.story.active.nodeId==='b25.b' && p && p.status==='requesting' && p.pending && p.pending.status==='requesting' && p.initialStart && p.initialStart.nodeId==='b25.b'); })()", 9000, "B25 A 完成后自动衔接并开演 B");
+    const b25bHeld = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, held: window.__e0Fetch.held, node: s.story.active.nodeId,
+        runId: s.story.active.runId, visitSeq: s.story.active.visitSeq,
+        perfStatus: p.status, pendingStatus: p.pending && p.pending.status,
+        marker: p.initialStart, logLen: s.log.length, callsLog: (s.calls || []).length
+      });
+    })()`));
+    ok("B25 A 完成后自动衔接 B：第二次模型调用启动 B 且 B 的 initialStart 绑定 B 的访问实例",
+      b25bHeld.calls === 2 && b25bHeld.held === true && b25bHeld.node === "b25.b" &&
+      b25bHeld.perfStatus === "requesting" && b25bHeld.pendingStatus === "requesting" &&
+      !!b25bHeld.marker && b25bHeld.marker.runId === b25bHeld.runId && b25bHeld.marker.nodeId === "b25.b" &&
+      b25bHeld.marker.visitSeq === b25bHeld.visitSeq && String(b25bHeld.marker.batchId).indexOf(":b25.b:") >= 0 &&
+      b25bHeld.logLen === 2,
+      JSON.stringify(b25bHeld));
+
+    await evalJs(`(function(){
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("awaiting_player", "B25 B 开场。"))});
+      if (window.__e0ReleaseFetch) window.__e0ReleaseFetch();
+      return true;
+    })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var p=s.story.active&&s.story.active.performance; return !!(window.__e0Fetch && window.__e0Fetch.calls===2 && p && p.status==='awaiting_player' && p.pending===null && s.story.active.nodeId==='b25.b' && s.log.length===4 && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent.indexOf('B25 B 开场。')>=0; })); })()", 9000, "B25 B 自动开演完成");
+    await sleep(500);
+    const b25locked = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance;
+      var spots = Array.prototype.map.call(document.querySelectorAll(".hotspot"), function(g){
+        return { go: g.getAttribute("data-go"), here: g.classList.contains("here"), disabled: g.classList.contains("disabled"), title: (g.querySelector("title") && g.querySelector("title").textContent) || "" };
+      });
+      var btn = document.getElementById("btn-end");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, node: s.story.active.nodeId, runStatus: s.story.active.status,
+        perfStatus: p.status, pending: p.pending, marker: p.initialStart,
+        runId: s.story.active.runId, visitSeq: s.story.active.visitSeq,
+        logLen: s.log.length, playerLogs: s.log.filter(function(r){ return r.kind === "say" && (r.speaker === "player" || r.speakerId === "player"); }).length,
+        place: s.place, day: s.day, slot: s.slotIndex, actionUsed: !!s.actionUsed,
+        mapNote: document.getElementById("map-note").textContent,
+        spots: spots, btnDisabled: !!(btn && btn.disabled), btnTitle: btn ? btn.title : "",
+        sceneInfo: document.getElementById("scene-info").textContent
+      });
+    })()`));
+    ok("B25 B 自动开演后只调用两次模型、不再发生第三次自动调用；剧情进行中地图与结束按钮正确锁定",
+      b25locked.calls === 2 && b25locked.node === "b25.b" && b25locked.runStatus === "running" &&
+      b25locked.perfStatus === "awaiting_player" && b25locked.pending === null &&
+      !!b25locked.marker && b25locked.marker.nodeId === "b25.b" && b25locked.marker.runId === b25locked.runId && b25locked.marker.visitSeq === b25locked.visitSeq &&
+      b25locked.logLen === 4 && b25locked.playerLogs === 0 &&
+      b25locked.spots.filter(function(x){ return x.go !== "cafe"; }).length > 0 &&
+      b25locked.spots.every(function(x){ return x.disabled === true && (x.go === "cafe" ? x.title === "你就在这里" : x.title === "专属剧情进行中，不能切换地点"); }) &&
+      b25locked.mapNote === "专属剧情进行中，不能切换地点" &&
+      b25locked.btnDisabled === true && b25locked.btnTitle.indexOf("专属剧情进行中") >= 0 &&
+      b25locked.sceneInfo.indexOf("可以点地图换个地方") < 0 && b25locked.sceneInfo.indexOf("点地图去别处") < 0 &&
+      b25locked.sceneInfo.indexOf("点「结束本场」把") < 0 && b25locked.sceneInfo.indexOf("聊完点「结束本场」结算") < 0 &&
+      b25locked.sceneInfo.indexOf("专属剧情进行中") >= 0,
+      JSON.stringify(b25locked));
+
+    // 点击地图不切地点；直接调用底层 Scheduler.travel/endScene 仍被 STORY_ACTIVE 拦截
+    const b25guard = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get();
+      var before = { place: s.place, day: s.day, slot: s.slotIndex, actionUsed: !!s.actionUsed };
+      var target = null;
+      Array.prototype.forEach.call(document.querySelectorAll(".hotspot"), function(g){
+        if (!target && g.getAttribute("data-go") !== before.place) target = g;
+      });
+      if (target) target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      var alt = null;
+      (GameData.places || []).forEach(function(p){ if (!alt && p.id !== before.place) alt = p.id; });
+      var tr = Game.Scheduler.travel(s, alt);
+      var er = Game.Scheduler.endScene(s);
+      return JSON.stringify({
+        clicked: !!target, alt: alt, before: before,
+        after: { place: s.place, day: s.day, slot: s.slotIndex, actionUsed: !!s.actionUsed },
+        travelRes: tr, endRes: er
+      });
+    })()`));
+    ok("B25 剧情进行中点击地图不换地点，直接调用 Scheduler.travel / endScene 也返回 STORY_ACTIVE 且不改变状态",
+      b25guard.clicked === true && b25guard.before.place !== b25guard.alt &&
+      b25guard.after.place === b25guard.before.place && b25guard.after.day === b25guard.before.day &&
+      b25guard.after.slot === b25guard.before.slot && b25guard.after.actionUsed === b25guard.before.actionUsed &&
+      !!b25guard.travelRes && b25guard.travelRes.ok === false && b25guard.travelRes.code === "STORY_ACTIVE" &&
+      !!b25guard.endRes && b25guard.endRes.ok === false && b25guard.endRes.code === "STORY_ACTIVE",
+      JSON.stringify(b25guard));
+
+    // 通过真实玩家输入完成 B → 进入 end 节点，剧情结束后地图和结束按钮恢复
+    await evalJs(`(function(){
+      localStorage.setItem("__e0_hold", "0");
+      localStorage.setItem("__e0_http_error", "0");
+      localStorage.setItem("__e0_reply", ${JSON.stringify(e0ReplyObj("completed", "B25 收束完成。"))});
+      var input = document.getElementById("say-input");
+      input.value = "把最后的话说完。";
+      document.getElementById("btn-say").click();
+      return true;
+    })()`);
+    await waitFor("(function(){ var s=Game.State.get(); var btn=document.getElementById('btn-end'); return !!(window.__e0Fetch && window.__e0Fetch.calls===3 && s.story.active && s.story.active.status==='ended' && s.log.length===8 && btn && !btn.disabled && Array.prototype.some.call(document.querySelectorAll('#dialog .msg.narrator'), function(el){ return el.textContent.indexOf('B25 收束完成。')>=0; })); })()", 9000, "B25 玩家输入完成 B 并结束剧情");
+    await sleep(400);
+    const b25ended = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var p = s.story.active.performance || null;
+      var spots = Array.prototype.map.call(document.querySelectorAll(".hotspot"), function(g){
+        return { go: g.getAttribute("data-go"), here: g.classList.contains("here"), disabled: g.classList.contains("disabled"), title: (g.querySelector("title") && g.querySelector("title").textContent) || "" };
+      });
+      var btn = document.getElementById("btn-end");
+      return JSON.stringify({
+        calls: window.__e0Fetch.calls, runStatus: s.story.active.status, node: s.story.active.nodeId,
+        perfStatus: p ? p.status : "removed", pending: p ? p.pending : null,
+        ended: !!(s.story.active.endedAt || (p && p.ended)),
+        logLen: s.log.length, place: s.place, day: s.day, slot: s.slotIndex, actionUsed: !!s.actionUsed,
+        mapNote: document.getElementById("map-note").textContent,
+        spots: spots, btnDisabled: !!(btn && btn.disabled), btnTitle: btn ? btn.title : "",
+        sceneInfo: document.getElementById("scene-info").textContent
+      });
+    })()`));
+    ok("B25 剧情结束后：自动调用仍为两次（第三次来自玩家输入），地图恢复可切换、map-note 与结束按钮恢复正常",
+      b25ended.calls === 3 && b25ended.runStatus === "ended" && b25ended.node === "b25.end" &&
+      b25ended.perfStatus === "removed" && b25ended.pending === null && b25ended.ended === true && b25ended.logLen === 8 &&
+      b25ended.mapNote === "点地图上的地点前往（每移动一次算本时段行动）" &&
+      b25ended.spots.filter(function(x){ return x.go !== b25ended.place; }).length > 0 &&
+      b25ended.spots.every(function(x){ return (x.here ? x.disabled === true && x.title === "你就在这里" : x.disabled === false && x.title.indexOf("前往") === 0); }) &&
+      b25ended.btnDisabled === false && b25ended.btnTitle === "" &&
+      b25ended.sceneInfo.indexOf("专属剧情进行中") < 0 && b25ended.sceneInfo.indexOf("B25 B 开场。") < 0 &&
+      (b25ended.sceneInfo.indexOf("可以点地图换个地方") >= 0 || b25ended.sceneInfo.indexOf("点地图去别处") >= 0),
+      JSON.stringify(b25ended));
+
+    const b25travel = JSON.parse(await evalJs(`(function(){
+      var s = Game.State.get(); var before = { place: s.place, day: s.day, slot: s.slotIndex };
+      var target = null;
+      Array.prototype.forEach.call(document.querySelectorAll(".hotspot"), function(g){
+        if (!target && g.getAttribute("data-go") !== before.place) target = g;
+      });
+      var alt = target ? target.getAttribute("data-go") : null;
+      if (target) target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      return JSON.stringify({
+        clicked: !!target, alt: alt, before: before, after: { place: s.place, day: s.day, slot: s.slotIndex },
+        btnDisabled: !!(document.getElementById("btn-end") && document.getElementById("btn-end").disabled),
+        mapNote: document.getElementById("map-note").textContent
+      });
+    })()`));
+    ok("B25 剧情结束后点击地图可正常切换地点，结束按钮保持可用",
+      b25travel.clicked === true && b25travel.alt && b25travel.after.place === b25travel.alt &&
+      b25travel.after.place !== b25travel.before.place &&
+      b25travel.after.day === b25travel.before.day && b25travel.after.slot === b25travel.before.slot &&
+      b25travel.btnDisabled === false &&
+      b25travel.mapNote.indexOf("专属剧情进行中") < 0 &&
+      exceptions.length === 0,
+      JSON.stringify({ done: b25travel, exceptions: exceptions }));
 
     console.log("\n浏览器冒烟测试全部通过 ✔（" + checks.length + " 项）");
     cleanup();

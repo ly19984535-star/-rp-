@@ -1,7 +1,7 @@
 # AGENTS.md · 拾光文字游戏开发入口
 
 > 所有接手本项目的 AI / 开发者，先读完本文件，再按需读 `docs/开发说明书.md`、`docs/世界状态系统.md`、`docs/自动内容发现与加载.md`、`docs/内容包规范.md` 与 `docs/数据结构说明.md`；剧情卡片/媒体/表现层看 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
-> 最后核验：2027-01-01，自动测试 **101 项**、浏览器冒烟测试 **160 项**全部通过（阶段 D.1 玩家输入事务一致性修复后；此前基线 66/155）。
+> 最后核验：2027-01-01，自动测试 **105 项**、浏览器冒烟测试 **188 项**全部通过（阶段 E0 闭环缺口修复完成后；此前基线 101/160）。
 
 ## 1. 项目一句话
 
@@ -11,8 +11,8 @@
 
 1. 读本文件；涉及规则、提示词、记忆、角色卡、渲染时，再读 `docs/开发说明书.md` 对应章节；涉及世界状态/自定义属性/剧情效果/双池状态评分时必读 `docs/世界状态系统.md`；涉及事件包/动作包/角色行为画像时再读 `docs/内容包规范.md`；涉及剧情卡片/媒体库/表现层时再读 `docs/剧情脚本Schema.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`。
 2. 确认当前基线测试通过（在仓库根目录执行；本地文件夹通常叫 `text-game/`）：
-   - `node tests\run-tests.js`（纯 Node，零依赖，当前 101 项）
-   - `node tests\browser-smoke.js`（Edge 无头，当前 160 项（含 B22 performance 玩家输入事务一致性）；自动复制通用源码到临时干净副本，排除根内容目录与本地清单并生成空基础清单，不读取/覆盖真实本地内容；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
+   - `node tests\run-tests.js`（纯 Node，零依赖，当前 105 项）
+   - `node tests\browser-smoke.js`（Edge 无头，当前 188 项（含 E0 启动恢复、失败批次与剧情锁定 B23–B26）；自动复制通用源码到临时干净副本，排除根内容目录与本地清单并生成空基础清单，不读取/覆盖真实本地内容；默认路径 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，可用 `EDGE_PATH` 覆盖；Windows 按临时 profile 清理测试无头进程树）
    - 修改本地内容后可跑 `python tools\build-content-manifest.py` 生成本地清单 `content-manifest.local.js`（Git 忽略；`--base-only` 重新生成云端空基础清单 `content-manifest.js`；任何错误不覆盖原清单）。该命令不是构建步骤；**不要为了测试覆盖用户已有本地清单**。
    注：项目没有构建系统，不存在 `tools/build.py`，不要执行/声称执行过 `python tools/build.py --check`。
 3. 只做用户本轮点名的范围；用户说“仅讨论”时**不要改代码**，只做设计分析。
@@ -60,7 +60,12 @@
     - 地点 Schema v1：`{schemaVersion:1, id, name, description?, category?, map:{region?,x?,y? 0~1}?, tags?, extensions?}`，兼容旧内置 `ambient`；`data/places.js` 内置 `home/company/cafe` 并新增 `GameData.registerPlace / placeById / getValidPlaceIds`。`js/content-loader.js` 提供 `preloadPlaces() / load(manifest?) / status()`；`main.js` 在 `State.load()` 后先 `await preloadPlaces()` 注册本地地点，再 `ContentPacks.load()`（已安装内容包校验时能识别自定义地点）/`MediaStore.load()`/`StoryEngine.load()`，最后无参 `load()` 消费预加载缓存按 `places → characters → interactionEvents → actions → stories` 分发其余内容：地点走 `GameData.registerPlace`、角色走 `State.importCharCard(card,{targetId})`、事件/动作走 `ContentPacks.importPack(pack)`、剧情走 `StoryEngine.importPack(pack)`；`Scheduler.validate()` 在全部加载后执行。
     - 地点规则：内置 ID 冲突拒绝本地地点并报 `ID_CONFLICT`；Manifest 内本地重复 ID 报 `DUPLICATE_ID`；与已存在本地同 ID 同内容跳过、不同内容报 `ID_CONFLICT` 保留现有数据；单坏地点不阻断其他；内置与本地合并进同一 `GameData.places`。`js/content-rules.js` 删除静态地点白名单，`getValidPlaceIds()` 动态读取注册表（`R.PLACES` 保留为动态 getter），`ContentPacks` 事件 `eligible.places` / 动作 `context.places` 每次校验取最新有效列表；`Scheduler.travel()` 拒绝未注册地点。角色日程仍 `data.extensions.shiguang.schedule` 三时段；空日程进入 `Scheduler.validate().warnings` 并在调试「依赖检查」显示；引用不存在地点报角色/时段/地点 ID。剧情不改 Schema，沿用 `world.place` 条件识别自定义地点。
     - 地图：`ui.js mapSVG()` 完全遍历 `GameData.places`，优先 `map.x/y` 归一化坐标（内置地点默认坐标也放在 `data/places.js`），无坐标按 ID 哈希走稳定网格默认位并避让（不再写死热点坐标/按地点 ID 分支）。
-    - 测试隔离：`tests/browser-smoke.js` 复制通用源码到临时目录，根五个内容目录只建空目录 + `.gitkeep`，排除本地清单，写空基础 `content-manifest.js`，在临时目录用 `file://` 启动并清理；`tests/fixtures/` 为通用 fixtures（`fixture_spot` 自定义地点、无坐标地点、内置冲突地点、日程测试角色、事件/动作/剧情包）。测试 Node 101（新增 T93–T95 阶段 D.1 玩家输入事务一致性）、浏览器 160（新增 B22 真实入口写入失败中止/状态回滚/输入保留/原文重提；B18 适配双清单缺失提醒；B19 四项；B20 本地清单重载）。
+    - 测试隔离：`tests/browser-smoke.js` 复制通用源码到临时目录，根五个内容目录只建空目录 + `.gitkeep`，排除本地清单，写空基础 `content-manifest.js`，在临时目录用 `file://` 启动并清理；`tests/fixtures/` 为通用 fixtures（`fixture_spot` 自定义地点、无坐标地点、内置冲突地点、日程测试角色、事件/动作/剧情包）。当前测试 Node 105（含 E0 T96–T99）、浏览器 188（含 E0 B23–B26；B22 真实入口写入失败中止/状态回滚/输入保留/原文重提；B18 适配双清单缺失提醒；B19/B20 本地内容与清单）。
+  - **E0 闭环缺口修复（2027-01-01 新增，A–D.1 已冻结未回退）**：
+    - **E0-A 统一初始开演**：`js/story-engine.js` 的 `freshPerformance()` 新增 `initialStart:null`；`normalizePerformanceState()` 兼容缺失/非法/陈旧标记（不升存档版本，不改变旧进度不重演）。`js/performance-runner.js` 的 `run()` 为 `story_enter` 写入 `{runId,nodeId,visitSeq,batchId,attemptedAt}`，与 requesting pending 同一次 preSave 原子持久化，preSave 失败精确回滚 `initialStart` 并保留 `SAVE_FAILED`；模型/协议/提交失败保留标记防止刷新重复开演。新增 `ensureInitialTurn(s,opts)`：统一入口校验完整资格，持久化标记 + 按 state 对象身份和访问实例隔离的并发锁双保护，`maxHops` 默认 3 且含首节点，仅在 `runRes.ok && committed && saved!==false && result.ok && transitioned===true` 且新节点满足资格时自动衔接。
+    - **E0-B 启动恢复与 UI 接入**：`main.js` 顺序为加载 → `PerformanceRunner.recover(s)`（`changed` 才保存，requesting 转 failed/INTERRUPTED_BY_RELOAD，不自动重试）→ `StoryDirector.recoverSuspension(s)`（真实变化才保存）→ `Scheduler.boot(s)` → `ensureStoryBubble(s)` → `UI.init()`/`StoryUI.init()` → `await ensureInitialStoryPerformance(s)` → `refreshAll()`；`js/ui.js` 的 `ensureInitialStoryPerformance()` 是唯一自动开演薄封装，`onStoryStarted/onStoryBubbleResult/onSay/重试成功/启动` 统一接入，不自行复制判断。
+    - **E0-C 失败批次双操作**：`ui.js` 渲染持久化失败条（`#perf-fail-bar / #perf-fail-text / #btn-perf-retry / #btn-perf-cancel`，错误来自 `pending.error`，明确说明取消只放弃失败模型演绎批次、不删已写入玩家消息/剧情进度/动作状态/历史记录）；`onPerformanceRetry()` 调原 `PerformanceRunner.retry()` 沿用 batchId 不重写玩家消息；`onPerformanceCancel()` 调原 `cancel()` 只清当前 failed pending；重试/取消/发送拦截均保留输入框草稿；`onSay()` 对 failed `retry` 路由只提示、不自动重试。`PerformanceRunner.preparePlayerPlanBatchId()` 对取消后的新输入避让已占用的 batchId（日志玩家批次/initialStart/calls），避免 Memory 幂等把新输入吞掉；同一 plan 对象重复调用保持原 ID 以保留 D.1 的 DUPLICATE_BATCH 幂等。
+    - **E0-D 剧情期间 UI 锁定**：`ui.js` 依据 `StoryEngine.getActive(s).status === "running"`：剧情中地图非当前地点 disabled + title「专属剧情进行中，不能切换地点」、点击不切换；`#map-note` 与 `sceneInfo` 显示剧情提示并屏蔽矛盾固定场景文案；`#btn-end.disabled = busy || storyActive` 且点击拦截；底层 `Scheduler.travel()/endScene()` 业务校验未改；剧情结束后地图、map-note 与结束按钮恢复。测试 Node T96–T99、浏览器 B23–B26 全部通过。
     - 文档 `docs/自动内容发现与加载.md`；样例 `examples/auto-content/` 增加 `places/sample_plaza.json` 与样例双清单。禁止把用户具体角色/地点/剧情/本地清单写进通用源码或提交。
   - 文档：`docs/开发说明书.md`、`docs/内容包规范.md`、`docs/动作系统设计说明.md`、`docs/剧情脚本Schema.md`、`docs/卡片类型说明.md`、`docs/剧情节点执行规则.md`、`docs/媒体资源库规范.md`、`docs/表现层架构说明.md`、`docs/如何新增卡片类型.md`、`docs/如何编写剧情JSON.md`、`docs/如何导入和测试剧情包.md`、`docs/数据结构说明.md`、`docs/CHANGELOG.md`、`docs/决策记录.md` 已建立，随改动同步。
 - 已讨论但**尚未实现，不要当成已有功能**：
@@ -145,8 +150,8 @@
 │  ├─ debug.js           调试面板（数值、记忆视角、互动调度双池区块含停用包与行为画像、调用列表、存档等）
 │  └─ main.js            启动入口（State → ContentPacks → MediaStore → StoryEngine → ContentLoader → Scheduler/UI/StoryUI）
 └─ tests/
-   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，101 项）
-   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（160 项；临时干净副本隔离用户本地内容）
+   ├─ run-tests.js       自动测试（纯 Node vm 沙盒，105 项）
+   └─ browser-smoke.js   Edge 无头浏览器冒烟测试（188 项；临时干净副本隔离用户本地内容）
    └─ fixtures/          通用测试数据（不含用户真实内容）
 ```
 
@@ -254,7 +259,7 @@
 
 ## 8. 每次交付清单
 
-- [ ] 测试通过：`node tests\run-tests.js`（101）、`node tests\browser-smoke.js`（160）
+- [ ] 测试通过：`node tests\run-tests.js`（105）、`node tests\browser-smoke.js`（188）
 - [ ] 新/改行为有对应测试
 - [ ] `README.md`、`docs/` 已同步（世界状态改动同步 `docs/世界状态系统.md` 与 `docs/数据结构说明.md`；内容包/画像改动同步 `docs/内容包规范.md`；剧情/媒体/表现层改动同步对应文档与 `docs/CHANGELOG.md`、`docs/决策记录.md`）
 - [ ] 没有遗留调试代码、密钥、个人存档
