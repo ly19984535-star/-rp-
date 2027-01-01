@@ -743,6 +743,10 @@ Game.UI = (function () {
       '<div class="composer"><input id="say-input" type="text" autocomplete="off" placeholder="输入对白、动作描写或旁白……">' +
       '<button id="btn-say">发送</button></div>' +
       '</div>';
+    // 重建大世界面板前先释放上一帧气泡中登记的媒体对象 URL（旧 #dialog 即将被替换）
+    if (Game.StoryCards && Game.StoryCards.releaseCardMedia) {
+      try { Game.StoryCards.releaseCardMedia(els.chatPanel); } catch (e) { /* 忽略 */ }
+    }
     els.chatPanel.innerHTML = html;
 
     fillDialog(s);
@@ -766,58 +770,193 @@ Game.UI = (function () {
       var d = Game.Presentation.messageData(input, { place: s && s.place });
       return ' data-message-id="' + esc(d.id) + '" data-message-type="' + esc(d.messageType) + '"' +
         ' data-speaker-id="' + esc(d.speakerId) + '" data-presentation-variant="' + esc(d.variant) + '"' +
-        ' data-theme-id="' + esc(d.themeId) + '" data-background-id="' + esc(d.backgroundId) + '"';
+        ' data-theme-id="' + esc(d.themeId) + '" data-resolved-theme-id="' + esc(d.resolvedThemeId || d.themeId) + '"' +
+        ' data-background-id="' + esc(d.backgroundId) + '" data-background-source="' + esc(d.backgroundSource || "") + '"' +
+        ' data-media-display="' + esc(d.mediaDisplay || "") + '"';
     } catch (e) { return ""; }
+  }
+
+  function storyTimeMeta(r) {
+    return "第" + r.day + "天" + (Game.State.SLOT_LABEL[r.slot] || "") + " · " + Game.State.placeName(r.place) + " · " + slotClock(r.slot || "morning");
+  }
+
+  /* 旧记录（无 segments）沿用原 fillDialog 分支；新记录由 MessageView 统一渲染气泡与片段。 */
+  function legacyDialogEntry(r, s) {
+    var meta = storyTimeMeta(r);
+    if (r.kind === "say") {
+      var isPlayer = r.speaker === "player";
+      var priv = (r.witnesses || []).length <= 1;
+      if (isPlayer) {
+        var pAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: "player", content: r.text, presentation: { variant: "player-dialogue" } }, s);
+        return '<div class="msg player"' + pAttrs + '>' +
+          '<div class="msg-main"><div class="msg-meta"><span class="m-time">' + esc(meta) + '</span>' +
+          (priv ? '<span class="privtag">私下</span>' : '') + '</div>' +
+          '<div class="body">' + renderBody(r, "world") + '</div></div>' + avatarHTML("player", "msg-av") + '</div>';
+      }
+      var cAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: r.speaker, content: r.text, presentation: { variant: "character-dialogue" } }, s);
+      return '<div class="msg char"' + cAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
+        '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(r.speaker)) + '</span>' +
+        (priv ? '<span class="privtag">私下</span>' : '') +
+        '<span class="m-time">' + esc(meta) + '</span></div>' +
+        thoughtHTML(r.thinking, "w" + r.seq) +
+        '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
+    }
+    if (r.kind === "inner") {
+      var iAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "inner", speakerId: r.speaker, content: r.text, presentation: { variant: "inner" } }, s);
+      return '<div class="msg inner"' + iAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
+        '<div class="msg-main"><div class="msg-meta"><span class="who">内心 · ' + esc(Game.State.charName(r.speaker)) + '</span>' +
+        '<span class="privtag">只有自己知道</span><span class="m-time">' + esc(meta) + '</span></div>' +
+        '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
+    }
+    if (r.kind === "narrator") {
+      var nAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "narration", speakerId: "narrator", content: r.text, presentation: { variant: "narrator" } }, s);
+      return '<div class="msg narrator"' + nAttrs + '><div class="body">§ ' + renderBody(r, "world") + '</div></div>';
+    }
+    if (r.kind === "summary") {
+      var suAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "summary", speakerId: "narrator", content: r.text, presentation: { variant: "summary" } }, s);
+      return '<div class="msg summary"' + suAttrs + '><div class="who">旧版摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
+    }
+    if (r.kind === "scene") {
+      var evAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "event", speakerId: "narrator", content: r.text, presentation: { variant: "event" } }, s);
+      return '<div class="msg event"' + evAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
+    }
+    if (r.kind === "phone") {
+      var phAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "system", speakerId: "narrator", content: r.text, presentation: { variant: "system" } }, s);
+      return '<div class="msg sys"' + phAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
+    }
+    return "";
+  }
+
+  function appendStoryPlayerInput(s, plan, text) {
+    if (!Game.Memory || typeof Game.Memory.appendBatch !== "function") return { ok: false, code: "MEMORY_MISSING" };
+    var bid = (plan && plan.batchId ? plan.batchId : "story") + ":player";
+    var msg = {
+      kind: "say", speakerId: "player", messageType: "dialogue",
+      text: text, segments: [{ type: "text", content: text }],
+      messageId: bid + ":0", batchId: bid,
+      origin: plan && plan.origin ? plan.origin : null,
+      witnesses: plan && Array.isArray(plan.witnesses) ? plan.witnesses : [],
+      presentation: { variant: "player-dialogue", themeId: "default" }
+    };
+    return Game.Memory.appendBatch(s, {
+      batchId: bid, origin: msg.origin, witnesses: msg.witnesses,
+      messages: [msg]
+    }, { batchId: bid, origin: msg.origin, witnesses: msg.witnesses });
+  }
+
+  function ensureStoryBubbleAfterNode(s) {
+    if (!Game.StoryDirector || typeof Game.StoryDirector.ensureStoryBubble !== "function") return null;
+    var r = null;
+    try { r = Game.StoryDirector.ensureStoryBubble(s); } catch (e) { return null; }
+    if (r && r.created && Game.State && typeof Game.State.save === "function") {
+      try { Game.State.save(); } catch (e2) { /* 保存错误由 State 横幅提示 */ }
+    }
+    return r;
+  }
+
+  async function autoStartInitialPerformanceIfReady(s) {
+    if (!Game.StoryDirector || !Game.PerformanceRunner || !Game.StoryEngine) return { ok: true, skipped: true };
+    var insp = Game.StoryDirector.inspect(s);
+    if (!insp.ok || !insp.storyActive || !insp.story || insp.story.nodeType !== "performance") {
+      return { ok: true, skipped: true };
+    }
+    var run = Game.StoryEngine.getActive(s);
+    var perf = run && run.performance && typeof run.performance === "object" ? run.performance : null;
+    if (!perf || perf.status !== "ready" || Number(perf.turnCount || 0) > 0 || perf.pending) return { ok: true, skipped: true };
+    if (perf.pendingInteraction && perf.pendingInteraction.resolved !== true) return { ok: true, skipped: true };
+    var pr = Game.StoryDirector.planTurn(s, { source: "story_enter" });
+    if (!pr || !pr.ok) {
+      toast((pr && pr.message) || "无法开始剧情演绎");
+      return pr || { ok: false, message: "无法开始剧情演绎" };
+    }
+    if (pr.kind !== "story_performance") return { ok: true, skipped: true };
+    var res;
+    try {
+      res = await Game.PerformanceRunner.run(pr.plan);
+    } catch (e) {
+      res = { ok: false, code: "RUN_FAILED", message: (e && e.message) || String(e) };
+    }
+    if (!res || !res.ok) toast("剧情演绎失败：" + ((res && (res.message || res.code)) || "未知错误"));
+    else if (res.saved === false) toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+    // 演绎推进到旧节点（text/media/choice/input/end）时，立即补发该节点卡片气泡并纳入保存
+    ensureStoryBubbleAfterNode(s);
+    return res;
+  }
+
+  function onStoryStarted() {
+    var s = Game.State.get();
+    channel = "world";
+    if (Game.StoryDirector && typeof Game.StoryDirector.ensureStoryBubble === "function") {
+      try { Game.StoryDirector.ensureStoryBubble(s); } catch (e) { /* 忽略 */ }
+    }
+    var pending = autoStartInitialPerformanceIfReady(s);
+    render();
+    scrollBottom();
+    if (pending && typeof pending.then === "function") {
+      return pending.then(function (res) {
+        render();
+        scrollBottom();
+        return res;
+      }, function (e) {
+        toast("剧情演绎失败：" + ((e && e.message) || e));
+        render();
+        scrollBottom();
+        return { ok: false, message: (e && e.message) || String(e) };
+      });
+    }
+    return pending;
+  }
+
+  function onStoryBubbleResult(res, info) {
+    var s = Game.State.get();
+    if (!res) return res;
+    if (!res.ok) {
+      var code = res.code || "";
+      if (code === "STALE" || code === "STALE_CARD" || code === "STALE_BATCH" || code === "ALREADY_RESOLVED") {
+        toast(res.message || "这张卡片已过期，请以最新消息为准");
+        render();
+        scrollBottom();
+      }
+      return res;
+    }
+    // 旧节点操作/交互提交已同步成功：先刷新界面，使旧气泡只读、新卡片或新演绎消息显示；
+    // 若因交互推进到旧节点，补发该节点卡片气泡（幂等）。
+    ensureStoryBubbleAfterNode(s);
+    render();
+    scrollBottom();
+    var insp = Game.StoryDirector && Game.StoryDirector.inspect ? Game.StoryDirector.inspect(s) : null;
+    if (insp && insp.storyActive && insp.story && insp.story.nodeType === "performance") {
+      var run = Game.StoryEngine.getActive(s);
+      var perf = run && run.performance;
+      if (perf && perf.status === "ready" && Number(perf.turnCount || 0) === 0 && !perf.pending) {
+        return autoStartInitialPerformanceIfReady(s).then(function (r) {
+          render();
+          scrollBottom();
+          return r && r.ok === false ? r : (res);
+        });
+      }
+    }
+    return res;
   }
 
   function fillDialog(s) {
     var box = $("dialog");
     if (!box) return;
+    // 释放上一轮气泡中登记的媒体对象 URL；当前有效媒体会在渲染后重新加载
+    if (Game.StoryCards && Game.StoryCards.releaseCardMedia) {
+      try { Game.StoryCards.releaseCardMedia(box); } catch (e) { /* 忽略 */ }
+    }
     var entries = s.log.filter(function (r) { return (r.chatId || "scene") === "scene"; }).slice(-60);
+    var mvCtx = {
+      s: s, playerName: (s.playerStats && s.playerStats.name) || "你",
+      legacyRender: function (r) { return legacyDialogEntry(r, s); },
+      onActionResult: onStoryBubbleResult
+    };
     var html = entries.map(function (r) {
-      var meta = "第" + r.day + "天" + (Game.State.SLOT_LABEL[r.slot] || "") + " · " + Game.State.placeName(r.place) + " · " + slotClock(r.slot || "morning");
-      if (r.kind === "say") {
-        var isPlayer = r.speaker === "player";
-        var priv = (r.witnesses || []).length <= 1;
-        if (isPlayer) {
-          var pAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: "player", content: r.text, presentation: { variant: "player-dialogue" } }, s);
-          return '<div class="msg player"' + pAttrs + '>' +
-            '<div class="msg-main"><div class="msg-meta"><span class="m-time">' + esc(meta) + '</span>' +
-            (priv ? '<span class="privtag">私下</span>' : '') + '</div>' +
-            '<div class="body">' + renderBody(r, "world") + '</div></div>' + avatarHTML("player", "msg-av") + '</div>';
-        }
-        var cAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "dialogue", speakerId: r.speaker, content: r.text, presentation: { variant: "character-dialogue" } }, s);
-        return '<div class="msg char"' + cAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
-          '<div class="msg-main"><div class="msg-meta"><span class="who">' + esc(Game.State.charName(r.speaker)) + '</span>' +
-          (priv ? '<span class="privtag">私下</span>' : '') +
-          '<span class="m-time">' + esc(meta) + '</span></div>' +
-          thoughtHTML(r.thinking, "w" + r.seq) +
-          '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
+      if (Game.MessageView && typeof Game.MessageView.renderMessage === "function") {
+        try { return Game.MessageView.renderMessage(r, mvCtx); } catch (e) { console.warn("消息渲染失败，已回退旧分支：", e); return legacyDialogEntry(r, s); }
       }
-      if (r.kind === "inner") {
-        var iAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "inner", speakerId: r.speaker, content: r.text, presentation: { variant: "inner" } }, s);
-        return '<div class="msg inner"' + iAttrs + '>' + avatarHTML(r.speaker, "msg-av") +
-          '<div class="msg-main"><div class="msg-meta"><span class="who">内心 · ' + esc(Game.State.charName(r.speaker)) + '</span>' +
-          '<span class="privtag">只有自己知道</span><span class="m-time">' + esc(meta) + '</span></div>' +
-          '<div class="body">' + renderBody(r, "world") + '</div></div></div>';
-      }
-      if (r.kind === "narrator") {
-        var nAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "narration", speakerId: "narrator", content: r.text, presentation: { variant: "narrator" } }, s);
-        return '<div class="msg narrator"' + nAttrs + '><div class="body">§ ' + renderBody(r, "world") + '</div></div>';
-      }
-      if (r.kind === "summary") {
-        var suAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "summary", speakerId: "narrator", content: r.text, presentation: { variant: "summary" } }, s);
-        return '<div class="msg summary"' + suAttrs + '><div class="who">旧版摘要</div><div class="body">' + renderBody(r, "world") + '</div></div>';
-      }
-      if (r.kind === "scene") {
-        var evAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "event", speakerId: "narrator", content: r.text, presentation: { variant: "event" } }, s);
-        return '<div class="msg event"' + evAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
-      }
-      if (r.kind === "phone") {
-        var phAttrs = messageAttrs({ id: "w" + (r.seq || ""), type: "system", speakerId: "narrator", content: r.text, presentation: { variant: "system" } }, s);
-        return '<div class="msg sys"' + phAttrs + '><div class="body">' + esc(r.text) + '</div></div>';
-      }
-      return "";
+      return legacyDialogEntry(r, s);
     }).join("");
 
     // 正在流式生成的回复：玩家消息已显示，角色占位 + 实时思考/正文
@@ -836,6 +975,13 @@ Game.UI = (function () {
     }
     box.innerHTML = html;
     bindThoughtBlocks(box);
+    if (Game.MessageView && typeof Game.MessageView.bindMessages === "function") {
+      try { Game.MessageView.bindMessages(box, s, mvCtx); } catch (e) { console.warn("消息交互绑定失败：", e); }
+      try {
+        var mediaP = Game.MessageView.loadMedia(box, s, { mediaAccess: Game.MessageView.defaultMediaAccess() });
+        if (mediaP && typeof mediaP.catch === "function") mediaP.catch(function () { /* 单条媒体失败已在气泡内显示占位 */ });
+      } catch (e2) { /* 忽略 */ }
+    }
 
     var rb = $("btn-regen");
     if (rb) rb.onclick = onRegen;
@@ -875,12 +1021,43 @@ Game.UI = (function () {
   function fillComposer(s) {
     var input = $("say-input"), btn = $("btn-say");
     if (!input || !btn) return;
+    var insp = (Game.StoryDirector && Game.StoryDirector.inspect) ? Game.StoryDirector.inspect(s) : null;
+    var story = insp && insp.storyActive && insp.story ? insp.story : null;
     var canTalk = Game.State.presentChars().length > 0;
-    input.disabled = !canTalk || busy;
-    btn.disabled = !canTalk || busy;
-    if (!canTalk) input.placeholder = "这里没人可以说话";
-    else if (s.chat && s.chat.mode === "private" && s.chat.target) input.placeholder = "私下对 " + Game.State.charName(s.chat.target) + " 说…";
-    else input.placeholder = "输入对白、动作描写或旁白……（在场的都听得到）";
+    var disabled = busy;
+    var placeholder = "";
+    if (!canTalk) placeholder = "这里没人可以说话";
+    else if (s.chat && s.chat.mode === "private" && s.chat.target) placeholder = "私下对 " + Game.State.charName(s.chat.target) + " 说…";
+    else placeholder = "输入对白、动作描写或旁白……（在场的都听得到）";
+
+    if (story) {
+      if (story.nodeType !== "performance") {
+        disabled = true;
+        placeholder = "剧情进行中：请在上方剧情卡片气泡里继续 / 选择 / 输入";
+      } else {
+        var perfStatus = story.performanceStatus || "";
+        var pendingInteraction = story.pendingInteraction;
+        var waitingInteraction = !!(pendingInteraction && pendingInteraction.resolved !== true);
+        if (perfStatus === "requesting" || story.pendingStatus === "requesting") {
+          disabled = true;
+          placeholder = "剧情演绎进行中，请稍候…";
+        } else if (waitingInteraction) {
+          disabled = true;
+          placeholder = "请在上方剧情消息气泡里做出选择或输入";
+        } else if (perfStatus === "awaiting_player" || perfStatus === "ready" || perfStatus === "failed") {
+          disabled = false;
+          placeholder = perfStatus === "failed"
+            ? "上一段演绎失败：直接发送任意文字可重试（沿用原批次，不重复记录）"
+            : "继续剧情：写下你的回应或行动……";
+        } else {
+          disabled = true;
+          placeholder = "请稍候…";
+        }
+      }
+    }
+    input.disabled = disabled;
+    btn.disabled = disabled;
+    input.placeholder = placeholder;
   }
 
   /* ---------- 微信私聊：手机短消息（只有台词） ---------- */
@@ -1041,6 +1218,80 @@ Game.UI = (function () {
     if (!input) return;
     var text = input.value.trim();
     if (!text) return;
+
+    var sNow = Game.State.get();
+    var route = null;
+    if (Game.StoryDirector && typeof Game.StoryDirector.routePlayerInput === "function") {
+      try { route = Game.StoryDirector.routePlayerInput(sNow, text); } catch (e) { route = { ok: false, code: "ROUTE_ERROR", message: (e && e.message) || String(e) }; }
+    }
+    if (route && route.ok === false) {
+      if (route.code === "WAITING_INTERACTION") {
+        toast(route.message || "请先完成上方剧情消息里的选择或输入");
+        render();
+        scrollBottom();
+      } else {
+        toast(route.message || "现在不能发送这条消息");
+      }
+      return;
+    }
+    if (route) {
+      if (route.kind === "story_card") {
+        toast("剧情进行中：请点击上方剧情卡片气泡里的继续 / 选项 / 输入");
+        render();
+        scrollBottom();
+        return;
+      }
+      if (route.kind === "retry") {
+        busy = true;
+        input.value = "";
+        live = null;
+        hideError();
+        render();
+        try {
+          var retryRes = await Game.PerformanceRunner.retry(sNow);
+          if (!retryRes || !retryRes.ok) {
+            toast("重试失败：" + ((retryRes && (retryRes.message || retryRes.code)) || "未知错误"));
+          } else if (retryRes.saved === false) {
+            toast("演绎已提交，但写入存档失败；请稍后在设置/存档提示里重试保存");
+          }
+          ensureStoryBubbleAfterNode(sNow);
+        } catch (e2) {
+          toast("重试出错：" + ((e2 && e2.message) || e2));
+        }
+        busy = false;
+        render();
+        scrollBottom();
+        return;
+      }
+      if (route.kind === "story_performance") {
+        busy = true;
+        live = null;
+        input.value = "";
+        hideError();
+        var plan = route.plan || {};
+        var appendRes = appendStoryPlayerInput(sNow, plan, text);
+        if (appendRes && appendRes.ok === false && appendRes.code !== "DUPLICATE_BATCH") {
+          toast("玩家输入写入日志失败：" + (appendRes.message || appendRes.code || ""));
+        }
+        render();
+        scrollBottom();
+        try {
+          var runRes = await Game.PerformanceRunner.run(plan);
+          if (!runRes || !runRes.ok) {
+            toast("剧情演绎失败：" + ((runRes && (runRes.message || runRes.code)) || "未知错误"));
+          } else if (runRes.saved === false) {
+            toast("演绎已提交，但写入存档失败；请稍后在存档提示里重试保存");
+          }
+          ensureStoryBubbleAfterNode(sNow);
+        } catch (e3) {
+          toast("剧情演绎出错：" + ((e3 && e3.message) || e3));
+        }
+        busy = false;
+        render();
+        scrollBottom();
+        return;
+      }
+    }
 
     busy = true;
     live = null;
@@ -2628,6 +2879,7 @@ Game.UI = (function () {
     init: init,
     render: render,
     refreshAll: refreshAll,
+    onStoryStarted: onStoryStarted,
     toast: toast,
     closeSheet: closeSheet,
     openSheet: openSheet,

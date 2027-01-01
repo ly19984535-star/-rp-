@@ -54,6 +54,7 @@ const LOAD_FILES = [
   "js/media-store.js",
   "js/story-engine.js",
   "js/story-cards.js",
+  "js/message-view.js",
   "js/memory.js",
   "js/scene-context.js",
   "js/narrative-protocol.js",
@@ -9080,6 +9081,422 @@ async function main() {
     assert.deepStrictEqual(J(s.active), J(fixed.active));
     assert.deepStrictEqual(J(s.queue), J(fixed.queue));
     assert.deepStrictEqual(J(s.scene), J(fixed.scene));
+  });
+
+  /* ---------- 阶段 D：统一演绎系统接入游戏入口（底层路由 / 日志气泡 / 渲染层） ---------- */
+
+  await test("T88 阶段D 旧节点卡片气泡：进入剧情只经 Memory.appendBatch 写入一条卡片记录；幂等不重复追加；不进入长期记忆，旧日志原样保留", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, M = G.Memory;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+    s.log = []; s.seq = 0;
+    M.append(s, { kind: "say", speaker: "player", text: "开始剧情前的旧聊天", witnesses: ["colleague"] });
+    const oldRec = s.log[0];
+    const imp = await SE.importPack(demoStoryRaw(), { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, "demo.first-step", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const run = s.story.active;
+    assert.strictEqual(run.nodeId, "open");
+
+    assert.strictEqual(s.log.length, 2, "进入旧节点应只追加一条卡片气泡记录");
+    assert.strictEqual(s.log[0], oldRec, "旧聊天记录对象和原文必须原样保留");
+    assert.strictEqual(s.log[0].text, "开始剧情前的旧聊天");
+    const rec = s.log[1];
+    const expectedId = "story:" + run.runId + ":open:" + run.visitSeq;
+    assert.strictEqual(rec.kind, "card");
+    assert.strictEqual(rec.messageId, expectedId);
+    assert.strictEqual(rec.batchId, "legacy-card:" + expectedId);
+    assert.strictEqual(rec.chatId || "scene", "scene");
+    assert.deepStrictEqual(J(rec.origin), { type: "story", runId: run.runId, packId: "demo.first-step", nodeId: "open", visitSeq: run.visitSeq });
+    assert.deepStrictEqual(J(rec.cardRef), { nodeId: "open", visitSeq: run.visitSeq, cardType: "text" });
+    assert.ok(rec.presentation && rec.presentation.variant === "story-text", JSON.stringify(rec.presentation));
+    assert.deepStrictEqual(J(rec.segments.map((x) => x.type)), ["text", "continue"]);
+    assert.strictEqual(rec.segments[0].title, "新的开始");
+    assert.ok(rec.segments[0].content.indexOf("傍晚的光") >= 0);
+    assert.strictEqual(rec.segments[1].label, "继续");
+    assert.deepStrictEqual(J(rec.witnesses), J(S.presentIds(s)));
+    assert.strictEqual(s.calls.length, 0, "旧节点落气泡不得调用模型");
+
+    // 幂等：再次 ensure 不再追加，不改记录内容
+    const logSnap = JSON.stringify(s.log);
+    const countBefore = s.log.length;
+    const again = SD.ensureStoryBubble(s);
+    assert.strictEqual(again.ok, true, JSON.stringify(again));
+    assert.strictEqual(again.created, false);
+    assert.strictEqual(again.duplicate, true);
+    assert.strictEqual(again.record.messageId, expectedId);
+    assert.strictEqual(s.log.length, countBefore);
+    assert.strictEqual(JSON.stringify(s.log), logSnap, "重复 ensure 不得修改日志");
+
+    // 卡片只服务 UI，不进入角色长期/本场记忆
+    for (const cid of ["colleague", "shopkeeper"]) {
+      const v = M.viewFor(s, cid);
+      assert.ok(v.heard.every((r) => r.kind !== "card"), "本场记忆不得包含卡片气泡");
+      assert.ok(v.memories.every((r) => r.kind !== "card"), "长期记忆不得包含卡片气泡");
+    }
+  });
+
+  await test("T89 阶段D 旧卡片操作：继续/提交输入/选择/结束均走原 StoryEngine；过期卡/重复提交被拒；旧卡只读；每步仅补发一张下一节点气泡；媒体节点生成媒体段", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, MS = G.MediaStore;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+    s.log = []; s.seq = 0;
+    assert.strictEqual((await SE.importPack(demoStoryRaw(), { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, "demo.first-step", { force: true }).ok, true);
+    const runId = s.story.active.runId;
+    const cards = () => s.log.filter((r) => r.kind === "card");
+    const latest = () => cards()[cards().length - 1];
+    const openRec = latest();
+    assert.strictEqual(cards().length, 1);
+
+    // 继续：open → ask_name，原引擎推进 + 下一张输入卡气泡
+    let r = SD.applyLegacyCardAction(s, openRec, { kind: "continue" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.nodeId, "ask_name");
+    assert.strictEqual(r.nextNodeType, "input");
+    assert.strictEqual(r.cardCreated, true);
+    assert.strictEqual(cards().length, 2);
+    assert.strictEqual(latest().cardRef.cardType, "input");
+    assert.strictEqual(latest().origin.nodeId, "ask_name");
+    assert.ok(latest().messageId.startsWith("story:" + runId + ":ask_name:"));
+    assert.deepStrictEqual(J(latest().segments.map((x) => x.type)), ["legacy_input"]);
+    assert.strictEqual(latest().segments[0].fields[0].id, "player_name");
+
+    // 过期旧卡再次继续：拒绝且不改状态/不追加日志
+    const logSnap1 = JSON.stringify(s.log);
+    const stale = SD.applyLegacyCardAction(s, openRec, { kind: "continue" });
+    assert.strictEqual(stale.ok, false);
+    assert.strictEqual(stale.code, "STALE_CARD");
+    assert.strictEqual(stale.stale, true);
+    assert.strictEqual(s.story.active.nodeId, "ask_name");
+    assert.strictEqual(JSON.stringify(s.log), logSnap1);
+    assert.ok(!s.story.active.completedNodes.includes("open") || s.story.active.completedNodes.filter((x) => x === "open").length === 1);
+
+    // 空输入：原引擎必填校验失败，不跳转、不补卡
+    const inputRec = latest();
+    const bad = SD.applyLegacyCardAction(s, inputRec, { kind: "submit", values: {} });
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(bad.code, "VALIDATION_FAILED");
+    assert.strictEqual(s.story.active.nodeId, "ask_name");
+    assert.strictEqual(cards().length, 2);
+
+    // 正常输入：写入统一玩家资料 → greet 文本卡
+    r = SD.applyLegacyCardAction(s, inputRec, { kind: "submit", values: { player_name: " 阿青 " } });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.playerStats.name, "阿青");
+    assert.strictEqual(s.story.active.nodeId, "greet");
+    assert.strictEqual(r.nextNodeType, "text");
+    assert.strictEqual(cards().length, 3);
+    assert.deepStrictEqual(J(latest().segments.map((x) => x.type)), ["text", "continue"]);
+    assert.strictEqual(latest().segments[0].title, "登记完成");
+
+    // 继续 → choose_route 选择卡
+    r = SD.applyLegacyCardAction(s, latest(), { kind: "continue" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.nodeId, "choose_route");
+    assert.strictEqual(latest().cardRef.cardType, "choice");
+    assert.deepStrictEqual(J(latest().segments.map((x) => x.type)), ["legacy_choice"]);
+    assert.deepStrictEqual(J(latest().segments[0].options.map((o) => o.id)), ["home", "walk"]);
+    const chooseRec = latest();
+
+    // 非法选项被原引擎拒绝
+    const badOpt = SD.applyLegacyCardAction(s, chooseRec, { kind: "choose", optionId: "nope" });
+    assert.strictEqual(badOpt.ok, false);
+    assert.strictEqual(badOpt.code, "OPTION_NOT_FOUND");
+    assert.strictEqual(cards().length, 4);
+
+    // 选择 home → home_branch 文本卡；旧选择卡再点无效
+    r = SD.applyLegacyCardAction(s, chooseRec, { kind: "choose", optionId: "home" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.nodeId, "home_branch");
+    assert.strictEqual(s.story.active.variables.route, "home");
+    assert.strictEqual(cards().length, 5);
+    const dupChoose = SD.applyLegacyCardAction(s, chooseRec, { kind: "choose", optionId: "walk" });
+    assert.strictEqual(dupChoose.ok, false);
+    assert.strictEqual(dupChoose.code, "STALE_CARD");
+    assert.strictEqual(s.story.active.variables.route, "home");
+    assert.strictEqual(cards().length, 5);
+
+    // 继续 → finish_home 结束卡：状态 ended，补发一次；重复 ensure/点击均不再追加
+    r = SD.applyLegacyCardAction(s, latest(), { kind: "continue" });
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.nodeId, "finish_home");
+    assert.strictEqual(s.story.active.status, "ended");
+    assert.strictEqual(r.nextNodeType, "end");
+    assert.strictEqual(cards().length, 6);
+    const endRec = latest();
+    assert.strictEqual(endRec.cardRef.cardType, "end");
+    assert.deepStrictEqual(J(endRec.segments.map((x) => x.type)), ["legacy_end"]);
+    assert.strictEqual(endRec.segments[0].title, "示例结束 · 回家");
+    assert.strictEqual(SD.ensureStoryBubble(s).duplicate, true);
+    assert.strictEqual(cards().length, 6);
+    const endAct = SD.applyLegacyCardAction(s, endRec, { kind: "continue" });
+    assert.strictEqual(endAct.ok, false);
+    assert.strictEqual(endAct.code, "STALE_CARD");
+    assert.strictEqual(cards().length, 6);
+
+    // 媒体节点：气泡只生成媒体段 + continue 段；推进到结束气泡
+    const med = await MS.importFile(fakeMediaFile(pngBytes(24, 3), "pic.png", "image/png"), { assetId: "d_test_photo" });
+    assert.strictEqual(med.ok, true, JSON.stringify(med));
+    const mediaPack = {
+      schemaVersion: 1, packType: "story", packId: "pack.d.media", packName: "阶段D媒体测试", packVersion: "1.0.0",
+      variables: {}, entryNodeId: "pic", nodes: [
+        { id: "pic", type: "media", mediaType: "image", assetId: "d_test_photo", title: "雨窗", body: "玻璃上的雨痕。", alt: "雨窗", display: "cover", maxWidth: 320, maxHeight: 240, confirmLabel: "下一张", nextNodeId: "end" },
+        { id: "end", type: "end", title: "看完", body: "媒体演示结束。" }
+      ]
+    };
+    const impM = await SE.importPack(mediaPack, { replaceExisting: true });
+    assert.strictEqual(impM.ok, true, JSON.stringify(impM.errors));
+    const stM = SE.start(s, "pack.d.media", { force: true });
+    assert.strictEqual(stM.ok, true, JSON.stringify(stM));
+    const mRec = latest();
+    assert.strictEqual(mRec.cardRef.cardType, "image");
+    assert.deepStrictEqual(J(mRec.segments.map((x) => x.type)), ["image", "continue"]);
+    assert.strictEqual(mRec.segments[0].assetId, "d_test_photo");
+    assert.strictEqual(mRec.segments[0].display, "cover");
+    assert.strictEqual(mRec.segments[0].maxWidth, 320);
+    assert.strictEqual(mRec.presentation.variant, "story-image");
+    const nextM = SD.applyLegacyCardAction(s, mRec, { kind: "continue" });
+    assert.strictEqual(nextM.ok, true, JSON.stringify(nextM));
+    assert.strictEqual(s.story.active.nodeId, "end");
+    assert.strictEqual(latest().cardRef.cardType, "end");
+    assert.strictEqual(latest().origin.nodeId, "end");
+  });
+
+  await test("T90 阶段D MessageView 与片段渲染：旧记录回退宿主旧分支；新卡片带统一信封/来源属性；活动/历史只读、媒体收起、输入 id 按 messageId 隔离", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, MV = G.MessageView, SC = G.StoryCards, MS = G.MediaStore;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 1; s.slotIndex = 2; s.place = "cafe";
+    s.log = []; s.seq = 0;
+
+    // 1) 无 segments 的旧记录：优先交还宿主 legacyRender，不被新渲染器篡改
+    const legacy = { kind: "say", speaker: "player", text: "旧记录", seq: 9 };
+    let got = null;
+    const legacyHtml = MV.renderMessage(legacy, { s, legacyRender: (r) => { got = r; return "<i data-legacy-hit></i>"; } });
+    assert.strictEqual(legacyHtml, "<i data-legacy-hit></i>");
+    assert.strictEqual(got, legacy);
+    const fallbackHtml = MV.renderMessage(legacy, { s });
+    assert.ok(fallbackHtml.indexOf('class="msg player"') >= 0 && fallbackHtml.indexOf("旧记录") >= 0, fallbackHtml);
+
+    // 2) 旧节点文本卡：活动时只读=false、带气泡来源属性与 HTML 转义
+    assert.strictEqual((await SE.importPack(demoStoryRaw(), { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, "demo.first-step", { force: true }).ok, true);
+    const run = s.story.active;
+    const activeCard = s.log.filter((r) => r.kind === "card").pop();
+    const activeHtml = MV.renderMessage(activeCard, { s });
+    assert.ok(activeHtml.indexOf('class="msg card"') >= 0, activeHtml);
+    assert.ok(activeHtml.indexOf('data-card-active="true"') >= 0);
+    assert.ok(activeHtml.indexOf('data-card-readonly="false"') >= 0);
+    assert.ok(activeHtml.indexOf('data-card-type="text"') >= 0);
+    assert.ok(activeHtml.indexOf('data-origin-node-id="open"') >= 0);
+    assert.ok(activeHtml.indexOf('data-origin-run-id="' + run.runId + '"') >= 0);
+    assert.ok(activeHtml.indexOf('data-batch-id="' + activeCard.batchId + '"') >= 0);
+    assert.ok(activeHtml.indexOf('data-log-seq="' + activeCard.seq + '"') >= 0);
+    assert.ok(activeHtml.indexOf('data-presentation-variant="story-text"') >= 0);
+    assert.ok(activeHtml.indexOf('data-resolved-theme-id="default"') >= 0);
+    assert.ok(activeHtml.indexOf("data-story-action=\"continue\"") >= 0);
+    assert.ok(!/data-story-action="continue"[^>]*disabled/.test(activeHtml), "当前活动卡继续按钮不应禁用");
+
+    // 推进后旧卡只读、按钮禁用；当前卡可交互
+    assert.strictEqual(SD.applyLegacyCardAction(s, activeCard, { kind: "continue" }).ok, true);
+    const oldHtml = MV.renderMessage(activeCard, { s });
+    assert.ok(oldHtml.indexOf('data-card-active="false"') >= 0 && oldHtml.indexOf('data-card-readonly="true"') >= 0, oldHtml);
+    assert.ok(/data-story-action="continue"[^>]*disabled/.test(oldHtml), "历史文本卡的继续按钮必须禁用");
+    const inputRec = s.log.filter((r) => r.kind === "card").pop();
+    const inputHtml = MV.renderMessage(inputRec, { s });
+    assert.ok(inputHtml.indexOf('data-card-type="input"') >= 0 && inputHtml.indexOf('data-card-active="true"') >= 0);
+    assert.ok(inputHtml.indexOf('data-field-id="player_name"') >= 0 && inputHtml.indexOf('required') >= 0);
+    assert.ok(inputHtml.indexOf('id="story-field-') >= 0, "气泡内输入控件 id 应带 messageId 隔离前缀");
+
+    // 3) 选择卡活动时选项可点
+    assert.strictEqual(SD.applyLegacyCardAction(s, inputRec, { kind: "submit", values: { player_name: "阿青" } }).ok, true);
+    assert.strictEqual(SD.applyLegacyCardAction(s, s.log.filter((r) => r.kind === "card").pop(), { kind: "continue" }).ok, true);
+    const chooseRec = s.log.filter((r) => r.kind === "card").pop();
+    const chooseHtml = MV.renderMessage(chooseRec, { s });
+    assert.ok(chooseHtml.indexOf('data-card-type="choice"') >= 0 && chooseHtml.indexOf('data-card-active="true"') >= 0);
+    assert.ok(chooseHtml.indexOf('data-option-id="home">') >= 0 && chooseHtml.indexOf('data-option-id="walk">') >= 0, chooseHtml);
+    assert.ok(!/data-option-id="home"[^>]*disabled/.test(chooseHtml), "活动选择项不应禁用");
+
+    // 4) 媒体卡：活动时带 data-story-media；推进到结束卡后历史媒体收起为占位，不再带可加载盒
+    const med = await MS.importFile(fakeMediaFile(pngBytes(24, 4), "pic2.png", "image/png"), { assetId: "d_msg_photo" });
+    assert.strictEqual(med.ok, true, JSON.stringify(med));
+    const mediaPack = {
+      schemaVersion: 1, packType: "story", packId: "pack.d.msg.media", packName: "消息媒体", packVersion: "1.0.0",
+      entryNodeId: "pic", nodes: [
+        { id: "pic", type: "media", mediaType: "image", assetId: "d_msg_photo", title: "图", body: "图说", display: "contain", nextNodeId: "end" },
+        { id: "end", type: "end", title: "完", body: "结束。" }
+      ]
+    };
+    assert.strictEqual((await SE.importPack(mediaPack, { replaceExisting: true })).ok, true);
+    assert.strictEqual(SE.start(s, mediaPack.packId, { force: true }).ok, true);
+    const mediaRec = s.log.filter((r) => r.kind === "card").pop();
+    const mediaActiveHtml = MV.renderMessage(mediaRec, { s });
+    assert.ok(mediaActiveHtml.indexOf('data-asset-id="d_msg_photo"') >= 0);
+    assert.ok(mediaActiveHtml.indexOf("data-story-media") >= 0 && mediaActiveHtml.indexOf('data-media-inactive="true"') < 0, mediaActiveHtml);
+    assert.strictEqual((SD.applyLegacyCardAction(s, mediaRec, { kind: "continue" }).ok), true);
+    const mediaOldHtml = MV.renderMessage(mediaRec, { s });
+    assert.ok(mediaOldHtml.indexOf('data-media-inactive="true"') >= 0 && mediaOldHtml.indexOf("data-story-media") < 0, "历史媒体不得保留可加载的 data-story-media 盒");
+    assert.ok(mediaOldHtml.indexOf("历史剧情媒体已收起") >= 0);
+    const endRec = s.log.filter((r) => r.kind === "card").pop();
+    const endHtml = MV.renderMessage(endRec, { s });
+    assert.ok(endHtml.indexOf('data-card-type="end"') >= 0 && endHtml.indexOf('data-card-readonly="true"') >= 0);
+    assert.ok(endHtml.indexOf('data-story-action="close"') < 0 && endHtml.indexOf('data-story-action="continue"') < 0, "结束卡不得提供继续/关闭按钮");
+
+    // 5) 其他消息类型：旁白 / 角色 / 玩家 / 内心 / 摘要 / 事件 / 系统；富文本走安全渲染
+    assert.ok(MV.renderMessage({ kind: "say", speaker: "narrator.system", segments: [{ type: "text", content: "旁白" }] }, { s }).indexOf('msg narrator') >= 0);
+    const colHtml = MV.renderMessage({ kind: "say", speaker: "colleague", segments: [{ type: "text", content: "台词" }] }, { s });
+    assert.ok(colHtml.indexOf('msg char') >= 0 && colHtml.indexOf('data-speaker-id="colleague"') >= 0, colHtml);
+    assert.ok(MV.renderMessage({ kind: "inner", speaker: "colleague", segments: [{ type: "text", content: "心里话" }] }, { s }).indexOf('msg inner') >= 0);
+    assert.ok(MV.renderMessage({ kind: "summary", speaker: "colleague", segments: [{ type: "text", content: "旧摘要" }] }, { s }).indexOf('msg summary') >= 0);
+    assert.ok(MV.renderMessage({ kind: "scene", speaker: "narrator.system", segments: [{ type: "text", content: "事件" }] }, { s }).indexOf('msg event') >= 0);
+    assert.ok(MV.renderMessage({ kind: "phone", speaker: "narrator.system", segments: [{ type: "text", content: "系统" }] }, { s }).indexOf('msg sys') >= 0);
+    const xss = MV.renderMessage({ kind: "say", speaker: "colleague", segments: [{ type: "text", content: "<img src=x onerror=alert(1)>" }] }, { s });
+    assert.ok(xss.indexOf("<img src=x") < 0, "新路径正文必须经过安全渲染，不能注入未转义 HTML");
+
+    // 6) 输入框 DOM id 按 messageId 隔离（同一字段在两个气泡里不冲突）
+    const fieldDef = { type: "legacy_input", fields: [{ id: "player_name", label: "名字", required: true, maxLength: 12 }] };
+    const h1 = SC.renderInputSegment(fieldDef, { record: { messageId: "story:runA:ask:1" } });
+    const h2 = SC.renderInputSegment(fieldDef, { record: { messageId: "story:runB:ask:1" } });
+    const id1 = (h1.match(/id="(story-field-[^"]+)"/) || [])[1];
+    const id2 = (h2.match(/id="(story-field-[^"]+)"/) || [])[1];
+    assert.ok(id1 && id2 && id1 !== id2, "不同 messageId 的输入框 id 必须不同：" + id1 + " / " + id2);
+    assert.ok(h1.indexOf('data-field-id="player_name"') >= 0 && h2.indexOf('data-field-id="player_name"') >= 0);
+  });
+
+  await test("T91 阶段D performance 接入主界面数据：表演节点不落旧卡气泡；一次演绎写旁白+多角色消息；交互卡按 pendingInteraction 激活；提交后跳旧节点并补发卡片", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, MV = G.MessageView;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    s.log = []; s.seq = 0;
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.d.perf.ui";
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(s.log.length, 0, "进入 performance 节点不应写旧卡片日志");
+    const noop = SD.ensureStoryBubble(s);
+    assert.strictEqual(noop.ok, true);
+    assert.strictEqual(noop.created, false);
+    assert.strictEqual(noop.reason, "PERFORMANCE_NODE");
+    assert.strictEqual(s.log.length, 0);
+
+    realSettings(G, s);
+    const planned = SD.planTurn(s, { source: "story_enter" });
+    assert.strictEqual(planned.ok, true, JSON.stringify(planned));
+    assert.strictEqual(planned.kind, "story_performance", JSON.stringify(planned));
+    const plan = planned.plan;
+    const batchId = plan.batchId;
+    const reply = JSON.stringify({
+      schemaVersion: 1,
+      messages: [
+        { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: "雨声压低。" }] },
+        { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸看向窗外。" }, { type: "choice", interactionId: "choose_tea" }] }
+      ],
+      turnStatus: "awaiting_player"
+    });
+    let fetchCalls = 0;
+    env.sandbox.fetch = async function () {
+      fetchCalls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] }) };
+    };
+    const rr = await G.PerformanceRunner.run(plan);
+    assert.strictEqual(rr.ok, true, JSON.stringify(rr));
+    assert.strictEqual(fetchCalls, 1, "一次演绎只调用一次模型");
+    assert.strictEqual(rr.count, 2, "一次模型调用应落旁白 + NPC 两条结构化消息");
+    assert.strictEqual(s.log.length, 2);
+    const [narRec, colRec] = s.log;
+    assert.strictEqual(narRec.batchId, batchId);
+    assert.strictEqual(colRec.batchId, batchId);
+    assert.strictEqual(narRec.speaker, "narrator.system");
+    assert.strictEqual(colRec.speaker, "colleague");
+    assert.strictEqual(narRec.kind, "narrator");
+    assert.strictEqual(colRec.kind, "say");
+    assert.ok(Array.isArray(colRec.segments) && colRec.segments.some((x) => x.type === "choice" && x.interactionId === "choose_tea"));
+
+    const narHtml = MV.renderMessage(narRec, { s });
+    assert.ok(narHtml.indexOf('msg narrator') >= 0 && narHtml.indexOf("雨声压低。") >= 0, narHtml);
+    const colHtml = MV.renderMessage(colRec, { s });
+    assert.ok(colHtml.indexOf('msg char') >= 0 && colHtml.indexOf('data-performance-active="true"') >= 0, colHtml);
+    assert.ok(colHtml.indexOf('data-seg-kind="choice"') >= 0 && colHtml.indexOf('data-option-id="black">') >= 0, colHtml);
+
+    // 提交交互（原接口，带 interactionId + batchId + guard）→ 跳到旧节点 after，由 UI 同链路补发卡片气泡
+    const guard = plan.guard;
+    const sub = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "black", batchId: batchId }, guard);
+    assert.strictEqual(sub.ok, true, JSON.stringify(sub));
+    assert.strictEqual(sub.transitioned, true);
+    assert.strictEqual(s.story.active.nodeId, "after");
+    const afterBubble = SD.ensureStoryBubble(s);
+    assert.strictEqual(afterBubble.ok, true, JSON.stringify(afterBubble));
+    assert.strictEqual(afterBubble.created, true);
+    assert.strictEqual(afterBubble.cardType, "text");
+    assert.strictEqual(s.log.length, 3, "演绎两条消息 + 旧节点 after 的一张卡片气泡");
+    assert.strictEqual(afterBubble.record.cardRef.cardType, "text");
+    assert.strictEqual(afterBubble.record.origin.nodeId, "after");
+    assert.ok(MV.renderMessage(afterBubble.record, { s }).indexOf('data-card-active="true"') >= 0);
+
+    // 同一批已提交后旧交互卡自动只读；重复提交同一交互被拒
+    const oldColHtml = MV.renderMessage(colRec, { s });
+    assert.ok(/data-option-id="black"[^>]*disabled/.test(oldColHtml), "过渡到旧节点后，旧表演交互卡必须禁用");
+    assert.ok(oldColHtml.indexOf('data-performance-active="false"') >= 0);
+    const again = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "white", batchId: batchId }, guard);
+    assert.strictEqual(again.ok, false);
+    assert.strictEqual(s.log.length, 3, "重复提交不得重复写日志或重复补卡");
+  });
+
+  await test("T92 阶段D Presentation 扩展：card 消息类型默认 story-card 变体；同时接受 type/messageType 并透传 segments/batchId/messageId/origin/cardRef", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const P = G.Presentation;
+    const origin = { type: "story", runId: "run.x", packId: "pack.x", nodeId: "open", visitSeq: 1 };
+    const cardRef = { nodeId: "open", visitSeq: 1, cardType: "text" };
+    const segs = [{ type: "text", content: "正文" }, { type: "continue", label: "继续" }];
+    const env1 = P.messageEnvelope({
+      messageType: "card", speakerId: "narrator.system", content: "标题",
+      segments: segs, batchId: "legacy-card:story:x", messageId: "story:run.x:open:1",
+      origin, cardRef, presentation: { variant: "story-choice", themeId: "default" }
+    });
+    assert.strictEqual(env1.type, "card");
+    assert.strictEqual(env1.messageType, "card");
+    assert.strictEqual(env1.speakerId, "narrator.system");
+    assert.strictEqual(env1.presentation.variant, "story-choice");
+    assert.strictEqual(env1.presentation.themeId, "default");
+    assert.deepStrictEqual(J(env1.segments), J(segs));
+    assert.strictEqual(env1.batchId, "legacy-card:story:x");
+    assert.strictEqual(env1.messageId, "story:run.x:open:1");
+    assert.deepStrictEqual(J(env1.origin), J(origin));
+    assert.deepStrictEqual(J(env1.cardRef), J(cardRef));
+
+    // 未指定 presentation.variant 时使用 card 默认 story-card；未知 type 归一为 dialogue，不产生新消息类型
+    const env2 = P.messageEnvelope({ type: "card", content: "卡片", presentation: {} });
+    assert.strictEqual(env2.messageType, "card");
+    assert.strictEqual(env2.presentation.variant, "story-card");
+    const env3 = P.messageEnvelope({ type: "not-a-real-type", speakerId: "colleague", content: "x" });
+    assert.strictEqual(env3.messageType, "dialogue");
+    const md = P.messageData(env1, { place: "cafe" });
+    assert.strictEqual(md.messageType, "card");
+    assert.strictEqual(md.variant, "story-choice");
+    assert.strictEqual(md.themeId, "default");
+    assert.ok(md.resolvedThemeId === "default" && md.themeId === "default");
+
+    // 普通消息信封保持原行为：旁白默认 narrator.system / narrator 变体；dialogue 默认 character-dialogue 变体
+    const nar = P.messageEnvelope({ type: "narration", content: "旁白" });
+    assert.strictEqual(nar.speakerId, "narrator.system");
+    assert.strictEqual(nar.presentation.variant, "narrator");
+    const pl = P.messageEnvelope({ type: "dialogue", speakerId: "player", content: "你好" });
+    assert.strictEqual(pl.speakerId, "player");
+    assert.strictEqual(pl.presentation.variant, "character-dialogue");
+    const col = P.messageEnvelope({ type: "dialogue", speakerId: "colleague", content: "你好" });
+    assert.strictEqual(col.presentation.variant, "character-dialogue");
   });
 
   /* ---------- 汇总 ---------- */

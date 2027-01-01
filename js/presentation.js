@@ -25,7 +25,7 @@ Game.Presentation = (function () {
   var DEFAULT_THEME = "default";
   var MEDIA_DISPLAY = ["contain", "cover"];
   var BACKGROUND_MODES = ["fixed", "scene", "speaker"];
-  var MESSAGE_TYPES = ["dialogue", "narration", "action", "system", "inner", "event", "summary", "phone", "story"];
+  var MESSAGE_TYPES = ["dialogue", "narration", "action", "system", "inner", "event", "summary", "phone", "story", "card"];
   var VARIANT_DEFAULT_BY_TYPE = {
     dialogue: "character-dialogue",
     narration: "narrator",
@@ -35,7 +35,8 @@ Game.Presentation = (function () {
     event: "event",
     summary: "summary",
     phone: "phone-message",
-    story: "story-text"
+    story: "story-text",
+    card: "story-card"
   };
   var VARIANT_DEFAULT_BY_NODE = {
     text: "story-text",
@@ -151,13 +152,15 @@ Game.Presentation = (function () {
   }
 
   /* 消息内容层统一信封：消息数据与视觉样式分开保存。
-   * 返回 { id, type, speakerId, content, presentation }，不写 DOM。 */
+   * 阶段 D 扩展：同时接受 speakerId / messageType / segments / batchId / messageId / presentation / cardRef 等字段，
+   * 返回 { id, type, messageType, speakerId, content, presentation, ... }，不写 DOM。 */
   function messageEnvelope(input) {
     var src = isObj(input) ? input : {};
-    var type = MESSAGE_TYPES.indexOf(src.type) >= 0 ? src.type : "dialogue";
+    var rawType = src.type !== undefined && src.type !== null && src.type !== "" ? src.type : src.messageType;
+    var type = MESSAGE_TYPES.indexOf(rawType) >= 0 ? rawType : "dialogue";
     var speakerId = normalizeSpeakerId(str(src.speakerId), type);
     if (!speakerId) {
-      if (type === "narration" || type === "event" || type === "system" || type === "summary") speakerId = (Game.Narrator && Game.Narrator.id) || "narrator.system";
+      if (type === "narration" || type === "event" || type === "system" || type === "summary" || type === "card") speakerId = (Game.Narrator && Game.Narrator.id) || "narrator.system";
       else if (type === "dialogue") speakerId = "player";
     }
     var variant = VARIANT_DEFAULT_BY_TYPE[type] || "default";
@@ -166,13 +169,20 @@ Game.Presentation = (function () {
     var fallback = { variant: variant, themeId: DEFAULT_THEME };
     var p = normalizePresentation(src.presentation, fallback);
     if (!p.variant || p.variant === "default") p.variant = variant;
-    return {
-      id: str(src.id) || "",
+    var env = {
+      id: str(src.id) || str(src.messageId) || "",
       type: type,
+      messageType: type,
       speakerId: speakerId || ((Game.Narrator && Game.Narrator.id) || "narrator.system"),
       content: src.content === undefined || src.content === null ? "" : src.content,
       presentation: p
     };
+    if (Array.isArray(src.segments)) env.segments = src.segments;
+    if (src.batchId !== undefined && src.batchId !== null && src.batchId !== "") env.batchId = str(src.batchId);
+    if (src.messageId !== undefined && src.messageId !== null && src.messageId !== "") env.messageId = str(src.messageId);
+    if (isObj(src.origin)) env.origin = src.origin;
+    if (isObj(src.cardRef)) env.cardRef = src.cardRef;
+    return env;
   }
 
   /* 根据消息所在场景计算“背景应该跟谁”——只返回描述对象，不修改 DOM / 不加载图片。

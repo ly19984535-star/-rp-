@@ -70,11 +70,8 @@ Game.StoryUI = (function () {
   }
 
   function syncResumeButton() {
-    if (!els.resumeBtn) return;
-    var active = Game.StoryEngine && Game.StoryEngine.isActive(Game.State.get());
-    var show = !!(active && !layerVisible());
-    if (show) els.resumeBtn.classList.remove("hidden");
-    else els.resumeBtn.classList.add("hidden");
+    // 阶段 D：运行中的剧情统一显示在聊天消息流中，不再提供旧遮罩层的“继续剧情”入口。
+    if (els.resumeBtn) els.resumeBtn.classList.add("hidden");
   }
 
   function init() {
@@ -105,10 +102,16 @@ Game.StoryUI = (function () {
     syncResumeButton();
   }
 
+  /* 阶段 D：resume 保留为兼容导出的 deprecated 入口；reads 仅补发/恢复气泡，不再弹出遮罩层 */
   function resume() {
     var s = Game.State.get();
-    if (Game.StoryEngine && Game.StoryEngine.isActive(s)) openLayer();
-    else syncResumeButton();
+    if (Game.StoryEngine && Game.StoryEngine.isActive(s)) {
+      try {
+        if (Game.StoryDirector && Game.StoryDirector.ensureStoryBubble) Game.StoryDirector.ensureStoryBubble(s);
+      } catch (e) { /* 忽略 */ }
+      if (Game.UI && Game.UI.refreshAll) { try { Game.UI.refreshAll(); } catch (e2) { /* 忽略 */ } }
+    }
+    syncResumeButton();
   }
 
   function openLayer() {
@@ -632,6 +635,15 @@ Game.StoryUI = (function () {
       if (!confirm("当前有未完成的剧情《" + (active.packName || active.packId) + "》。开始新剧情会覆盖当前进度（旧进度摘要会留在历史记录里）。确定吗？")) return;
     }
     var res = Game.StoryEngine.start(s, packId, { force: true });
+    if (res && !res.ok && res.code === "INTERACTION_ACTIVE") {
+      // 阶段 D：独立互动事件占用中，先把确认流程还给玩家，确认后才授权结束互动并开始专属剧情。
+      if (!confirm("当前有进行中的独立互动事件。开始专属剧情会先结束它，确定继续吗？")) {
+        setMsg(res.message || "当前有进行中的独立互动事件，已取消开始剧情", "bad");
+        paintLibrary();
+        return;
+      }
+      res = Game.StoryEngine.start(s, packId, { force: true, override: true });
+    }
     if (!res || !res.ok) {
       setMsg((res && (res.message || (res.errors && res.errors[0]))) || "开始剧情失败", "bad");
       paintLibrary();
@@ -641,7 +653,15 @@ Game.StoryUI = (function () {
     lib.msg = "";
     releaseLibraryUrls();
     if (Game.UI && Game.UI.closeSheet) Game.UI.closeSheet();
-    openLayer();
+    if (Game.UI && typeof Game.UI.onStoryStarted === "function") {
+      // 阶段 D：旧节点卡片气泡落库 + 若起始为 performance 节点则由 UI 触发一次初始开演
+      Game.UI.onStoryStarted();
+    } else {
+      if (Game.StoryDirector && Game.StoryDirector.ensureStoryBubble) {
+        try { Game.StoryDirector.ensureStoryBubble(Game.State.get()); } catch (e) { /* 忽略 */ }
+      }
+      if (Game.UI && Game.UI.refreshAll) Game.UI.refreshAll();
+    }
     toast("剧情开始：" + p.packName);
   }
 

@@ -1787,6 +1787,10 @@ Game.StoryEngine = (function () {
       return entered;
     }
     run = s.story.active;
+    // 阶段 D：起点为旧节点时，由 Director 经 Memory.appendBatch() 幂等落一张卡片气泡（与 start 同一事务结果）。
+    if (window.Game && Game.StoryDirector && typeof Game.StoryDirector.ensureStoryBubble === "function") {
+      try { Game.StoryDirector.ensureStoryBubble(s); } catch (e) { /* 卡片落账失败不阻断开启；UI/刷新会再次幂等补发 */ }
+    }
     if (Game.State && Game.State.save) Game.State.save();
     return {
       ok: true,

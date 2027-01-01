@@ -713,6 +713,183 @@ Game.StoryDirector = (function () {
     return { ok: true, kind: "story_performance", route: "PerformanceRunner.run", plan: pr.plan };
   }
 
+  /* ---------- 阶段 D：旧节点卡片气泡落库与操作协调 ---------- */
+
+  function legacyCardId(run, nodeId, visitSeq) {
+    return "story:" + str(run.runId) + ":" + str(nodeId) + ":" + intNum(visitSeq, 0);
+  }
+
+  function legacyCardPresentation(card) {
+    if (card && isObj(card.presentation)) return clone(card.presentation);
+    return { variant: "story-" + str(card && card.cardType), themeId: "default" };
+  }
+
+  function buildLegacyCardMessage(s, run, node, card) {
+    var c = (card && isObj(card.content)) ? card.content : {};
+    var segments = [];
+    var text = "";
+    if (node.type === "text") {
+      text = str(c.title) || str(c.body);
+      segments.push({
+        type: "text", title: str(c.title), content: str(c.body),
+        textType: str(c.textType) || "narration", speakerId: str(c.speakerId)
+      });
+      segments.push({ type: "continue", label: str(c.confirmLabel) || "继续" });
+    } else if (node.type === "media") {
+      text = str(c.title) || str(c.body);
+      segments.push({
+        type: node.mediaType, assetId: str(c.assetId), title: str(c.title), body: str(c.body),
+        alt: str(c.alt), display: str(c.display) || "contain",
+        maxWidth: c.maxWidth == null ? null : c.maxWidth,
+        maxHeight: c.maxHeight == null ? null : c.maxHeight,
+        autoplay: c.autoplay === true, muted: c.muted === true, loop: c.loop === true
+      });
+      segments.push({ type: "continue", label: str(c.confirmLabel) || "继续" });
+    } else if (node.type === "choice") {
+      text = str(c.title);
+      segments.push({
+        type: "legacy_choice", interactionId: str(node.id),
+        title: str(c.title), description: str(c.description),
+        options: Array.isArray(c.options) ? clone(c.options) : [],
+        emptyMessage: str(c.emptyMessage)
+      });
+    } else if (node.type === "input") {
+      text = str(c.title);
+      segments.push({
+        type: "legacy_input", interactionId: str(node.id),
+        title: str(c.title), description: str(c.description),
+        submitLabel: str(c.submitLabel) || "确认",
+        fields: Array.isArray(c.fields) ? clone(c.fields) : []
+      });
+    } else {
+      text = str(c.title) || str(c.body) || "剧情结束";
+      segments.push({
+        type: "legacy_end", title: str(c.title) || "剧情结束", body: str(c.body),
+        confirmLabel: str(c.confirmLabel) || "返回聊天"
+      });
+    }
+    var origin = { type: "story", runId: str(run.runId), packId: str(run.packId), nodeId: str(node.id), visitSeq: intNum(run.visitSeq, 0) };
+    var messageId = legacyCardId(run, node.id, run.visitSeq);
+    return {
+      batchId: "legacy-card:" + messageId,
+      messageId: messageId,
+      origin: origin,
+      cardRef: { nodeId: str(node.id), visitSeq: intNum(run.visitSeq, 0), cardType: str(card.cardType) },
+      presentation: legacyCardPresentation(card),
+      witnesses: (Game.State && typeof Game.State.presentIds === "function") ? Game.State.presentIds(s) : [],
+      message: {
+        kind: "card", speakerId: "narrator.system", speaker: "narrator.system",
+        text: text, segments: segments, messageId: messageId, origin: origin,
+        cardRef: { nodeId: str(node.id), visitSeq: intNum(run.visitSeq, 0), cardType: str(card.cardType) },
+        presentation: legacyCardPresentation(card)
+      }
+    };
+  }
+
+  /* 确保当前 active 旧节点（text/media/choice/input/end）在 state.log 中有唯一的卡片气泡记录。
+   * 幂等：同一 runId+nodeId+visitSeq 的 messageId 已存在时直接返回，不重复触发 effects。 */
+  function ensureStoryBubble(s) {
+    s = getState(s);
+    if (!s) return fail("NO_STATE", "没有可用的存档");
+    var run = activeRun(s);
+    if (!run || !run.packSnapshot) return { ok: true, created: false, duplicate: false, reason: "NO_ACTIVE", record: null };
+    var node = findNode(run, run.nodeId);
+    if (!node) return fail("NODE_NOT_FOUND", "找不到剧情节点：" + str(run.nodeId));
+    if (node.type === "performance") {
+      return { ok: true, created: false, duplicate: false, reason: "PERFORMANCE_NODE", record: null, messageId: null };
+    }
+    var messageId = legacyCardId(run, node.id, run.visitSeq);
+    if (!Array.isArray(s.log)) s.log = [];
+    for (var i = 0; i < s.log.length; i++) {
+      var rec = s.log[i];
+      if (rec && rec.messageId === messageId) {
+        return { ok: true, created: false, duplicate: true, messageId: messageId, record: rec };
+      }
+    }
+    if (!Game.StoryEngine || typeof Game.StoryEngine.getCard !== "function") {
+      return fail("STORY_ENGINE_MISSING", "StoryEngine 未加载，无法生成剧情卡片气泡");
+    }
+    if (!Game.Memory || typeof Game.Memory.appendBatch !== "function") {
+      return fail("MEMORY_MISSING", "Memory 未加载，无法写入剧情卡片气泡");
+    }
+    var cardRes = Game.StoryEngine.getCard(s);
+    if (!cardRes || !cardRes.ok || !cardRes.card) return cardRes || fail("CARD_FAILED", "无法生成剧情卡片");
+    var payload = buildLegacyCardMessage(s, run, node, cardRes.card);
+    var result = Game.Memory.appendBatch(s, {
+      batchId: payload.batchId, kind: "card", messageId: payload.messageId, origin: payload.origin,
+      cardRef: payload.cardRef, presentation: payload.presentation, witnesses: payload.witnesses,
+      messages: [payload.message]
+    }, {
+      kind: "card", batchId: payload.batchId, messageId: payload.messageId, origin: payload.origin,
+      cardRef: payload.cardRef, presentation: payload.presentation, witnesses: payload.witnesses
+    });
+    if (!result || !result.ok) return result || fail("CARD_WRITE_FAILED", "写入剧情卡片气泡失败");
+    var record = result.records && result.records[0] ? result.records[0] : null;
+    return {
+      ok: true, created: result.duplicate !== true, duplicate: result.duplicate === true,
+      messageId: messageId, batchId: payload.batchId, record: record, cardType: node.type === "media" ? node.mediaType : node.type
+    };
+  }
+
+  function originOfRecord(record) {
+    if (!isObj(record) || !isObj(record.origin)) return null;
+    var o = record.origin;
+    if (o.type && o.type !== "story") return null;
+    if (!str(o.runId) || !str(o.nodeId) || o.visitSeq == null) return null;
+    return { runId: str(o.runId), packId: str(o.packId), nodeId: str(o.nodeId), visitSeq: intNum(o.visitSeq, 0) };
+  }
+
+  function sameOrigin(o, run) {
+    return !!(o && run && o.runId === str(run.runId) && o.nodeId === str(run.nodeId) &&
+      o.visitSeq === intNum(run.visitSeq, 0) && (!o.packId || o.packId === str(run.packId)));
+  }
+
+  /* 玩家在旧节点卡片气泡上继续/选择/提交输入：
+   * 先校验 record.origin 与当前 active 旧节点一致且仍待处理，再直接调用原 StoryEngine 方法；
+   * 成功后确保下一节点卡片气泡已写入（同一次同步提交内）并保存。 */
+  function applyLegacyCardAction(s, record, action) {
+    s = getState(s);
+    if (!s) return fail("NO_STATE", "没有可用的存档");
+    var o = originOfRecord(record);
+    if (!o) return fail("STALE_CARD", "这张剧情卡片已过期，请以最新消息为准", { stale: true });
+    var run = activeRun(s);
+    var node = run ? findNode(run, run.nodeId) : null;
+    if (!run || run.status !== "running" || !node || node.type === "performance" || !sameOrigin(o, run)) {
+      return fail("STALE_CARD", "这张剧情卡片已过期，请以最新消息为准", { stale: true });
+    }
+    action = isObj(action) ? action : {};
+    var guard = { runId: run.runId, packId: run.packId, nodeId: run.nodeId, visitSeq: run.visitSeq };
+    var res;
+    if (action.kind === "continue") {
+      res = Game.StoryEngine.continueNode(s, guard);
+    } else if (action.kind === "choose") {
+      if (action.optionId == null || action.optionId === "") return fail("OPTION_NOT_FOUND", "没有选择任何选项");
+      res = Game.StoryEngine.selectOption(s, action.optionId, guard);
+    } else if (action.kind === "submit" || action.kind === "submit_input") {
+      res = Game.StoryEngine.submitInput(s, isObj(action.values) ? action.values : {}, guard);
+    } else {
+      return fail("INVALID_ACTION", "不支持的卡片操作：" + str(action.kind));
+    }
+    if (!res || !res.ok) {
+      if (res && (res.code === "STALE" || res.code === "ALREADY_ENDED")) {
+        return Object.assign({}, res, { code: "STALE_CARD", stale: true, message: res.message || "这张剧情卡片已过期，请以最新消息为准" });
+      }
+      return res || fail("ACTION_FAILED", "操作没有成功");
+    }
+    var bubble = ensureStoryBubble(s);
+    if (Game.State && typeof Game.State.save === "function") {
+      try { Game.State.save(); } catch (e) { /* 保存错误由 State 自己的错误条提示；不吞提交结果 */ }
+    }
+    var nextRun = activeRun(s);
+    var nextNode = nextRun ? findNode(nextRun, nextRun.nodeId) : null;
+    var out = {};
+    Object.keys(res).forEach(function (k) { out[k] = res[k]; });
+    out.cardBubble = bubble && bubble.record ? bubble.record : null;
+    out.cardCreated = !!(bubble && bubble.created);
+    out.nextNodeType = nextNode ? str(nextNode.type) : "";
+    return out;
+  }
+
   return {
     inspect: inspect,
     canStartStory: canStartStory,
@@ -720,6 +897,8 @@ Game.StoryDirector = (function () {
     prepareStoryStart: prepareStoryStart,
     resumeAfterStory: resumeAfterStory,
     recoverSuspension: recoverSuspension,
+    ensureStoryBubble: ensureStoryBubble,
+    applyLegacyCardAction: applyLegacyCardAction,
     canStartIndependentInteraction: function (s) {
       var insp = inspect(s);
       if (insp.storyActive) return fail("STORY_ACTIVE", "专属剧情进行中，不抽取独立互动事件");

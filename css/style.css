@@ -1821,3 +1821,73 @@ pre.prompt-full { margin: 0 0 8px; white-space: pre-wrap; word-break: break-word
 .lib-ref-note { color: var(--warn); }
 .lib-media-preview-box { margin-top: 5px; border: 1px solid var(--line); border-radius: 8px; background: #101216; padding: 6px; display: flex; align-items: center; justify-content: center; min-height: 60px; }
 .lib-media-preview-el { display: block; max-width: 100%; max-height: 300px; width: auto; height: auto; border-radius: 6px; }
+
+/* ===== 阶段 D：统一消息气泡内的剧情卡片片段 / 旁白 / 交互 ===== */
+#dialog .msg.card {
+  align-self: stretch;
+  display: block;
+}
+#dialog .msg.card .msg-main {
+  max-width: 100%;
+  width: 100%;
+  border: 1px solid rgba(122, 162, 247, .28);
+  border-radius: 12px;
+  background: linear-gradient(180deg, #1d222d 0%, #1a1e27 100%);
+  padding: 11px 12px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
+}
+#dialog .msg.card .msg-meta { margin-bottom: 8px; }
+#dialog .msg.card .card-segments { display: flex; flex-direction: column; gap: 10px; }
+#dialog .msg.card .story-seg-slot { min-width: 0; }
+#dialog .msg.card .story-seg { display: flex; flex-direction: column; gap: 8px; }
+#dialog .msg.card .story-card-title { font-size: 16px; }
+#dialog .msg.card .story-text-body { font-size: 14px; line-height: 1.75; }
+#dialog .msg.card .story-seg-slot > .body.story-seg-text {
+  display: block;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+}
+#dialog .msg.card .story-seg-text .story-kicker { margin-bottom: 4px; }
+#dialog .msg.card .story-error { margin-top: 2px; }
+#dialog .msg.card .story-error.hidden { display: none; }
+#dialog .msg.card .story-ended-note {
+  font-size: 11px;
+  color: var(--dim);
+  border-top: 1px dashed var(--line);
+  padding-top: 7px;
+  margin-top: 2px;
+}
+#dialog .msg.card[data-card-readonly="true"] .msg-main {
+  border-color: rgba(255, 255, 255, .08);
+  background: #191c23;
+}
+#dialog .msg.card[data-card-readonly="true"] .story-option,
+#dialog .msg.card[data-card-readonly="true"] .story-btn { opacity: .55; }
+#dialog .msg.card .story-media-box.is-inactive {
+  min-height: 58px;
+  border-style: dashed;
+  background: transparent;
+}
+#dialog .msg.card .story-media-box.is-inactive .story-media-placeholder { padding: 12px 10px; font-size: 11.5px; }
+#dialog .msg.card .story-options { gap: 7px; }
+#dialog .msg.card .story-option { padding: 9px 11px; }
+#dialog .msg.card .story-actions { margin-top: 2px; }
+#dialog .msg.card .story-btn { padding: 8px 16px; font-size: 13px; }
+#dialog .msg.narrator { align-self: stretch; }
+#dialog .msg.narrator .body { display: block; }
+#dialog .msg.narrator .story-seg-text { line-height: 1.75; }
+#dialog .msg.player .story-seg-text .body,
+#dialog .msg.char .story-seg-text { white-space: pre-wrap; }
+#dialog .msg .story-seg-slot[data-seg-kind="choice"] .story-seg,
+#dialog .msg .story-seg-slot[data-seg-kind="input"] .story-seg { gap: 8px; }
+@media (max-width: 560px) {
+  #dialog .msg.card .msg-main { padding: 10px; border-radius: 10px; }
+  #dialog .msg.card .story-card-title { font-size: 15px; }
+  #dialog .msg.card .story-text-body { font-size: 13.5px; }
+  #dialog .msg.char .msg-main,
+  #dialog .msg.player .msg-main { max-width: 86%; }
+  #dialog .msg.card .story-option { padding: 9px 10px; }
+  #dialog .msg.card .story-input-field { font-size: 13.5px; }
+  #dialog .msg .msg-av { width: 26px; height: 26px; font-size: 11px; }
+}

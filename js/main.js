@@ -81,9 +81,25 @@
   Game.UI.init();
   if (Game.StoryUI && Game.StoryUI.init) {
     Game.StoryUI.init();
-    // 刷新/重开页面后恢复未完成的剧情卡片进度（已结束的剧情不自动弹出）
-    if (Game.StoryUI.resume) Game.StoryUI.resume();
   }
+  // 阶段 D：读档恢复 —— 旧节点缺卡片气泡则幂等补发一次；performance 节点从日志/pending 恢复，不自动重发请求。
+  // 不再调用 StoryUI.resume() 打开旧遮罩层，剧情卡片直接在聊天流中显示。
+  try {
+    if (Game.PerformanceRunner && typeof Game.PerformanceRunner.recover === "function") Game.PerformanceRunner.recover(s);
+  } catch (e) {
+    console.warn("恢复演绎批次状态失败：", e);
+  }
+  try {
+    if (Game.StoryDirector && typeof Game.StoryDirector.ensureStoryBubble === "function") {
+      var bubble = Game.StoryDirector.ensureStoryBubble(s);
+      if (bubble && bubble.created && Game.State && typeof Game.State.save === "function") Game.State.save();
+    }
+  } catch (e) {
+    console.warn("补发剧情卡片气泡失败：", e);
+  }
+  try {
+    if (Game.UI && typeof Game.UI.refreshAll === "function") Game.UI.refreshAll();
+  } catch (e) { /* 忽略 */ }
 
   // 保存失败 → 界面上方出现红色横幅（含重试 / 导出）；恢复后自动收起
   Game.State.onSaveError(function (msg) { Game.UI.showSaveError(msg); });
