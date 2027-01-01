@@ -737,7 +737,8 @@ Game.InteractionEvents = (function () {
           var auxAnchor = isObj(opts.storyAnchor) ? opts.storyAnchor : {};
           var repeatedAux = arr(st.recent).some(function (e) {
             return e && e.source === "story_auxiliary" && e.eventId === def.id &&
-              e.nodeId === auxAnchor.nodeId && Number(e.visitSeq) === Number(auxAnchor.visitSeq);
+              e.nodeId === auxAnchor.nodeId && Number(e.visitSeq) === Number(auxAnchor.visitSeq) &&
+              (!auxAnchor.packId || str(e.packId) === str(auxAnchor.packId));
           });
           if (repeatedAux) reasons.push("本节点已抽中过该辅助事件（allowRepeat=false）");
         }
@@ -1002,6 +1003,7 @@ Game.InteractionEvents = (function () {
     recent.forEach(function (e) {
       if (!e || e.source !== "story_auxiliary") return;
       if (e.nodeId !== run.nodeId || Number(e.visitSeq) !== Number(run.visitSeq)) return;
+      if (str(e.packId) !== str(run.packId)) return;
       nodeUsed += 1;
       if (Number(e.turnCount) === nextTurnCount) turnUsed += 1;
     });

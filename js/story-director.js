@@ -52,6 +52,27 @@ Game.StoryDirector = (function () {
     var t = (s && s.actionState && s.actionState.turn != null) ? intNum(s.actionState.turn, 0) : 0;
     return Math.max(0, t);
   }
+  function storySceneCharIds(s, run) {
+    var node = findNode(run, run.nodeId);
+    var narrator = (Game.Narrator && typeof Game.Narrator.isNarratorId === "function") ? Game.Narrator.isNarratorId : function (id) { return id === "narrator" || id === "narrator.system" || /^narrator(\.|$)/.test(str(id)); };
+    var out = [];
+    var declared = (node && isObj(node.scene) && Array.isArray(node.scene.participants)) ? node.scene.participants : [];
+    declared.forEach(function (id) {
+      id = str(id).trim();
+      if (!id || id === "player" || narrator(id)) return;
+      if (Game.State && typeof Game.State.charById === "function" && !Game.State.charById(id)) return;
+      if (out.indexOf(id) < 0) out.push(id);
+    });
+    if (!out.length && Game.State && typeof Game.State.presentIds === "function") {
+      var present = Game.State.presentIds(s);
+      (Array.isArray(present) ? present : []).forEach(function (id) {
+        id = str(id).trim();
+        if (!id || id === "player" || narrator(id)) return;
+        if (out.indexOf(id) < 0) out.push(id);
+      });
+    }
+    return out;
+  }
 
   /* ---------- 控制权与只读状态查询 ---------- */
 
@@ -151,6 +172,18 @@ Game.StoryDirector = (function () {
     if (!opts.force && suspensionOf(s)) {
       return fail("FIXED_EVENT_SUSPENDED", "仍有固定事件挂起快照，请先恢复固定事件");
     }
+    var transferredSuspension = false;
+    if (opts.force && opts.runId) {
+      var sus = suspensionOf(s);
+      var oldOwner = sus ? str(sus.ownerRunId) : "";
+      // 强制替换正在运行的专属剧情：旧剧情持有的固定事件快照必须转交新 runId，
+      // 否则新剧情结束时 resumeAfterStory 会因 OWNER_MISMATCH 无法恢复固定事件。
+      // StoryEngine.start 已备份 startSnap；若新剧情进入节点失败会整体回滚 ownerRunId。
+      if (sus && sus.invalid !== true && (!oldOwner || (run && oldOwner === str(run.runId)))) {
+        sus.ownerRunId = str(opts.runId);
+        transferredSuspension = true;
+      }
+    }
     var endedInteraction = null;
     if (s.activeInteraction && s.activeInteraction.status === "active") {
       if (!opts.override) {
@@ -175,7 +208,7 @@ Game.StoryDirector = (function () {
       paused = pauseFixedSceneForStory(s, opts.runId || "");
       if (!paused || !paused.ok) return paused || fail("PAUSE_FAILED", "挂起固定事件失败");
     }
-    return { ok: true, pausedFixed: !!paused.paused, endedInteraction: endedInteraction, ownerRunId: opts.runId || "" };
+    return { ok: true, pausedFixed: !!paused.paused, endedInteraction: endedInteraction, ownerRunId: opts.runId || "", transferredSuspension: transferredSuspension };
   }
 
   /* ---------- 固定事件恢复（唯一恢复入口 resumeAfterStory） ---------- */
@@ -518,7 +551,7 @@ Game.StoryDirector = (function () {
         if (auxRes && auxRes.ok) {
           auxiliary = {
             eventId: auxRes.eventId,
-            packId: auxRes.packId || run.packId || null,
+            packId: run.packId || null,
             category: auxRes.category || null,
             nodeId: node.id,
             visitSeq: run.visitSeq,
@@ -627,9 +660,6 @@ Game.StoryDirector = (function () {
     if (node && node.type !== "performance") {
       return { ok: true, kind: "story_card", route: "StoryEngine", nodeId: node.id, nodeType: node.type };
     }
-    if (insp.storyStatus !== "running") {
-      // 保持接口稳定：具体状态由 planTurn / Runner 处理
-    }
     var perf = isObj(run.performance) ? run.performance : {};
     var pi = perf.pendingInteraction && isObj(perf.pendingInteraction) ? perf.pendingInteraction : null;
     if (pi && pi.resolved !== true) {
@@ -655,9 +685,31 @@ Game.StoryDirector = (function () {
     var pinput = isObj(input) ? clone(input) : { kind: "text", text: text };
     if (!pinput.kind) pinput.kind = text ? "text" : "none";
     if (pinput.text == null) pinput.text = text;
+    // 接受新的剧情玩家文本输入：动作轮次 +1，并用现有 Actions.addRuleSignals 记录明确拒绝/暂停/离开信号，
+    // 使随后 planTurn（仍纯读取）抽动作时 PLAYER_BOUNDARY/冷却/衰减能读取到本轮输入。
+    // 若 planTurn 拒绝（例如场景状态不一致），回滚本次动作状态变更。
+    var hadActionState = !!s.actionState;
+    var actionSnap = hadActionState ? clone(s.actionState) : null;
+    var actionMutated = false;
+    if (Game.Actions && typeof Game.Actions.getState === "function") {
+      var actState = Game.Actions.getState(s);
+      actState.turn = Math.max(0, intNum(actState.turn, 0)) + 1;
+      actionMutated = true;
+      if (typeof Game.Actions.addRuleSignals === "function") {
+        var sceneTurnNow = (s.scene && typeof s.scene.turns === "number") ? s.scene.turns : 0;
+        var atAbsNow = (Game.State && typeof Game.State.absSlot === "function") ? Game.State.absSlot(s) : 0;
+        Game.Actions.addRuleSignals(s, storySceneCharIds(s, run), text, actState.turn, { atAbs: atAbsNow, sceneTurn: sceneTurnNow });
+      }
+    }
     var pr = planTurn(s, { source: "player", text: text, playerInput: pinput });
-    if (!pr.ok) return pr;
-    if (pr.kind === "story_card") return { ok: true, kind: "story_card", route: "StoryEngine", plan: pr.plan };
+    if (!pr.ok || pr.kind !== "story_performance") {
+      if (actionMutated) {
+        if (hadActionState) s.actionState = actionSnap;
+        else delete s.actionState;
+      }
+      if (!pr.ok) return pr;
+      return { ok: true, kind: pr.kind, route: "StoryEngine", plan: pr.plan };
+    }
     return { ok: true, kind: "story_performance", route: "PerformanceRunner.run", plan: pr.plan };
   }
 

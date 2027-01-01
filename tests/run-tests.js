@@ -8461,7 +8461,7 @@ async function main() {
     assert.ok(perfAfter.auxiliary && perfAfter.auxiliary.eventId === "cafe_rainy_talk");
     const auxRecent = IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary");
     assert.strictEqual(auxRecent.length, 1);
-    assert.strictEqual(auxRecent[0].packId, "builtin.interaction-events", "记录辅助事件来源包");
+    assert.strictEqual(auxRecent[0].packId, p.packId, "辅助事件历史记录所属剧情包，供同包次数限制与跨包隔离");
     assert.strictEqual(auxRecent[0].nodeId, "node.perf");
     assert.strictEqual(auxRecent[0].visitSeq, 1);
     assert.strictEqual(auxRecent[0].turnCount, 1);
@@ -8805,6 +8805,221 @@ async function main() {
     assert.strictEqual(rt.route, "PerformanceRunner.retry");
     perf.pending.status = "requesting";
     assert.strictEqual(SD.routePlayerInput(s, { kind: "text", text: "等等" }).code, "BUSY_CURRENT_TURN");
+  });
+
+  await test("T84 阶段C修复 强制替换剧情：固定事件挂起快照所有权转交给新 runId；新剧情启动失败完整回滚原 owner", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    function mkPack(id) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      n.nextNodeId = "end";
+      n.completion.requiredSpeakers = [];
+      n.completion.maxTurns = 2;
+      n.actionPolicy = { allow: false };
+      return p;
+    }
+    const pA = mkPack("pack.c.fix.a"), pBad = mkPack("pack.c.fix.bad"), pB = mkPack("pack.c.fix.b");
+    pBad.nodes.find((x) => x.id === "node.perf").scene.location = "home";
+    for (const p of [pA, pBad, pB]) {
+      const imp = await SE.importPack(p, { replaceExisting: true });
+      assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    }
+    const fixed = { active: [{ id: "fixed.a" }], queue: [{ id: "fixed.q" }], queueTrace: { order: ["fixed.a"] }, scene: { turns: 1, said: "旧", startSeq: 1 }, actionUsed: true, lastSettle: { n: 1 } };
+    Object.keys(fixed).forEach((k) => { s[k] = JSON.parse(JSON.stringify(fixed[k])); });
+    let st = SE.start(s, pA.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const runA = s.story.active.runId;
+    assert.strictEqual(s.story.suspension.ownerRunId, runA);
+    assert.strictEqual(s.story.suspension.status, "paused");
+
+    // 强制启动新剧情但进入节点失败：回滚到旧剧情运行态与原挂起 owner，不破坏 A 的恢复权
+    const failStart = SE.start(s, pBad.packId, { force: true });
+    assert.strictEqual(failStart.ok, false);
+    assert.strictEqual(failStart.code, "SCENE_STATE_MISMATCH");
+    assert.strictEqual(s.story.active.runId, runA);
+    assert.strictEqual(s.story.active.status, "running");
+    assert.strictEqual(s.story.suspension.ownerRunId, runA, "启动失败必须回滚 ownerRunId");
+    assert.strictEqual(s.story.suspension.status, "paused");
+    assert.deepStrictEqual(J(s.active), []);
+
+    // 强制替换成功：挂起快照所有权转交新 runId B
+    st = SE.start(s, pB.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const runB = s.story.active.runId;
+    assert.notStrictEqual(runB, runA);
+    assert.strictEqual(s.story.suspension.ownerRunId, runB, "新 runId 必须接管固定事件快照");
+    assert.strictEqual(s.story.suspension.status, "paused");
+    assert.deepStrictEqual(J(s.story.suspension.runtime.active), J(fixed.active));
+    // B 正常结束：resumeAfterStory(s, B) 能成功恢复固定事件
+    const guardB = SE.getCard(s).card.guard;
+    const ar = SE.applyPerformanceTurn(s, guardB, makePerfBatch("b.fix.end", [perfMsg("colleague", "dialogue", [{ type: "text", content: "结束。" }])], "completed"));
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    assert.strictEqual(s.story.active.status, "ended");
+    assert.strictEqual(s.story.suspension, undefined, "B 结束后应成功恢复并清除挂起标记");
+    assert.deepStrictEqual(J(s.active), J(fixed.active));
+    assert.deepStrictEqual(J(s.queue), J(fixed.queue));
+    assert.deepStrictEqual(J(s.scene), J(fixed.scene));
+  });
+
+  await test("T85 阶段C修复 玩家拒绝输入到动作池完整链路：routePlayerInput 递增动作轮次并写规则信号；失败重试不重复递增；planTurn 保持纯读取", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, PR = G.PerformanceRunner, ACT = G.Actions;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.fix.input";
+    const n = p.nodes.find((x) => x.id === "node.perf");
+    n.actionPolicy = { allow: true, preferredActionRate: 0.45, characters: ["colleague"], categories: ["daily"], forbiddenActionIds: ["share_memory"], maxActionsPerTurn: 1 };
+    n.auxiliary = undefined;
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(ACT.getState(s).turn, 0);
+
+    const origRoll = G.PoolEngine.roll;
+    function forceActionRoll(fn) {
+      G.PoolEngine.roll = function () { return 0; };
+      try { return fn(); } finally { G.PoolEngine.roll = origRoll; }
+    }
+
+    // 玩家明确拒绝：即使动作概率掷骰命中，planTurn 也必须因刚写入的规则信号而 PLAYER_BOUNDARY
+    const routed1 = forceActionRoll(() => SD.routePlayerInput(s, { kind: "text", text: "不要碰我" }));
+    assert.strictEqual(routed1.ok && routed1.kind, "story_performance", JSON.stringify(routed1));
+    assert.strictEqual(s.actionState.turn, 1, "接受新玩家文本输入后动作轮次递增 1");
+    const sig1 = ACT.getState(s).playerSignals.colleague;
+    assert.ok(sig1 && sig1.some((x) => x.type === "rejection" && x.strength >= 0.9 && x.source === "rule" && x.turn === 1), JSON.stringify(sig1));
+    assert.strictEqual(routed1.plan.selectedActions.length, 0, "拒绝信号存在时不得抽出动作");
+    assert.strictEqual(routed1.plan.actionAttempts.length, 1);
+    assert.strictEqual(routed1.plan.actionAttempts[0].outcome, "boundary");
+    assert.strictEqual(routed1.plan.actionAttempts[0].reason, "PLAYER_BOUNDARY");
+    assert.ok(ACT.recentRejection(s, "colleague", 1), "动作池 recentRejection 能读到刚写入的信号");
+
+    // 失败批次 + 手动重试：动作轮次不得再次递增
+    let nextFetch = { httpError: 500 };
+    let fetchCount = 0;
+    env.sandbox.fetch = async function () {
+      fetchCount += 1;
+      const x = nextFetch;
+      if (x.httpError) return { ok: false, status: x.httpError, text: async () => JSON.stringify({ error: { message: "boom" } }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: x.content }, finish_reason: "stop" }] }) };
+    };
+    let r = await PR.run(routed1.plan);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(s.actionState.turn, 1, "模型失败不改变动作轮次");
+    const whileFailed = SD.routePlayerInput(s, { kind: "text", text: "继续" });
+    assert.strictEqual(whileFailed.kind, "retry", JSON.stringify(whileFailed));
+    assert.strictEqual(s.actionState.turn, 1, "失败状态下的输入只路由 retry，不递增轮次");
+    nextFetch = { content: JSON.stringify({ schemaVersion: 1, messages: [
+      { speakerId: "narrator.system", messageType: "narration", segments: [{ type: "text", content: "空气安静下来。" }] },
+      { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸停住手。" }] }
+    ], turnStatus: "awaiting_player" }) };
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.actionState.turn, 1, "手动重试同一批次不得再次递增动作轮次");
+    assert.strictEqual(fetchCount, 2);
+
+    // 下一轮新输入“暂停一下”：递增到 2 并写 pause 规则信号
+    const routed2 = forceActionRoll(() => SD.routePlayerInput(s, { kind: "text", text: "暂停一下" }));
+    assert.strictEqual(routed2.ok && routed2.kind, "story_performance", JSON.stringify(routed2));
+    assert.strictEqual(s.actionState.turn, 2);
+    const rej2 = ACT.recentRejection(s, "colleague", 2);
+    assert.ok(rej2 && rej2.turn === 1, JSON.stringify(rej2));
+    assert.strictEqual(routed2.plan.selectedActions.length, 0);
+    assert.strictEqual(routed2.plan.actionAttempts[0].outcome, "boundary");
+    assert.strictEqual(routed2.plan.actionAttempts[0].reason, "PLAYER_BOUNDARY");
+    assert.ok(s.actionState.playerSignals.colleague.some((x) => x.type === "pause" && x.source === "rule" && x.turn === 2));
+    assert.ok(s.actionState.playerSignals.colleague.some((x) => x.type === "rejection" && x.turn === 1), "旧拒绝信号仍保留并继续生效");
+
+    // 新输入“我先走了”：递增到 3 并写 leave 规则信号
+    const routed3 = forceActionRoll(() => SD.routePlayerInput(s, { kind: "text", text: "我先走了" }));
+    assert.strictEqual(routed3.ok && routed3.kind, "story_performance", JSON.stringify(routed3));
+    assert.strictEqual(s.actionState.turn, 3);
+    const rej3 = ACT.recentRejection(s, "colleague", 3);
+    assert.ok(rej3, JSON.stringify(rej3));
+    assert.ok(s.actionState.playerSignals.colleague.some((x) => x.type === "leave" && x.source === "rule" && x.turn === 3));
+    assert.strictEqual(routed3.plan.selectedActions.length, 0);
+
+    // planTurn 仍保持纯读取：直接调用不改动作状态、不写信号、不递增轮次
+    const beforePure = JSON.stringify(s);
+    let purePlan;
+    try { G.PoolEngine.roll = function () { return 0; }; purePlan = SD.planTurn(s, { source: "player", text: "不要碰我" }); }
+    finally { G.PoolEngine.roll = origRoll; }
+    assert.strictEqual(purePlan.ok, true);
+    assert.strictEqual(JSON.stringify(s), beforePure, "planTurn 不得修改 actionState 或写入玩家信号");
+    // 场景状态不一致导致计划被拒绝：routePlayerInput 必须回滚本轮动作轮次/信号
+    s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf").scene.location = "home";
+    const beforeFail = JSON.stringify(s.actionState);
+    const failedRoute = SD.routePlayerInput(s, { kind: "text", text: "再来一次" });
+    assert.strictEqual(failedRoute.ok, false);
+    assert.strictEqual(failedRoute.code, "SCENE_STATE_MISMATCH");
+    assert.strictEqual(JSON.stringify(s.actionState), beforeFail, "计划失败必须回滚动作轮次与规则信号");
+    s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf").scene.location = "cafe";
+  });
+
+  await test("T86 阶段C修复 辅助事件历史按 packId 隔离：不同剧情包同 nodeId/visitSeq 互不影响次数限制与 allowRepeat", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, IE = G.InteractionEvents, PR = G.PerformanceRunner;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    function mkAuxPack(id) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      n.actionPolicy = { allow: false };
+      n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 1, maxPerTurn: 1, allowRepeat: false };
+      return p;
+    }
+    const pA = mkAuxPack("pack.c.fix.aux.a"), pB = mkAuxPack("pack.c.fix.aux.b");
+    for (const p of [pA, pB]) {
+      const imp = await SE.importPack(p, { replaceExisting: true });
+      assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    }
+    // 先记录 A 包已使用过一次该节点的辅助事件（recent 存剧情包 packId）
+    IE.ensureState(s).recent.push({
+      eventId: "cafe_rainy_talk", category: "daily", place: "cafe", slot: 2, day: 2,
+      status: "ended", endReason: "story_auxiliary", source: "story_auxiliary",
+      packId: pA.packId, nodeId: "node.perf", visitSeq: 1, turnCount: 1,
+      startedTurn: -100, endedTurn: -100
+    });
+    // 同包 A：次数限制生效
+    let st = SE.start(s, pA.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    let pr = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr));
+    assert.strictEqual(pr.plan.auxiliary, null);
+    assert.strictEqual(pr.plan.auxiliaryDraw.ok, false);
+    assert.strictEqual(pr.plan.auxiliaryDraw.code, "LIMIT_REACHED");
+    // 不同包 B（即使 nodeId/visitSeq 相同，且该事件 ID 在 A 已用过）：不被 A 的历史影响
+    st = SE.start(s, pB.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    pr = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr));
+    assert.ok(pr.plan.auxiliary && pr.plan.auxiliary.eventId === "cafe_rainy_talk", "不同剧情包不得被同 nodeId/visitSeq 的其他包历史限制: " + JSON.stringify(pr.plan.auxiliaryDraw));
+    assert.strictEqual(pr.plan.auxiliary.packId, pB.packId, "计划辅助事件 packId 使用当前剧情包");
+    assert.strictEqual(pr.plan.auxiliary.snapshot.packId, "builtin.interaction-events", "辅助事件来源包保存在 snapshot 中");
+    // B 成功提交后必须记录自己的历史条目，不被 A 同 nodeId/visitSeq/turnCount/eventId 的旧条目去重吞掉
+    const reply = JSON.stringify({ schemaVersion: 1, messages: [
+      { speakerId: "narrator.system", messageType: "narration", segments: [{ type: "text", content: "雨声落下。" }] },
+      { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸抬头。" }] }
+    ], turnStatus: "awaiting_player" });
+    env.sandbox.fetch = async function () {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] }) };
+    };
+    const rr = await PR.run(pr.plan);
+    assert.strictEqual(rr.ok, true, JSON.stringify(rr));
+    const auxHist = IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary" && e.eventId === "cafe_rainy_talk");
+    assert.strictEqual(auxHist.filter((e) => e.packId === pA.packId).length, 1);
+    assert.strictEqual(auxHist.filter((e) => e.packId === pB.packId).length, 1, "不同剧情包的辅助事件历史分别记账");
   });
 
   /* ---------- 汇总 ---------- */

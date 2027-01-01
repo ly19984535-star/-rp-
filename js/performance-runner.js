@@ -118,7 +118,8 @@ Game.PerformanceRunner = (function () {
     var exists = st.recent.some(function (e) {
       return e && e.source === "story_auxiliary" && e.eventId === aux.eventId &&
         e.nodeId === aux.nodeId && Number(e.visitSeq) === Number(aux.visitSeq) &&
-        Number(e.turnCount) === Number(aux.turnCount);
+        Number(e.turnCount) === Number(aux.turnCount) &&
+        (!(aux.packId || plan.packId) || str(e.packId) === str(aux.packId || plan.packId));
     });
     if (exists) return;
     var turn = (s.actionState && s.actionState.turn != null) ? Number(s.actionState.turn) : 0;
