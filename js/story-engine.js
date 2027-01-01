@@ -1364,6 +1364,31 @@ Game.StoryEngine = (function () {
     p.spokenIds = uniq(p.spokenIds.filter(function (x) { return typeof x === "string" && x; }).map(canonSpeaker));
     if (p.lastActionTurn !== null && (!Number.isInteger(p.lastActionTurn) || p.lastActionTurn < 1)) p.lastActionTurn = null;
 
+    // E0：初始开演认领标记，按 runId+nodeId+visitSeq 识别节点访问实例（语义是“已认领/发起过”，不保证成功）
+    if (p.initialStart === undefined) {
+      p.initialStart = null;
+    } else if (p.initialStart !== null) {
+      var ist = p.initialStart;
+      var istBad = !isObj(ist) || Array.isArray(ist) ||
+        typeof ist.runId !== "string" || !ist.runId ||
+        typeof ist.nodeId !== "string" || !ist.nodeId ||
+        !Number.isInteger(ist.visitSeq);
+      if (istBad) {
+        p.initialStart = null;
+        pushWarn(warnings, "PERFORMANCE_INVALID", "performance.initialStart 结构非法，已清空为 null");
+      } else if (ist.runId !== run.runId || ist.nodeId !== run.nodeId || Number(ist.visitSeq) !== Number(run.visitSeq)) {
+        p.initialStart = null;
+      } else {
+        p.initialStart = {
+          runId: ist.runId,
+          nodeId: ist.nodeId,
+          visitSeq: Number(ist.visitSeq),
+          batchId: typeof ist.batchId === "string" ? ist.batchId : "",
+          attemptedAt: (typeof ist.attemptedAt === "number" && isFinite(ist.attemptedAt)) ? ist.attemptedAt : 0
+        };
+      }
+    }
+
     if (Array.isArray(p.pending) || (p.pending !== null && p.pending !== undefined && !isObj(p.pending))) {
       p.pending = null;
       pushWarn(warnings, "PERFORMANCE_INVALID", "performance.pending 结构非法，已清空");
@@ -1617,6 +1642,7 @@ Game.StoryEngine = (function () {
       lastBatchId: null,
       spokenIds: [],
       lastActionTurn: null,
+      initialStart: null,
       pending: null,
       pendingInteraction: null,
       auxiliary: null

@@ -335,6 +335,54 @@ function installPerformanceStory(G, s, patch) {
     return pack;
   }
 
+  /* E0 测试辅助：准备干净存档、导入并启动指定 performance 剧情包 */
+  async function setupE0Perf(packId, mutatePack) {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const s = G.State.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = packId;
+    p.nodes.forEach((n) => {
+      if (n && n.type === "performance") {
+        n.actionPolicy = { allow: false };
+        delete n.auxiliary;
+        n.interactions = [];
+      }
+    });
+    if (mutatePack) mutatePack(p);
+    const imp = await G.StoryEngine.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = G.StoryEngine.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    return { env, G, s, p };
+  }
+
+  function e0PerfReply(turnStatus, text) {
+    return JSON.stringify({
+      schemaVersion: 1,
+      messages: [
+        { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: text || "演绎旁白。" }] },
+        { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "收到。" }] }
+      ],
+      turnStatus: turnStatus || "awaiting_player"
+    });
+  }
+
+  function makeE0ChainPack(pack, toC) {
+    const a = pack.nodes.find((x) => x.id === "node.perf");
+    a.nextNodeId = "perf.b";
+    const b = JSON.parse(JSON.stringify(a));
+    b.id = "perf.b";
+    b.nextNodeId = toC ? "perf.c" : "after";
+    const c = JSON.parse(JSON.stringify(a));
+    c.id = "perf.c";
+    c.nextNodeId = "after";
+    pack.nodes.push(b);
+    if (toC) pack.nodes.push(c);
+  }
+
 function makePerfBatch(batchId, messages, turnStatus, extra) {
   const out = Object.assign({
     batchId: batchId,
@@ -9706,6 +9754,419 @@ async function main() {
     assert.strictEqual(s.log.filter((r) => r.kind === "say" && r.speaker === "player").length, 1, "玩家输入只写入一条，不重复追加");
     assert.strictEqual(s.actionState.turn, 1, "成功写入保留本次动作轮次推进");
     assert.strictEqual(s.log.length, 1);
+  });
+
+  await test("T96 E0 统一初始开演入口：story_enter 认领标记、重复/并发幂等、失败取消不复演、新实例可再次开演、旧存档有进度不重演", async () => {
+    const { G, s } = await setupE0Perf("pack.e0.t96");
+    const SE = G.StoryEngine, PR = G.PerformanceRunner, Model = G.Model;
+    let calls = 0;
+    const replies = [];
+    Model.call = async function () {
+      calls += 1;
+      return { ok: true, text: replies.shift(), entry: { response: { finish_reason: "stop" } } };
+    };
+    replies.push(e0PerfReply("awaiting_player", "首次自动开演。"));
+    const r1 = await PR.ensureInitialTurn(s);
+    assert.strictEqual(r1.ok, true, JSON.stringify(r1));
+    assert.strictEqual(r1.started, true);
+    assert.strictEqual(r1.hops, 1);
+    assert.strictEqual(r1.plan.source, "story_enter");
+    assert.strictEqual(calls, 1);
+    const run = s.story.active;
+    const perf = run.performance;
+    assert.ok(perf.initialStart && typeof perf.initialStart === "object", "应写入 initialStart 认领标记");
+    assert.strictEqual(perf.initialStart.runId, run.runId);
+    assert.strictEqual(perf.initialStart.nodeId, run.nodeId);
+    assert.strictEqual(perf.initialStart.visitSeq, run.visitSeq);
+    assert.strictEqual(perf.initialStart.batchId, r1.plan.batchId);
+    assert.ok(typeof perf.initialStart.attemptedAt === "number" && perf.initialStart.attemptedAt > 0);
+    assert.strictEqual(perf.status, "awaiting_player");
+    assert.strictEqual(s.log.filter((x) => x.kind === "say" || x.kind === "narrator").length >= 2, true);
+    const logAfter = JSON.stringify(s.log);
+
+    const r2 = await PR.ensureInitialTurn(s);
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.skipped, true);
+    assert.strictEqual(r2.reason, "ALREADY_STARTED");
+    assert.strictEqual(calls, 1, "已有认领标记不得重复调用模型");
+    assert.strictEqual(JSON.stringify(s.log), logAfter, "已有认领标记不得重复写日志");
+
+    // 并发调用同一 state/节点访问实例：只有一个执行者，其余返回 IN_FLIGHT
+    const cc = await setupE0Perf("pack.e0.t96.concurrent");
+    let cCalls = 0;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    cc.G.Model.call = async function () {
+      cCalls += 1;
+      await gate;
+      return { ok: true, text: e0PerfReply("awaiting_player", "并发只开演一次。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const p1 = cc.G.PerformanceRunner.ensureInitialTurn(cc.s);
+    const p2 = cc.G.PerformanceRunner.ensureInitialTurn(cc.s);
+    const pr2 = await p2;
+    assert.strictEqual(pr2.ok, true);
+    assert.strictEqual(pr2.skipped, true);
+    assert.strictEqual(pr2.reason, "IN_FLIGHT");
+    release();
+    const pr1 = await p1;
+    assert.strictEqual(pr1.ok, true, JSON.stringify(pr1));
+    assert.strictEqual(pr1.started, true);
+    assert.strictEqual(pr1.hops, 1);
+    assert.strictEqual(cCalls, 1, "并发调用只能有一个执行者调用模型");
+
+    // 不同 state 对象/不同环境并发互不阻塞
+    const d1 = await setupE0Perf("pack.e0.t96.diff1");
+    const d2 = await setupE0Perf("pack.e0.t96.diff2");
+    let dCalls1 = 0, dCalls2 = 0;
+    let releaseD;
+    const gateD = new Promise((resolve) => { releaseD = resolve; });
+    d1.G.Model.call = async function () { dCalls1 += 1; await gateD; return { ok: true, text: e0PerfReply("awaiting_player"), entry: { response: { finish_reason: "stop" } } }; };
+    d2.G.Model.call = async function () { dCalls2 += 1; await gateD; return { ok: true, text: e0PerfReply("awaiting_player"), entry: { response: { finish_reason: "stop" } } }; };
+    const q1 = d1.G.PerformanceRunner.ensureInitialTurn(d1.s);
+    const q2 = d2.G.PerformanceRunner.ensureInitialTurn(d2.s);
+    releaseD();
+    const both = await Promise.all([q1, q2]);
+    assert.strictEqual(both[0].ok && both[0].started, true, "state1 不应被 state2 阻塞");
+    assert.strictEqual(both[1].ok && both[1].started, true, "state2 不应被 state1 阻塞");
+    assert.strictEqual(dCalls1, 1);
+    assert.strictEqual(dCalls2, 1);
+
+    // 初始批次失败后取消：认领标记保留，不会再次自动开演
+    const fc = await setupE0Perf("pack.e0.t96.failcancel");
+    let fcCalls = 0;
+    let fcMode = "fail";
+    fc.G.Model.call = async function () {
+      fcCalls += 1;
+      if (fcMode === "fail") return { ok: false, code: "MODEL_TIMEOUT", error: "模拟超时" };
+      return { ok: true, text: e0PerfReply("awaiting_player", "新实例开演。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const fr = await fc.G.PerformanceRunner.ensureInitialTurn(fc.s);
+    assert.strictEqual(fr.ok, false);
+    assert.strictEqual(fr.code, "MODEL_TIMEOUT");
+    assert.strictEqual(fcCalls, 1);
+    const fPerf = fc.s.story.active.performance;
+    assert.ok(fPerf.initialStart && fPerf.initialStart.batchId === fPerf.pending.batchId);
+    const fMarker = JSON.stringify(fPerf.initialStart);
+    const cancelRes = await fc.G.PerformanceRunner.cancel(fc.s);
+    assert.strictEqual(cancelRes.ok, true, JSON.stringify(cancelRes));
+    assert.strictEqual(fPerf.pending, null);
+    assert.strictEqual(JSON.stringify(fPerf.initialStart), fMarker, "取消后 initialStart 必须保留");
+    const fr2 = await fc.G.PerformanceRunner.ensureInitialTurn(fc.s);
+    assert.strictEqual(fr2.skipped, true);
+    assert.strictEqual(fr2.reason, "ALREADY_STARTED");
+    assert.strictEqual(fcCalls, 1, "取消失败初始批次后不得再次自动开演");
+
+    // 新的剧情 run / 新的节点访问实例可再次开演
+    const st2 = fc.G.StoryEngine.start(fc.s, "pack.e0.t96.failcancel", { force: true });
+    assert.strictEqual(st2.ok, true, JSON.stringify(st2));
+    assert.strictEqual(fc.s.story.active.performance.initialStart, null);
+    fcMode = "ok";
+    const fr3 = await fc.G.PerformanceRunner.ensureInitialTurn(fc.s);
+    assert.strictEqual(fr3.ok, true, JSON.stringify(fr3));
+    assert.strictEqual(fr3.started, true);
+    assert.strictEqual(fcCalls, 2);
+    assert.ok(fc.s.story.active.performance.initialStart, "新访问实例应写入新的 initialStart");
+
+    // 旧存档没有 initialStart：已有任意进度/pending/pendingInteraction 一律不重演
+    const old = await setupE0Perf("pack.e0.t96.old");
+    let oldCalls = 0;
+    old.G.Model.call = async function () {
+      oldCalls += 1;
+      return { ok: true, text: e0PerfReply("awaiting_player"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const op = old.s.story.active.performance;
+    delete op.initialStart;
+    op.status = "ready"; op.turnCount = 0; op.spokenIds = []; op.pending = null; op.pendingInteraction = null;
+    op.lastBatchId = "batch.old";
+    let or = await old.G.PerformanceRunner.ensureInitialTurn(old.s);
+    assert.strictEqual(or.skipped, true);
+    assert.strictEqual(or.reason, "NOT_ELIGIBLE");
+    assert.strictEqual(oldCalls, 0);
+    op.lastBatchId = null; op.spokenIds = ["colleague"];
+    or = await old.G.PerformanceRunner.ensureInitialTurn(old.s);
+    assert.strictEqual(or.reason, "NOT_ELIGIBLE");
+    op.spokenIds = []; op.pending = { status: "failed", batchId: "old" };
+    or = await old.G.PerformanceRunner.ensureInitialTurn(old.s);
+    assert.strictEqual(or.reason, "NOT_ELIGIBLE");
+    op.pending = null; op.pendingInteraction = { interactionId: "choose_tea", resolved: false };
+    or = await old.G.PerformanceRunner.ensureInitialTurn(old.s);
+    assert.strictEqual(or.reason, "NOT_ELIGIBLE");
+    op.pendingInteraction = null; op.turnCount = 1; op.status = "awaiting_player";
+    or = await old.G.PerformanceRunner.ensureInitialTurn(old.s);
+    assert.strictEqual(or.reason, "NOT_ELIGIBLE");
+    assert.strictEqual(oldCalls, 0, "旧存档有进度/挂起时绝不能自动调用模型");
+  });
+
+  await test("T97 E0 连续 performance 自动衔接：严格依赖真实提交与节点转移，maxHops 含首节点且不额外执行下一节点", async () => {
+    // A → B：A 完成转移后自动开演 B，B 等待玩家后停止
+    const ab = await setupE0Perf("pack.e0.t97.ab", (p) => makeE0ChainPack(p, false));
+    let abCalls = 0;
+    const abReplies = [e0PerfReply("completed", "A 完成。"), e0PerfReply("awaiting_player", "B 开场。")];
+    ab.G.Model.call = async function () {
+      abCalls += 1;
+      return { ok: true, text: abReplies.shift(), entry: { response: { finish_reason: "stop" } } };
+    };
+    const abRes = await ab.G.PerformanceRunner.ensureInitialTurn(ab.s);
+    assert.strictEqual(abRes.ok, true, JSON.stringify(abRes));
+    assert.strictEqual(abRes.started, true);
+    assert.strictEqual(abRes.hops, 2);
+    assert.strictEqual(abCalls, 2, "A → B 只应调用两次模型");
+    assert.strictEqual(ab.s.story.active.nodeId, "perf.b");
+    const abPerf = ab.s.story.active.performance;
+    assert.strictEqual(abPerf.nodeId, "perf.b");
+    assert.ok(abPerf.initialStart && abPerf.initialStart.nodeId === "perf.b");
+    assert.strictEqual(abPerf.initialStart.runId, ab.s.story.active.runId);
+    assert.strictEqual(abPerf.initialStart.visitSeq, ab.s.story.active.visitSeq);
+    assert.ok(String(abPerf.initialStart.batchId).indexOf(":perf.b:") >= 0, "B 的 initialStart 应绑定 B 自己的批次");
+    assert.strictEqual(abPerf.status, "awaiting_player");
+
+    // transitioned === false：本轮未转移就不继续下一跳
+    const nt = await setupE0Perf("pack.e0.t97.notrans", (p) => makeE0ChainPack(p, false));
+    let ntCalls = 0;
+    nt.G.Model.call = async function () {
+      ntCalls += 1;
+      return { ok: true, text: e0PerfReply("awaiting_player", "停留当前节点。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const ntRes = await nt.G.PerformanceRunner.ensureInitialTurn(nt.s);
+    assert.strictEqual(ntRes.ok, true, JSON.stringify(ntRes));
+    assert.strictEqual(ntRes.hops, 1);
+    assert.strictEqual(ntCalls, 1);
+    assert.strictEqual(nt.s.story.active.nodeId, "node.perf");
+
+    // 进入旧式 text 节点：不衔接
+    const leg = await setupE0Perf("pack.e0.t97.legacy", (p) => {
+      p.nodes.find((x) => x.id === "node.perf").nextNodeId = "after";
+    });
+    let legCalls = 0;
+    leg.G.Model.call = async function () {
+      legCalls += 1;
+      return { ok: true, text: e0PerfReply("completed", "进入文字节点。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const legRes = await leg.G.PerformanceRunner.ensureInitialTurn(leg.s);
+    assert.strictEqual(legRes.ok, true, JSON.stringify(legRes));
+    assert.strictEqual(legRes.hops, 1);
+    assert.strictEqual(legCalls, 1, "进入文字/结束节点后不得继续调用模型");
+
+    // saved === false（提交后保存失败）：保留 initialStart 但停止自动衔接
+    const sf = await setupE0Perf("pack.e0.t97.savefail", (p) => makeE0ChainPack(p, false));
+    let sfCalls = 0;
+    sf.G.Model.call = async function () {
+      sfCalls += 1;
+      return { ok: true, text: e0PerfReply("completed", "A 完成但提交后保存失败。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    let sfFlush = 0;
+    const origFlush = sf.G.State.flush;
+    const origSaveError = sf.G.State.saveError;
+    sf.G.State.flush = async function () { sfFlush += 1; return sfFlush < 2; };
+    sf.G.State.saveError = function () { return "模拟提交后保存失败"; };
+    let sfRes;
+    try {
+      sfRes = await sf.G.PerformanceRunner.ensureInitialTurn(sf.s);
+    } finally {
+      sf.G.State.flush = origFlush;
+      sf.G.State.saveError = origSaveError;
+    }
+    assert.strictEqual(sfRes.ok, true, JSON.stringify(sfRes));
+    assert.strictEqual(sfRes.hops, 1);
+    assert.strictEqual(sfRes.runRes.saved, false);
+    assert.strictEqual(sfCalls, 1, "saved=false 时不得自动开演下一节点");
+    assert.strictEqual(sf.s.story.active.nodeId, "perf.b");
+    assert.strictEqual(sf.s.story.active.performance.initialStart, null, "B 未被自动开演，应保持未认领");
+    assert.strictEqual(sf.s.story.active.performance.status, "ready");
+
+    // 未真正 committed：事务失败回滚后不衔接
+    const nc = await setupE0Perf("pack.e0.t97.notcommitted", (p) => makeE0ChainPack(p, false));
+    let ncCalls = 0;
+    nc.G.Model.call = async function () {
+      ncCalls += 1;
+      return { ok: true, text: e0PerfReply("completed", "模拟事务失败。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const origApply = nc.G.StoryEngine.applyPerformanceTurn;
+    nc.G.StoryEngine.applyPerformanceTurn = function () { return { ok: false, code: "SIM_TX_FAIL", message: "模拟提交失败" }; };
+    let ncRes;
+    try {
+      ncRes = await nc.G.PerformanceRunner.ensureInitialTurn(nc.s);
+    } finally {
+      nc.G.StoryEngine.applyPerformanceTurn = origApply;
+    }
+    assert.strictEqual(ncRes.ok, false);
+    assert.strictEqual(ncRes.code, "SIM_TX_FAIL");
+    assert.strictEqual(ncCalls, 1, "未 committed 时不得继续下一跳");
+    assert.strictEqual(nc.s.story.active.nodeId, "node.perf");
+
+    // maxHops=2（含首节点）：A → B → C 精确调用两次，C 保持 ready / initialStart=null / 无 pending，返回 HOP_LIMIT
+    const lim = await setupE0Perf("pack.e0.t97.hoplimit", (p) => makeE0ChainPack(p, true));
+    let limCalls = 0;
+    const limReplies = [
+      e0PerfReply("completed", "A 完成。"),
+      e0PerfReply("completed", "B 完成。"),
+      e0PerfReply("awaiting_player", "C 若被错误调用则出现。")
+    ];
+    lim.G.Model.call = async function () {
+      limCalls += 1;
+      return { ok: true, text: limReplies.shift(), entry: { response: { finish_reason: "stop" } } };
+    };
+    const limRes = await lim.G.PerformanceRunner.ensureInitialTurn(lim.s, { maxHops: 2 });
+    assert.strictEqual(limRes.ok, true, JSON.stringify(limRes));
+    assert.strictEqual(limRes.hops, 2);
+    assert.strictEqual(limRes.skipped, true);
+    assert.strictEqual(limRes.reason, "HOP_LIMIT");
+    assert.strictEqual(limCalls, 2, "maxHops=2 含首节点，A→B→C 只调用 A、B 两次模型");
+    const limRun = lim.s.story.active;
+    assert.strictEqual(limRun.nodeId, "perf.c");
+    const limPerf = limRun.performance;
+    assert.strictEqual(limPerf.status, "ready");
+    assert.strictEqual(limPerf.turnCount, 0);
+    assert.strictEqual(limPerf.initialStart, null);
+    assert.strictEqual(limPerf.pending, null);
+    assert.strictEqual(limPerf.pendingInteraction, null);
+    assert.strictEqual(limRun.performance.status === "requesting", false, "C 不应留下 requesting 状态");
+
+    // 上限释放后再次调用：C 可以正常自动开演一次
+    const limRes2 = await lim.G.PerformanceRunner.ensureInitialTurn(lim.s);
+    assert.strictEqual(limRes2.ok, true, JSON.stringify(limRes2));
+    assert.strictEqual(limRes2.started, true);
+    assert.strictEqual(limRes2.hops, 1);
+    assert.strictEqual(limCalls, 3);
+    assert.ok(lim.s.story.active.performance.initialStart && lim.s.story.active.performance.initialStart.nodeId === "perf.c");
+  });
+
+  await test("T98 E0 initialStart 原子性与存档兼容：降级字段/非法/陈旧清理、preSave 精确回滚、模型/提交失败保留、requesting 刷新恢复不调模型", async () => {
+    const { G, s } = await setupE0Perf("pack.e0.t98");
+    const SE = G.StoryEngine, PR = G.PerformanceRunner, S = G.State;
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(s.story.active.performance, "initialStart"), true);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+
+    // 旧存档缺失字段：规范化为 null，不产生 PERFORMANCE_INVALID
+    delete s.story.active.performance.initialStart;
+    SE.normalizeState(s);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+    assert.ok(!Array.isArray(s.story.warnings) || !s.story.warnings.some((w) => w && w.code === "PERFORMANCE_INVALID" && String(w.message || "").indexOf("initialStart") >= 0), "缺失字段不应报非法警告");
+
+    // 非法结构：清 null 并产生 PERFORMANCE_INVALID warning
+    s.story.active.performance.initialStart = "bad-marker";
+    SE.normalizeState(s);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+    assert.ok(Array.isArray(s.story.warnings) && s.story.warnings.some((w) => w && w.code === "PERFORMANCE_INVALID" && String(w.message || "").indexOf("initialStart") >= 0), "非法结构应产生 PERFORMANCE_INVALID warning");
+
+    // 陈旧标记（runId/nodeId/visitSeq 不匹配）：清 null
+    s.story.active.performance.initialStart = { runId: "run.other", nodeId: s.story.active.nodeId, visitSeq: s.story.active.visitSeq, batchId: "batch.old", attemptedAt: 1 };
+    SE.normalizeState(s);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+    s.story.active.performance.initialStart = { runId: s.story.active.runId, nodeId: "node.other", visitSeq: s.story.active.visitSeq, batchId: "batch.old", attemptedAt: 1 };
+    SE.normalizeState(s);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+    s.story.active.performance.initialStart = { runId: s.story.active.runId, nodeId: s.story.active.nodeId, visitSeq: Number(s.story.active.visitSeq) + 99, batchId: "batch.old", attemptedAt: 1 };
+    SE.normalizeState(s);
+    assert.strictEqual(s.story.active.performance.initialStart, null);
+
+    // preSave 失败：initialStart 精确回滚为 null，不调用模型，SAVE_FAILED 语义保持
+    const pf = await setupE0Perf("pack.e0.t98.presavefail");
+    let pfCalls = 0;
+    pf.G.Model.call = async function () { pfCalls += 1; return { ok: true, text: e0PerfReply("awaiting_player"), entry: { response: { finish_reason: "stop" } } }; };
+    const origFlush = pf.G.State.flush;
+    const origSaveError = pf.G.State.saveError;
+    pf.G.State.flush = async function () { return false; };
+    pf.G.State.saveError = function () { return "模拟磁盘写失败"; };
+    let pfRes;
+    try {
+      pfRes = await pf.G.PerformanceRunner.ensureInitialTurn(pf.s);
+    } finally {
+      pf.G.State.flush = origFlush;
+      pf.G.State.saveError = origSaveError;
+    }
+    assert.strictEqual(pfRes.ok, false);
+    assert.strictEqual(pfRes.code, "SAVE_FAILED");
+    assert.strictEqual(pfCalls, 0, "preSave 失败绝不能调用模型");
+    const pfPerf = pf.s.story.active.performance;
+    assert.strictEqual(pfPerf.initialStart, null, "preSave 失败必须精确回滚 initialStart");
+    assert.strictEqual(pfPerf.pending.status, "failed");
+    assert.strictEqual(pfPerf.pending.error.code, "SAVE_FAILED");
+    assert.strictEqual(pfPerf.status, "failed");
+
+    // preSave 成功但模型失败：initialStart 保留，刷新规范化/恢复不调用模型，failed pending 阻止自动开演
+    const mf = await setupE0Perf("pack.e0.t98.modelfail");
+    let mfCalls = 0;
+    mf.G.Model.call = async function () {
+      mfCalls += 1;
+      return { ok: false, code: "MODEL_TIMEOUT", error: "模拟模型超时" };
+    };
+    const mfRes = await mf.G.PerformanceRunner.ensureInitialTurn(mf.s);
+    assert.strictEqual(mfRes.ok, false);
+    assert.strictEqual(mfRes.code, "MODEL_TIMEOUT");
+    assert.strictEqual(mfCalls, 1);
+    const mfPerf = mf.s.story.active.performance;
+    assert.ok(mfPerf.initialStart && typeof mfPerf.initialStart === "object");
+    assert.strictEqual(mfPerf.initialStart.runId, mf.s.story.active.runId);
+    assert.strictEqual(mfPerf.initialStart.nodeId, mf.s.story.active.nodeId);
+    assert.strictEqual(mfPerf.initialStart.visitSeq, mf.s.story.active.visitSeq);
+    assert.strictEqual(mfPerf.initialStart.batchId, mfPerf.pending.batchId);
+    assert.strictEqual(mfPerf.pending.status, "failed");
+    const mfMark = JSON.stringify(mfPerf.initialStart);
+    const mfNorm = mf.G.StoryEngine.normalizeState(mf.s);
+    assert.ok(mfNorm && mfNorm.active);
+    assert.strictEqual(JSON.stringify(mf.s.story.active.performance.initialStart), mfMark, "规范化应保留匹配当前访问实例的标记");
+    const mfRec = mf.G.PerformanceRunner.recover(mf.s);
+    assert.strictEqual(mfRec.ok, true);
+    assert.strictEqual(mfRec.needsRetry, true);
+    assert.strictEqual(mfRec.autoRetried, false);
+    assert.strictEqual(mfCalls, 1, "recover 不得调用模型");
+    const mfSkip = await mf.G.PerformanceRunner.ensureInitialTurn(mf.s);
+    assert.strictEqual(mfSkip.skipped, true);
+    assert.strictEqual(mfCalls, 1, "failed pending/已认领标记必须阻止自动开演");
+
+    // 提交事务失败：按事务快照回滚，initialStart 必须保留
+    const tx = await setupE0Perf("pack.e0.t98.txfail");
+    let txCalls = 0;
+    tx.G.Model.call = async function () {
+      txCalls += 1;
+      return { ok: true, text: e0PerfReply("awaiting_player", "事务失败回滚。"), entry: { response: { finish_reason: "stop" } } };
+    };
+    const origApply = tx.G.StoryEngine.applyPerformanceTurn;
+    tx.G.StoryEngine.applyPerformanceTurn = function () { return { ok: false, code: "SIM_TX_FAIL", message: "模拟提交失败" }; };
+    let txRes;
+    try {
+      txRes = await tx.G.PerformanceRunner.ensureInitialTurn(tx.s);
+    } finally {
+      tx.G.StoryEngine.applyPerformanceTurn = origApply;
+    }
+    assert.strictEqual(txRes.ok, false);
+    assert.strictEqual(txCalls, 1);
+    const txPerf = tx.s.story.active.performance;
+    assert.ok(txPerf.initialStart && typeof txPerf.initialStart === "object", "提交事务失败回滚后 initialStart 必须保留");
+    assert.strictEqual(txPerf.initialStart.batchId, txPerf.pending.batchId);
+    assert.strictEqual(txPerf.pending.status, "failed");
+    assert.strictEqual(txPerf.pending.error.code, "SIM_TX_FAIL");
+    assert.strictEqual(tx.s.log.length, 0, "事务失败必须回滚已写入的演绎日志");
+    const txSkip = await tx.G.PerformanceRunner.ensureInitialTurn(tx.s);
+    assert.strictEqual(txSkip.skipped, true);
+    assert.strictEqual(txCalls, 1, "回滚后保留标记，刷新/再次调用不得重复开演");
+
+    // requesting 刷新恢复：转 failed INTERRUPTED_BY_RELOAD，保留 initialStart，不调用模型
+    const rl = await setupE0Perf("pack.e0.t98.reload");
+    let rlCalls = 0;
+    rl.G.Model.call = async function () { rlCalls += 1; return { ok: true, text: e0PerfReply("awaiting_player"), entry: { response: { finish_reason: "stop" } } }; };
+    const rlRun = rl.s.story.active;
+    rlRun.performance.initialStart = { runId: rlRun.runId, nodeId: rlRun.nodeId, visitSeq: rlRun.visitSeq, batchId: "batch.e0.reload", attemptedAt: 123 };
+    rlRun.performance.pending = {
+      batchId: "batch.e0.reload", source: "story_enter", turnCount: 0, status: "requesting",
+      playerInput: null, actionAttempts: [], selectedActions: [], auxiliary: null, auxiliaryDraw: null,
+      createdAt: 123, updatedAt: 123, error: null
+    };
+    rlRun.performance.status = "requesting";
+    const rlRec = rl.G.PerformanceRunner.recover(rl.s);
+    assert.strictEqual(rlRec.ok, true);
+    assert.strictEqual(rlRec.needsRetry, true);
+    assert.strictEqual(rlRec.autoRetried, false);
+    assert.strictEqual(rlCalls, 0, "刷新恢复不得调用模型");
+    const rlPerf = rl.s.story.active.performance;
+    assert.strictEqual(rlPerf.status, "failed");
+    assert.strictEqual(rlPerf.pending.status, "failed");
+    assert.strictEqual(rlPerf.pending.error.code, "INTERRUPTED_BY_RELOAD");
+    assert.ok(rlPerf.initialStart && rlPerf.initialStart.batchId === "batch.e0.reload", "刷新恢复必须保留 initialStart");
+    const rlSkip = await rl.G.PerformanceRunner.ensureInitialTurn(rl.s);
+    assert.strictEqual(rlSkip.skipped, true);
+    assert.strictEqual(rlCalls, 0, "requesting 恢复后的 failed pending 不得自动开演");
   });
 
   /* ---------- 汇总 ---------- */

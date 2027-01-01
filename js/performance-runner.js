@@ -173,6 +173,26 @@ Game.PerformanceRunner = (function () {
     var reuse = !!(plan.reusePending === true && prevPending && prevPending.batchId === batchId);
     if (!reuse && prevPending) return fail("BUSY_CURRENT_TURN", "存在未清理的上一批次 pending，请先取消或重试", { pending: clone(prevPending) });
 
+    // E0：首次 story_enter 开演认领标记。与 pending(requesting) 同一次 preSave 持久化；
+    // preSave 失败则精确恢复原标记，避免留下“已认领但从未成功发起请求”的标记。
+    var initialStartTouched = false;
+    var prevHadInitialStart = Object.prototype.hasOwnProperty.call(perf, "initialStart");
+    var prevInitialStart = perf.initialStart == null ? null : clone(perf.initialStart);
+    if (plan.source === "story_enter") {
+      var curMark = isObj(perf.initialStart) ? perf.initialStart : null;
+      var markMatches = !!(curMark && curMark.runId === runObj.runId && curMark.nodeId === runObj.nodeId && Number(curMark.visitSeq) === Number(runObj.visitSeq));
+      if (!markMatches) {
+        perf.initialStart = {
+          runId: runObj.runId,
+          nodeId: runObj.nodeId,
+          visitSeq: runObj.visitSeq,
+          batchId: batchId,
+          attemptedAt: now()
+        };
+        initialStartTouched = true;
+      }
+    }
+
     var pending = reuse ? clone(prevPending) : {
       batchId: batchId,
       createdAt: now(),
@@ -201,6 +221,14 @@ Game.PerformanceRunner = (function () {
     perf.status = "requesting";
     var preSave = await persist(s);
     if (!preSave.ok) {
+      if (initialStartTouched) {
+        var rollbackRun = activeRun(s);
+        var rollbackPerf = perfOf(rollbackRun);
+        if (rollbackPerf) {
+          if (prevHadInitialStart) rollbackPerf.initialStart = prevInitialStart;
+          else delete rollbackPerf.initialStart;
+        }
+      }
       var curRun = activeRun(s);
       setPendingFailed(s, curRun, batchId, "SAVE_FAILED", "发送前保存存档失败，未请求模型：" + preSave.error, null, true);
       await bestEffortSave(s);
@@ -357,6 +385,141 @@ Game.PerformanceRunner = (function () {
     };
   }
 
+  /* E0：统一、持久化、幂等的初始开演入口。所有 UI/启动路径只能通过这里触发 story_enter。
+   * 锁按 state 对象身份 + runId + nodeId + visitSeq 隔离不同存档与节点访问实例。 */
+  var initialStartLocks = [];
+
+  function findNodeInRun(run, nodeId) {
+    if (!run || !isObj(run.packSnapshot) || !Array.isArray(run.packSnapshot.nodes)) return null;
+    for (var i = 0; i < run.packSnapshot.nodes.length; i++) {
+      var n = run.packSnapshot.nodes[i];
+      if (n && n.id === nodeId) return n;
+    }
+    return null;
+  }
+
+  function initialStartMatchesVisit(run, perf) {
+    var m = perf && isObj(perf.initialStart) ? perf.initialStart : null;
+    return !!(m && m.runId === run.runId && m.nodeId === run.nodeId && Number(m.visitSeq) === Number(run.visitSeq));
+  }
+
+  function initialEligibility(s, run, perf) {
+    if (!run || run.status !== "running") return { ok: false, reason: "NOT_ELIGIBLE" };
+    var node = findNodeInRun(run, run.nodeId);
+    if (!node || node.type !== "performance") return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (!perf || perf.nodeId !== run.nodeId || Number(perf.visitSeq) !== Number(run.visitSeq)) return { ok: false, reason: "NOT_ELIGIBLE" };
+    var hasMark = perf.initialStart !== null && perf.initialStart !== undefined;
+    if (hasMark) {
+      if (initialStartMatchesVisit(run, perf)) return { ok: false, reason: "ALREADY_STARTED" };
+      return { ok: false, reason: "NOT_ELIGIBLE" }; // 陈旧标记等待 normalize 清理，不自动开演
+    }
+    if (perf.status !== "ready") return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (Number(perf.turnCount) !== 0) return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (perf.pending !== null && perf.pending !== undefined) return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (perf.pendingInteraction !== null && perf.pendingInteraction !== undefined) return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (perf.closing === true) return { ok: false, reason: "NOT_ELIGIBLE" };
+    // 旧存档兜底：没有 initialStart 字段时，已有任何进度都不重新自动开演
+    if (perf.lastBatchId !== null && perf.lastBatchId !== undefined && perf.lastBatchId !== "") return { ok: false, reason: "NOT_ELIGIBLE" };
+    if (Array.isArray(perf.spokenIds) && perf.spokenIds.length > 0) return { ok: false, reason: "NOT_ELIGIBLE" };
+    return { ok: true };
+  }
+
+  function initialLockIndex(s, run) {
+    for (var i = 0; i < initialStartLocks.length; i++) {
+      var e = initialStartLocks[i];
+      if (e.state === s && e.runId === run.runId && e.nodeId === run.nodeId && Number(e.visitSeq) === Number(run.visitSeq)) return i;
+    }
+    return -1;
+  }
+
+  async function ensureInitialTurn(s, opts) {
+    opts = opts || {};
+    s = s || (Game.State && Game.State.get ? Game.State.get() : null);
+    if (!s) return fail("NO_STATE", "没有可用的存档");
+    var maxHops = (Number.isInteger(opts.maxHops) && opts.maxHops > 0) ? Math.min(opts.maxHops, 10) : 3;
+    var lockEntry = null;
+    var hops = 0;
+    var lastPlan = null;
+    var lastRunRes = null;
+    try {
+      while (true) {
+        var curRun = activeRun(s);
+        var curPerf = perfOf(curRun);
+        if (curRun) {
+          if (!lockEntry) {
+            if (initialLockIndex(s, curRun) >= 0) return { ok: true, skipped: true, reason: "IN_FLIGHT", hops: 0 };
+          } else {
+            var otherLock = initialLockIndex(s, curRun);
+            if (otherLock >= 0 && initialStartLocks[otherLock] !== lockEntry) {
+              return { ok: true, started: hops > 0, skipped: true, reason: "IN_FLIGHT", hops: hops };
+            }
+            lockEntry.runId = curRun.runId;
+            lockEntry.nodeId = curRun.nodeId;
+            lockEntry.visitSeq = Number(curRun.visitSeq);
+          }
+        }
+        var elig = initialEligibility(s, curRun, curPerf);
+        if (!elig.ok) {
+          if (hops === 0) return { ok: true, skipped: true, reason: elig.reason, hops: 0 };
+          return { ok: true, started: true, hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        if (hops >= maxHops) {
+          return { ok: true, started: hops > 0, skipped: true, reason: "HOP_LIMIT", hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        if (!lockEntry) {
+          lockEntry = { state: s, runId: curRun.runId, nodeId: curRun.nodeId, visitSeq: Number(curRun.visitSeq) };
+          initialStartLocks.push(lockEntry);
+        }
+        var planned = Game.StoryDirector.planTurn(s, { source: "story_enter" });
+        if (!planned || !planned.ok) {
+          var planErr = planned || fail("PLAN_FAILED", "无法规划初始开演");
+          if (hops === 0) return planErr;
+          var withPlanErr = clone(planErr);
+          withPlanErr.hops = hops;
+          withPlanErr.lastResult = lastRunRes;
+          return withPlanErr;
+        }
+        if (planned.kind !== "story_performance" || !planned.plan) {
+          var wrong = fail("WRONG_NODE_TYPE", "当前节点不能通过 PerformanceRunner 执行初始开演");
+          if (hops > 0) { wrong.hops = hops; wrong.lastResult = lastRunRes; }
+          return wrong;
+        }
+        var prevVisit = { nodeId: curRun.nodeId, visitSeq: Number(curRun.visitSeq) };
+        var rr = await run(planned.plan, opts);
+        hops += 1;
+        lastPlan = planned.plan;
+        lastRunRes = rr;
+        if (!rr || !rr.ok) {
+          if (rr && isObj(rr)) { rr.hops = hops; rr.plan = lastPlan; }
+          return rr || fail("RUN_FAILED", "初始开演执行失败");
+        }
+        var canChain = rr.committed === true && rr.saved !== false && !rr.saveFailed &&
+          rr.result && rr.result.ok === true && rr.result.transitioned === true;
+        if (!canChain) {
+          return { ok: true, started: true, hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        var nextRun = activeRun(s);
+        var nextPerf = perfOf(nextRun);
+        if (!nextRun || nextRun.status !== "running" || !nextPerf) {
+          return { ok: true, started: true, hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        if (nextRun.nodeId === prevVisit.nodeId && Number(nextRun.visitSeq) === prevVisit.visitSeq) {
+          return { ok: true, started: true, hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        var nextNode = findNodeInRun(nextRun, nextRun.nodeId);
+        if (!nextNode || nextNode.type !== "performance") {
+          return { ok: true, started: true, hops: hops, plan: lastPlan, runRes: lastRunRes };
+        }
+        // 下一轮循环会再次检查新节点全部资格；若达到 maxHops，会在开演前返回 HOP_LIMIT
+      }
+    } finally {
+      if (lockEntry) {
+        var li = initialStartLocks.indexOf(lockEntry);
+        if (li >= 0) initialStartLocks.splice(li, 1);
+      }
+    }
+  }
+
   /* 手动重试：只能重试 pending.status="failed" 的同一 batchId，不重新掷动作/辅助事件，不新建批次 */
   async function retry(s, opts) {
     opts = opts || {};
@@ -429,6 +592,7 @@ Game.PerformanceRunner = (function () {
 
   return {
     run: run,
+    ensureInitialTurn: ensureInitialTurn,
     retry: retry,
     cancel: cancel,
     retrySave: retrySave,
