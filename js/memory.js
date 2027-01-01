@@ -49,6 +49,209 @@ Game.Memory = (function () {
     return rec;
   }
 
+  function isObjM(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function trimM(v) { return typeof v === "string" ? v.trim() : ""; }
+  function cloneM(v) {
+    if (v === undefined) return undefined;
+    return JSON.parse(JSON.stringify(v));
+  }
+  function narratorIdM() {
+    return (Game.Narrator && Game.Narrator.id) || "narrator.system";
+  }
+  function isNarratorM(id) {
+    var v = trimM(id);
+    if (Game.Narrator && Game.Narrator.isNarrator) return Game.Narrator.isNarrator(v);
+    return v === "narrator" || v === "narrator.system";
+  }
+  function canonSpeakerM(id) {
+    var v = trimM(id);
+    return isNarratorM(v) ? narratorIdM() : v;
+  }
+  function normalizeWitnesses(list) {
+    var out = [];
+    (Array.isArray(list) ? list : []).forEach(function (id) {
+      if (typeof id !== "string" || !id.trim()) return;
+      var cid = canonSpeakerM(id);
+      if (!cid || cid === "player" || isNarratorM(cid)) return;
+      if (out.indexOf(cid) < 0) out.push(cid);
+    });
+    return out;
+  }
+  function batchWitnesses(s, plan, msg) {
+    if (isObjM(msg) && Array.isArray(msg.witnesses)) return normalizeWitnesses(msg.witnesses);
+    if (Array.isArray(plan.witnesses)) return normalizeWitnesses(plan.witnesses);
+    var ctx = isObjM(plan.context) ? plan.context : null;
+    if (ctx && isObjM(ctx.cast) && Array.isArray(ctx.cast.participantIds)) return normalizeWitnesses(ctx.cast.participantIds);
+    var node = isObjM(plan.node) ? plan.node : null;
+    if (!node && s && s.story && isObjM(s.story.active) && isObjM(s.story.active.packSnapshot)) {
+      var run = s.story.active;
+      var rn = (run.packSnapshot.nodes || []).filter(function (n) { return isObjM(n) && n.id === run.nodeId; })[0];
+      if (rn && isObjM(rn.scene) && Array.isArray(rn.scene.participants)) node = rn;
+    }
+    if (node && isObjM(node.scene) && Array.isArray(node.scene.participants)) {
+      return normalizeWitnesses(node.scene.participants);
+    }
+    if (Game.State && typeof Game.State.presentIds === "function") return normalizeWitnesses(Game.State.presentIds());
+    return [];
+  }
+  function batchOrigin(plan, msg) {
+    if (isObjM(msg) && isObjM(msg.origin)) return cloneM(msg.origin);
+    if (isObjM(plan.origin)) return cloneM(plan.origin);
+    var g = isObjM(plan.guard) ? plan.guard : null;
+    if (g) {
+      var o = { type: "story", runId: g.runId, packId: g.packId, nodeId: g.nodeId, visitSeq: g.visitSeq };
+      if (o.runId || o.nodeId) return o;
+    }
+    var ctx = isObjM(plan.context) ? plan.context : null;
+    if (ctx && isObjM(ctx.story) && (ctx.story.runId || ctx.story.nodeId)) {
+      return {
+        type: "story",
+        runId: ctx.story.runId,
+        packId: ctx.story.packId,
+        nodeId: ctx.story.nodeId,
+        visitSeq: ctx.story.visitSeq
+      };
+    }
+    return null;
+  }
+
+  /* Memory.appendBatch —— 演绎批次/旧卡片写入 state.log 的唯一入口。
+   * 入参：normalizedBatch { batchId?, messages:[{speakerId,messageType,segments,...}], ... } 或单条卡片记录
+   *       plan { batchId?, guard?, context?, origin?, witnesses?, messageId?, kind?, presentation?, cardRef? }
+   * 返回：{ok:true, batchId, records, count, duplicate} 或结构化 {ok:false, code, message}
+   * 同一 batchId 已写入时幂等返回已存在记录，不重复追加；整批先校验后写入，失败不产生半批。 */
+  function appendBatch(s, normalizedBatch, plan) {
+    if (!isObjM(s)) return { ok: false, code: "NO_STATE", message: "没有可写入的存档" };
+    var nb = isObjM(normalizedBatch) ? normalizedBatch : {};
+    plan = isObjM(plan) ? plan : {};
+    var rawMessages = null;
+    if (Array.isArray(nb.messages)) rawMessages = nb.messages;
+    else if (Array.isArray(plan.messages)) rawMessages = plan.messages;
+    else if (Array.isArray(nb.segments) || typeof nb.text === "string" || nb.kind === "card" || nb.messageId || nb.speakerId) rawMessages = [nb];
+    if (!rawMessages || !rawMessages.length) return { ok: false, code: "EMPTY_BATCH", message: "批次没有可写入 state.log 的消息" };
+
+    var firstMsg = isObjM(rawMessages[0]) ? rawMessages[0] : {};
+    var legacyMessageId = trimM(plan.messageId) || trimM(firstMsg.messageId) || trimM(nb.messageId);
+    var batchId = trimM(nb.batchId) || trimM(plan.batchId) || trimM(plan.guard && plan.guard.batchId) || "";
+    if (!batchId && legacyMessageId) batchId = "legacy:" + legacyMessageId;
+    if (!batchId) return { ok: false, code: "BATCH_ID_MISSING", message: "批次缺少 batchId，无法保证幂等写入" };
+
+    var origin = batchOrigin(plan, firstMsg);
+    var computedWitnesses = batchWitnesses(s, plan, null);
+    var tsDay = s.day;
+    var tsSlot = (Game.State && Game.State.SLOTS) ? Game.State.SLOTS[s.slotIndex] : s.slot;
+    var tsPlace = s.place;
+    var planned = [];
+    var plannedIds = {};
+
+    for (var i = 0; i < rawMessages.length; i++) {
+      var msg = rawMessages[i];
+      if (!isObjM(msg)) return { ok: false, code: "INVALID_BATCH", message: "第 " + (i + 1) + " 条消息不是对象" };
+      var segs = Array.isArray(msg.segments) ? msg.segments : null;
+      if (!segs && typeof msg.text === "string" && msg.text) segs = [{ type: "text", content: msg.text }];
+      if (!Array.isArray(segs) || !segs.length) {
+        return { ok: false, code: "INVALID_SEGMENTS", message: "第 " + (i + 1) + " 条消息缺少有效的 segments 数组" };
+      }
+      var segsClone = [];
+      for (var si = 0; si < segs.length; si++) {
+        var seg = segs[si];
+        if (!isObjM(seg) || typeof seg.type !== "string" || !seg.type.trim()) {
+          return { ok: false, code: "INVALID_SEGMENTS", message: "第 " + (i + 1) + " 条消息的 segments[" + si + "] 缺少 type" };
+        }
+        if (seg.type === "text" && typeof seg.content !== "string") {
+          return { ok: false, code: "INVALID_SEGMENTS", message: "第 " + (i + 1) + " 条消息的文本段缺少 content 字符串" };
+        }
+        if ((seg.type === "choice" || seg.type === "input") && (typeof seg.interactionId !== "string" || !seg.interactionId.trim())) {
+          return { ok: false, code: "INVALID_SEGMENTS", message: "第 " + (i + 1) + " 条消息的 " + seg.type + " 段缺少 interactionId" };
+        }
+        segsClone.push(cloneM(seg));
+      }
+      var isCard = msg.kind === "card" || msg.messageType === "card" || plan.kind === "card" || plan.messageType === "card" ||
+        nb.kind === "card" || nb.messageType === "card" || (!msg.speakerId && !msg.speaker && (nb.kind === "card" || plan.kind === "card"));
+      var rawSpk = msg.speakerId || msg.speaker || (isCard ? narratorIdM() : "");
+      var speaker = canonSpeakerM(rawSpk);
+      if (!speaker) return { ok: false, code: "INVALID_SPEAKER", message: "第 " + (i + 1) + " 条消息缺少 speakerId" };
+      var kind = isCard ? "card" : (isNarratorM(speaker) ? "narrator" : "say");
+      var messageType = isCard ? "card" : (kind === "narrator" ? "narration" : "dialogue");
+
+      var textParts = [];
+      var mediaLabels = [];
+      segsClone.forEach(function (sg) {
+        if (sg.type === "text" && typeof sg.content === "string") textParts.push(sg.content);
+        else if (sg.type === "image") mediaLabels.push("[图片]");
+        else if (sg.type === "gif") mediaLabels.push("[GIF]");
+        else if (sg.type === "video") mediaLabels.push("[视频]");
+      });
+      var text = textParts.join("\n");
+      if (!text && isCard && typeof msg.text === "string") text = msg.text;
+      if (!text && mediaLabels.length) text = mediaLabels.join(" ");
+      if (!text && typeof msg.text === "string" && !segsClone.some(function (sg) { return sg.type === "choice" || sg.type === "input"; })) text = msg.text;
+
+      var messageId = trimM(msg.messageId) || trimM(plan.messageId) || "";
+      if (!messageId && isCard && origin && origin.runId && origin.nodeId && origin.visitSeq != null) {
+        messageId = "story:" + origin.runId + ":" + origin.nodeId + ":" + origin.visitSeq;
+      }
+      if (!messageId) messageId = batchId + ":" + i;
+      if (plannedIds[messageId]) return { ok: false, code: "MESSAGE_ID_DUPLICATE", message: "同一批次内 messageId 重复：" + messageId };
+      plannedIds[messageId] = true;
+
+      var msgOrigin = (isObjM(msg.origin) ? cloneM(msg.origin) : (origin ? cloneM(origin) : null));
+      var witnesses = batchWitnesses(s, plan, msg);
+      if (!witnesses.length && computedWitnesses.length) witnesses = computedWitnesses.slice();
+      var rec = {
+        day: tsDay,
+        slot: tsSlot,
+        place: tsPlace,
+        chatId: msg.chatId || plan.chatId || "scene",
+        witnesses: witnesses,
+        kind: kind,
+        speaker: speaker,
+        text: text,
+        messageId: messageId,
+        batchId: batchId,
+        messageType: messageType,
+        segments: segsClone
+      };
+      if (msgOrigin) rec.origin = msgOrigin;
+      var pres = isObjM(msg.presentation) ? msg.presentation : (isObjM(plan.presentation) ? plan.presentation : null);
+      if (pres) rec.presentation = cloneM(pres);
+      var cardRef = isObjM(msg.cardRef) ? msg.cardRef : (isObjM(plan.cardRef) ? plan.cardRef : null);
+      if (cardRef) rec.cardRef = cloneM(cardRef);
+      if (plan.chatLabel && typeof plan.chatLabel === "string") rec.chatLabel = plan.chatLabel;
+      if (msg.chatLabel && typeof msg.chatLabel === "string") rec.chatLabel = msg.chatLabel;
+      if (msg.status) rec.status = msg.status;
+      else if (plan.status) rec.status = plan.status;
+      if (msg.fixed === true || plan.fixed === true) rec.fixed = true;
+      if (msg.raw != null) rec.raw = String(msg.raw);
+      if (msg.thinking != null && msg.thinking !== "") rec.thinking = String(msg.thinking);
+      var evId = msg.eventId !== undefined ? msg.eventId : plan.eventId;
+      if (evId !== undefined && evId !== null) rec.eventId = evId;
+      planned.push(rec);
+    }
+
+    if (!Array.isArray(s.log)) s.log = [];
+    var existingBatch = s.log.filter(function (r) { return isObjM(r) && r.batchId === batchId; });
+    if (existingBatch.length) {
+      return { ok: true, duplicate: true, batchId: batchId, records: existingBatch, messages: existingBatch, count: existingBatch.length };
+    }
+    var byMessageId = {};
+    s.log.forEach(function (r) { if (isObjM(r) && typeof r.messageId === "string" && r.messageId) byMessageId[r.messageId] = r; });
+    for (var pi = 0; pi < planned.length; pi++) {
+      if (byMessageId[planned[pi].messageId]) {
+        return { ok: false, code: "MESSAGE_ID_CONFLICT", message: "messageId 已存在且不属于当前批次：" + planned[pi].messageId };
+      }
+    }
+    if (typeof s.seq !== "number" || !isFinite(s.seq)) s.seq = 0;
+    var records = [];
+    planned.forEach(function (rec) {
+      var out = { seq: ++s.seq };
+      Object.keys(rec).forEach(function (k) { out[k] = rec[k]; });
+      s.log.push(out);
+      records.push(out);
+    });
+    return { ok: true, duplicate: false, batchId: batchId, records: records, messages: records, count: records.length };
+  }
+
   /* 大世界回复落库：自然文本，不要求任何标记；整段作为一条公开记录。
    * 默认在场角色都能看到整段内容；不再自动生成只有本人知道的 inner 记录。
    * 旧存档里已有的 inner 记录仍保留兼容显示与隔离。 */
@@ -439,6 +642,7 @@ Game.Memory = (function () {
     RECENT_RAW: RECENT_RAW,
     COMPRESS_BATCH: COMPRESS_BATCH,
     append: append,
+    appendBatch: appendBatch,
     appendWorldReply: appendWorldReply,
     replaceWorldReply: replaceWorldReply,
     updateRecord: updateRecord,

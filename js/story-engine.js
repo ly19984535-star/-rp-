@@ -34,9 +34,14 @@ Game.StoryEngine = (function () {
   var PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,79}$/;
   var NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
   var VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
-  var NODE_TYPES = ["text", "input", "choice", "media", "end"];
+  var NODE_TYPES = ["text", "input", "choice", "media", "end", "performance"];
   var TEXT_TYPES = ["narration", "background", "dialogue", "environment", "hint"];
   var MEDIA_TYPES = ["image", "gif", "video"];
+  var PERFORMANCE_MODES = ["model_signal", "player_choice", "player_input"];
+  var PERFORMANCE_TIMES = ["morning", "noon", "evening"];
+  var PERFORMANCE_STATUSES = ["ready", "requesting", "awaiting_player", "awaiting_interaction", "failed"];
+  var INTERACTION_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  var NARRATOR_STYLE_KEYS = ["profileId", "tone", "focus"];
   var RESERVED_PACK_PREFIX = "builtin.";
   var PACK_STORE_PREFIX = "pack:";
 
@@ -67,6 +72,145 @@ Game.StoryEngine = (function () {
     var out = { ok: false, code: code, message: message, errors: [message] };
     if (extra && typeof extra === "object") Object.keys(extra).forEach(function (k) { out[k] = extra[k]; });
     return out;
+  }
+
+  function narratorId() {
+    return (window.Game && Game.Narrator && Game.Narrator.id) || "narrator.system";
+  }
+  function isNarratorSpeaker(id) {
+    var v = trimStr(id);
+    if (window.Game && Game.Narrator && Game.Narrator.isNarrator) return Game.Narrator.isNarrator(v);
+    return v === "narrator" || v === "narrator.system";
+  }
+  function canonSpeaker(id) {
+    var v = trimStr(id);
+    return isNarratorSpeaker(v) ? narratorId() : v;
+  }
+
+  function validPlaceId(id) {
+    var pid = trimStr(id);
+    if (!pid) return false;
+    var checked = false;
+    try {
+      if (window.Game && Game.ContentRules && typeof Game.ContentRules.getValidPlaceIds === "function") {
+        var list = Game.ContentRules.getValidPlaceIds();
+        if (Array.isArray(list)) { checked = true; if (list.indexOf(pid) >= 0) return true; }
+      }
+    } catch (e) {}
+    try {
+      if (window.GameData && typeof GameData.placeById === "function") {
+        checked = true;
+        if (GameData.placeById(pid)) return true;
+      }
+    } catch (e2) {}
+    try {
+      if (window.Game && Game.State && typeof Game.State.placeById === "function") {
+        checked = true;
+        if (Game.State.placeById(pid)) return true;
+      }
+    } catch (e3) {}
+    return checked ? false : true;
+  }
+
+  function validateInputFieldDef(f, fp, errors, warnings, seenIds, dupPrefix) {
+    if (!isObj(f)) { errors.push(fp + " 必须是对象"); return; }
+    var fid = typeof f.id === "string" ? f.id.trim() : "";
+    if (!fid) errors.push(fp + " 缺少 id");
+    else if (!NODE_ID_RE.test(fid)) errors.push(fp + ".id 不合法：" + fid);
+    else if (seenIds && seenIds[fid]) errors.push((dupPrefix || fp) + " 输入框 id 重复：" + fid);
+    else if (seenIds) seenIds[fid] = true;
+    if (f.maxLength !== undefined && (!Number.isInteger(f.maxLength) || f.maxLength < 1 || f.maxLength > 500)) errors.push(fp + ".maxLength 必须是 1–500 的整数");
+    if (f.minLength !== undefined && (!Number.isInteger(f.minLength) || f.minLength < 0 || f.minLength > 500)) errors.push(fp + ".minLength 必须是 0–500 的整数");
+    if (f.maxLength !== undefined && f.minLength !== undefined && f.minLength > f.maxLength) errors.push(fp + " minLength 不能大于 maxLength");
+    if (f.defaultValue !== undefined && typeof f.defaultValue !== "string") errors.push(fp + ".defaultValue 必须是字符串");
+    if (f.defaultValue !== undefined && typeof f.defaultValue === "string" && f.defaultValue.length > 500) errors.push(fp + ".defaultValue 太长");
+    if (f.required !== undefined && typeof f.required !== "boolean") errors.push(fp + ".required 必须是 true / false");
+    if (f.trim !== undefined && typeof f.trim !== "boolean") errors.push(fp + ".trim 必须是 true / false");
+    var wt = f.writeTo === undefined ? "variables." + fid : f.writeTo;
+    var parsed = parseWriteTo(wt);
+    if (!parsed || !parsed.key || !VAR_KEY_RE.test(parsed.key)) {
+      errors.push(fp + ".writeTo 不合法：" + wt + "（可用 player.字段名 或 variables.变量名）");
+    } else if (parsed.scope === "player") {
+      var def = (window.Game && Game.State && Game.State.playerDef) ? Game.State.playerDef(parsed.key) : null;
+      if (!def) errors.push(fp + ".writeTo 指向不存在的玩家资料字段：" + wt);
+      else if ((def.type || "number") !== "text") errors.push(fp + ".writeTo 只能写入文本型玩家资料字段：" + wt);
+    }
+    if (Object.keys(f).some(function (k) { return ["id", "label", "placeholder", "defaultValue", "required", "maxLength", "minLength", "trim", "writeTo"].indexOf(k) < 0; })) {
+      warnings.push(fp + " 含有未使用的字段，会被忽略");
+    }
+  }
+
+  function validateChoiceOptionDef(o, op, parent, nodeIdSet, errors, requireTarget) {
+    if (!isObj(o)) { errors.push(op + " 必须是对象"); return false; }
+    var oid = typeof o.id === "string" ? o.id.trim() : "";
+    var ok = true;
+    if (!oid) { errors.push(op + " 缺少 id"); ok = false; }
+    else if (!NODE_ID_RE.test(oid)) { errors.push(op + ".id 不合法：" + oid); ok = false; }
+    var title = typeof o.title === "string" ? o.title : (typeof o.label === "string" ? o.label : "");
+    if (!title.trim()) { errors.push(op + " 缺少选项标题 title"); ok = false; }
+    else if (title.length > 80) { errors.push(op + ".title 太长（最多 80 字）"); ok = false; }
+    if (o.description !== undefined && (typeof o.description !== "string" || o.description.length > 300)) errors.push(op + ".description 必须是不超过 300 字的字符串");
+    validateSetVariables(o.setVariables, op + ".setVariables", errors);
+    if (o.when !== undefined) validateCondition(o.when, op + ".when", errors, 0);
+    validateEffectList(o.effects, op + ".effects", errors);
+    if (o.nextNodeId && (typeof o.nextNodeId !== "string" || !nodeIdSet[o.nextNodeId])) errors.push(op + ".nextNodeId 指向不存在的节点：" + o.nextNodeId);
+    if (requireTarget && !o.nextNodeId && !(parent && parent.nextNodeId)) errors.push(op + " 缺少 nextNodeId（选项自己或节点上必须指定跳转目标）");
+    if (o.branches !== undefined) errors.push(op + " 第一版选项不支持 branches，请把条件写进 when 或改用节点 branches");
+    return ok;
+  }
+
+  function validatePerfTextArray(raw, path, errors, label) {
+    if (raw === undefined) return;
+    if (!Array.isArray(raw)) { errors.push(path + " 必须是字符串数组"); return; }
+    if (raw.length > 20) errors.push(path + " 最多 20 条");
+    raw.forEach(function (x, i) {
+      if (typeof x !== "string") errors.push(path + "[" + i + "] 必须是字符串");
+      else if (x.length > 500) errors.push(path + "[" + i + "] 太长（最多 500 字）");
+    });
+  }
+
+  function validatePerformanceInteraction(inter, ip, errors, warnings, nodeIdSet, node, ids) {
+    if (!isObj(inter)) { errors.push(ip + " 必须是对象"); return null; }
+    var iid = typeof inter.id === "string" ? inter.id.trim() : "";
+    if (!iid) errors.push(ip + " 缺少 id");
+    else if (!INTERACTION_ID_RE.test(iid)) errors.push(ip + ".id 不合法：" + iid + "（字母/数字/下划线/短横线，1–32 位）");
+    else if (ids[iid]) errors.push(ip + " 的 id 重复：" + iid);
+    else ids[iid] = true;
+    var type = inter.type;
+    if (type !== "choice" && type !== "input") { errors.push(ip + ".type 只能是 choice 或 input"); return null; }
+    if (inter.prompt !== undefined && (typeof inter.prompt !== "string" || inter.prompt.length > 500)) errors.push(ip + ".prompt 必须是不超过 500 字的字符串");
+    if (inter.nextNodeId !== undefined && inter.nextNodeId !== null && inter.nextNodeId !== "") {
+      if (typeof inter.nextNodeId !== "string" || !nodeIdSet[inter.nextNodeId]) errors.push(ip + ".nextNodeId 指向不存在的节点：" + inter.nextNodeId);
+    }
+    if (type === "choice") {
+      if (inter.options === undefined) errors.push(ip + " 缺少 options");
+      else if (!Array.isArray(inter.options) || inter.options.length === 0) errors.push(ip + " options 必须是非空数组");
+      else if (inter.options.length > MAX_OPTIONS) errors.push(ip + " 选项最多 " + MAX_OPTIONS + " 个");
+      else {
+        var optIds = {};
+        inter.options.forEach(function (o, oi) {
+          var op = ip + ".options[" + oi + "]";
+          validateChoiceOptionDef(o, op, inter, nodeIdSet, errors, false);
+          if (isObj(o)) {
+            var oid = typeof o.id === "string" ? o.id.trim() : "";
+            if (oid && optIds[oid]) errors.push(ip + " 选项 id 重复：" + oid);
+            else if (oid) optIds[oid] = true;
+          }
+        });
+      }
+    } else {
+      var fields = inter.fields;
+      if ((!Array.isArray(fields) || fields.length === 0) && isObj(inter.field)) fields = [inter.field];
+      if (!Array.isArray(fields) || fields.length === 0) errors.push(ip + " 缺少 fields（至少 1 个输入框）");
+      else if (fields.length > MAX_INPUT_FIELDS) errors.push(ip + " 输入框最多 " + MAX_INPUT_FIELDS + " 个");
+      else {
+        var fids = {};
+        fields.forEach(function (f, fi) {
+          validateInputFieldDef(f, ip + ".fields[" + fi + "]", errors, warnings, fids, ip);
+        });
+      }
+    }
+    return type;
   }
 
   /* ======================= 校验 ======================= */
@@ -280,7 +424,7 @@ Game.StoryEngine = (function () {
       var id = typeof n.id === "string" ? n.id.trim() : "";
       if (!id) { errors.push(p + " 缺少 id"); return; }
       if (n.type === undefined) { errors.push(p + " 缺少 type"); return; }
-      if (NODE_TYPES.indexOf(n.type) < 0) { errors.push(p + " 的 type 不受支持：" + n.type + "（可用：text / input / choice / media / end）"); return; }
+      if (NODE_TYPES.indexOf(n.type) < 0) { errors.push(p + " 的 type 不受支持：" + n.type + "（可用：text / input / choice / media / end / performance）"); return; }
       nodeTypes.push(n.type);
       if (n.presentation !== undefined && !isObj(n.presentation)) errors.push(p + ".presentation 必须是对象");
       validateSetVariables(n.setVariables, p + ".setVariables", errors);
@@ -311,32 +455,7 @@ Game.StoryEngine = (function () {
         } else {
           var fieldIds = {};
           fields.forEach(function (f, fi) {
-            var fp = p + ".fields[" + fi + "]";
-            if (!isObj(f)) { errors.push(fp + " 必须是对象"); return; }
-            var fid = typeof f.id === "string" ? f.id.trim() : "";
-            if (!fid) errors.push(fp + " 缺少 id");
-            else if (!NODE_ID_RE.test(fid)) errors.push(fp + ".id 不合法：" + fid);
-            else if (fieldIds[fid]) errors.push(p + " 输入框 id 重复：" + fid);
-            else fieldIds[fid] = true;
-            if (f.maxLength !== undefined && (!Number.isInteger(f.maxLength) || f.maxLength < 1 || f.maxLength > 500)) errors.push(fp + ".maxLength 必须是 1–500 的整数");
-            if (f.minLength !== undefined && (!Number.isInteger(f.minLength) || f.minLength < 0 || f.minLength > 500)) errors.push(fp + ".minLength 必须是 0–500 的整数");
-            if (f.maxLength !== undefined && f.minLength !== undefined && f.minLength > f.maxLength) errors.push(fp + " minLength 不能大于 maxLength");
-            if (f.defaultValue !== undefined && typeof f.defaultValue !== "string") errors.push(fp + ".defaultValue 必须是字符串");
-            if (f.defaultValue !== undefined && typeof f.defaultValue === "string" && f.defaultValue.length > 500) errors.push(fp + ".defaultValue 太长");
-            if (f.required !== undefined && typeof f.required !== "boolean") errors.push(fp + ".required 必须是 true / false");
-            if (f.trim !== undefined && typeof f.trim !== "boolean") errors.push(fp + ".trim 必须是 true / false");
-            var wt = f.writeTo === undefined ? "variables." + fid : f.writeTo;
-            var parsed = parseWriteTo(wt);
-            if (!parsed || !parsed.key || !VAR_KEY_RE.test(parsed.key)) {
-              errors.push(fp + ".writeTo 不合法：" + wt + "（可用 player.字段名 或 variables.变量名）");
-            } else if (parsed.scope === "player") {
-              var def = (Game.State && Game.State.playerDef) ? Game.State.playerDef(parsed.key) : null;
-              if (!def) errors.push(fp + ".writeTo 指向不存在的玩家资料字段：" + wt);
-              else if ((def.type || "number") !== "text") errors.push(fp + ".writeTo 只能写入文本型玩家资料字段：" + wt);
-            }
-            if (!isObj(f) === false && Object.keys(f).some(function (k) { return ["id", "label", "placeholder", "defaultValue", "required", "maxLength", "minLength", "trim", "writeTo"].indexOf(k) < 0; })) {
-              warnings.push(fp + " 含有未使用的字段，会被忽略");
-            }
+            validateInputFieldDef(f, p + ".fields[" + fi + "]", errors, warnings, fieldIds, p);
           });
         }
         validateNextTargets(n, p, errors, nodeIdSet, false);
@@ -350,23 +469,14 @@ Game.StoryEngine = (function () {
           var unconditional = 0;
           n.options.forEach(function (o, oi) {
             var op = p + ".options[" + oi + "]";
-            if (!isObj(o)) { errors.push(op + " 必须是对象"); return; }
+            validateChoiceOptionDef(o, op, n, nodeIdSet, errors, true);
+            if (!isObj(o)) return;
             var oid = typeof o.id === "string" ? o.id.trim() : "";
-            if (!oid) errors.push(op + " 缺少 id");
-            else if (!NODE_ID_RE.test(oid)) errors.push(op + ".id 不合法：" + oid);
-            else if (optIds[oid]) errors.push(p + " 选项 id 重复：" + oid);
-            else optIds[oid] = true;
-            if (typeof o.title !== "string" || !o.title.trim()) errors.push(op + " 缺少选项标题 title");
-            else if (o.title.length > 80) errors.push(op + ".title 太长（最多 80 字）");
-            if (o.description !== undefined && (typeof o.description !== "string" || o.description.length > 300)) errors.push(op + ".description 必须是不超过 300 字的字符串");
-            validateSetVariables(o.setVariables, op + ".setVariables", errors);
-            if (o.when !== undefined) validateCondition(o.when, op + ".when", errors, 0);
-            else unconditional++;
-            validateEffectList(o.effects, op + ".effects", errors);
-            var target = o.nextNodeId !== undefined && o.nextNodeId !== null && o.nextNodeId !== "" ? o.nextNodeId : n.nextNodeId;
-            if (!o.nextNodeId && !n.nextNodeId) errors.push(op + " 缺少 nextNodeId（选项自己或节点上必须指定跳转目标）");
-            else if (o.nextNodeId && (typeof o.nextNodeId !== "string" || !nodeIdSet[o.nextNodeId])) errors.push(op + ".nextNodeId 指向不存在的节点：" + o.nextNodeId);
-            if (o.branches !== undefined) errors.push(op + " 第一版选项不支持 branches，请把条件写进 when 或改用节点 branches");
+            if (oid) {
+              if (optIds[oid]) errors.push(p + " 选项 id 重复：" + oid);
+              else optIds[oid] = true;
+            }
+            if (o.when !== undefined) { /* validated by helper */ } else unconditional++;
           });
           if (n.options.length > 0 && unconditional === 0) warnings.push(p + " 所有选项都带 when 条件，条件都不满足时玩家会无选项可选");
         }
@@ -402,6 +512,184 @@ Game.StoryEngine = (function () {
         });
         if (n.autoplay === true && n.muted !== true) warnings.push(p + " 开了 autoplay 但没有设置 muted:true：浏览器会禁止带声音自动播放，运行时会忽略自动播放；请设置 muted:true 或让玩家手动点播放");
         validateNextTargets(n, p, errors, nodeIdSet, false);
+      } else if (n.type === "performance") {
+        var perfScene = {};
+        if (n.scene !== undefined && !isObj(n.scene)) errors.push(p + ".scene 必须是对象");
+        else if (isObj(n.scene)) perfScene = n.scene;
+        if (perfScene.location !== undefined) {
+          if (typeof perfScene.location !== "string" || !perfScene.location.trim()) errors.push(p + ".scene.location 必须是非空地点 ID");
+          else if (!validPlaceId(perfScene.location)) errors.push(p + ".scene.location 不是有效地点：" + perfScene.location);
+        }
+        if (perfScene.time !== undefined && PERFORMANCE_TIMES.indexOf(perfScene.time) < 0) errors.push(p + ".scene.time 只能是 morning / noon / evening");
+        if (perfScene.description !== undefined && (typeof perfScene.description !== "string" || perfScene.description.length > 500)) errors.push(p + ".scene.description 必须是不超过 500 字的字符串");
+        if (perfScene.participants !== undefined) {
+          if (!Array.isArray(perfScene.participants)) errors.push(p + ".scene.participants 必须是数组");
+          else perfScene.participants.forEach(function (pid, pi) {
+            var pp = p + ".scene.participants[" + pi + "]";
+            if (typeof pid !== "string" || !pid.trim()) errors.push(pp + " 必须是非空角色 ID");
+            else if (pid.trim() === "player") errors.push(pp + " 不能是 player");
+            else if (!isNarratorSpeaker(pid) && !/^[A-Za-z0-9_.-]{1,64}$/.test(pid.trim())) errors.push(pp + " 角色 ID 格式不合法：" + pid);
+          });
+        }
+        var perfDirection = n.direction;
+        if (!isObj(perfDirection)) {
+          errors.push(p + " 缺少 direction 对象");
+          perfDirection = {};
+        } else {
+          if (typeof perfDirection.situation !== "string" || !perfDirection.situation.trim()) errors.push(p + ".direction 缺少 situation");
+          else if (perfDirection.situation.length > 2000) errors.push(p + ".direction.situation 太长（最多 2000 字）");
+          if (typeof perfDirection.dramaticGoal !== "string" || !perfDirection.dramaticGoal.trim()) errors.push(p + ".direction 缺少 dramaticGoal");
+          else if (perfDirection.dramaticGoal.length > 1000) errors.push(p + ".direction.dramaticGoal 太长（最多 1000 字）");
+          validatePerfTextArray(perfDirection.requiredFacts, p + ".direction.requiredFacts", errors);
+          validatePerfTextArray(perfDirection.allowedDevelopments, p + ".direction.allowedDevelopments", errors);
+          validatePerfTextArray(perfDirection.forbiddenDevelopments, p + ".direction.forbiddenDevelopments", errors);
+        }
+        var perfForbidden = [];
+        if (n.forbiddenSpeakers !== undefined) {
+          if (!Array.isArray(n.forbiddenSpeakers)) errors.push(p + ".forbiddenSpeakers 必须是数组");
+          else n.forbiddenSpeakers.forEach(function (sid, si) {
+            if (typeof sid !== "string" || !sid.trim()) errors.push(p + ".forbiddenSpeakers[" + si + "] 必须是非空角色 ID");
+            else {
+              var cf = canonSpeaker(sid);
+              if (perfForbidden.indexOf(cf) < 0) perfForbidden.push(cf);
+            }
+          });
+        }
+        var perfDeclared = Array.isArray(perfScene.participants) ? uniq(perfScene.participants.map(canonSpeaker)) : null;
+        var perfMode = "model_signal";
+        var perfCompRaw = n.completion;
+        if (perfCompRaw !== undefined && !isObj(perfCompRaw)) errors.push(p + ".completion 必须是对象");
+        else {
+          var perfComp = isObj(perfCompRaw) ? perfCompRaw : {};
+          if (Object.prototype.hasOwnProperty.call(perfComp, "requireSpeakers")) {
+            errors.push(p + ".completion.requireSpeakers 已废弃，请改用 completion.requiredSpeakers 数组");
+          }
+          perfMode = perfComp.mode === undefined ? "model_signal" : perfComp.mode;
+          if (PERFORMANCE_MODES.indexOf(perfMode) < 0) errors.push(p + ".completion.mode 只能是 model_signal / player_choice / player_input");
+          var minTurns = perfComp.minTurns === undefined ? 1 : perfComp.minTurns;
+          var maxTurns = perfComp.maxTurns === undefined ? 3 : perfComp.maxTurns;
+          if (!Number.isInteger(minTurns) || minTurns < 1 || minTurns > 10) errors.push(p + ".completion.minTurns 必须是 1–10 的整数");
+          if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 10) errors.push(p + ".completion.maxTurns 必须是 1–10 的整数");
+          if (Number.isInteger(minTurns) && Number.isInteger(maxTurns) && minTurns > maxTurns) errors.push(p + ".completion.minTurns 不能大于 maxTurns");
+          if (perfComp.onMaxTurns !== undefined && perfComp.onMaxTurns !== "wait" && perfComp.onMaxTurns !== "advance") errors.push(p + ".completion.onMaxTurns 只能是 wait 或 advance");
+          if (perfComp.critical !== undefined && typeof perfComp.critical !== "boolean") errors.push(p + ".completion.critical 必须是 true / false");
+          if (perfComp.requiredSpeakers !== undefined) {
+            if (!Array.isArray(perfComp.requiredSpeakers)) errors.push(p + ".completion.requiredSpeakers 必须是字符串数组");
+            else {
+              var reqSeen = {};
+              perfComp.requiredSpeakers.forEach(function (rid, ri) {
+                var rp = p + ".completion.requiredSpeakers[" + ri + "]";
+                if (typeof rid !== "string" || !rid.trim()) { errors.push(rp + " 必须是非空角色 ID"); return; }
+                var cid = canonSpeaker(rid);
+                if (reqSeen[cid]) errors.push(rp + " 重复：" + cid);
+                reqSeen[cid] = true;
+                if (cid === "player") errors.push(rp + " 不能是 player");
+                else if (perfForbidden.indexOf(cid) >= 0) errors.push(rp + " 不在 allowedSpeakerIds 内（已被 forbiddenSpeakers 禁止）：" + cid);
+                else if (perfDeclared) {
+                  var narratorAllowed = perfDeclared.some(isNarratorSpeaker);
+                  var allowedList = [];
+                  if (narratorAllowed) allowedList.push(narratorId());
+                  perfDeclared.forEach(function (x) { if (!isNarratorSpeaker(x)) allowedList.push(x); });
+                  allowedList = allowedList.filter(function (x) { return perfForbidden.indexOf(x) < 0; });
+                  if (allowedList.indexOf(cid) < 0) errors.push(rp + " 不在 allowedSpeakerIds 内：" + cid);
+                } else if (!isNarratorSpeaker(cid) && !/^[A-Za-z0-9_.-]{1,64}$/.test(cid)) {
+                  errors.push(rp + " 角色 ID 格式不合法：" + cid);
+                }
+              });
+            }
+          }
+        }
+        var perfHasChoice = false, perfHasInput = false;
+        if (n.interactions !== undefined) {
+          if (!Array.isArray(n.interactions)) errors.push(p + ".interactions 必须是数组");
+          else if (n.interactions.length > 4) errors.push(p + ".interactions 最多 4 个");
+          else {
+            var interIds = {};
+            n.interactions.forEach(function (inter, ii) {
+              var itype = validatePerformanceInteraction(inter, p + ".interactions[" + ii + "]", errors, warnings, nodeIdSet, n, interIds);
+              if (itype === "choice") perfHasChoice = true;
+              if (itype === "input") perfHasInput = true;
+            });
+          }
+        }
+        if (perfMode === "player_choice" && !perfHasChoice) errors.push(p + " completion.mode=player_choice 需要至少一个 type:choice 的 interaction");
+        if (perfMode === "player_input" && !perfHasInput) errors.push(p + " completion.mode=player_input 需要至少一个 type:input 的 interaction");
+        if (n.auxiliary !== undefined) {
+          if (!isObj(n.auxiliary)) errors.push(p + ".auxiliary 必须是对象");
+          else {
+            var aux = n.auxiliary;
+            if (aux.allow !== undefined && typeof aux.allow !== "boolean") errors.push(p + ".auxiliary.allow 必须是 true / false");
+            ["eventIds", "categories"].forEach(function (k) {
+              if (aux[k] !== undefined && (!Array.isArray(aux[k]) || aux[k].some(function (x) { return typeof x !== "string"; }))) errors.push(p + ".auxiliary." + k + " 必须是字符串数组");
+            });
+            ["maxPerNode", "maxPerTurn"].forEach(function (k) {
+              if (aux[k] !== undefined && (!Number.isInteger(aux[k]) || aux[k] < 0 || aux[k] > 10)) errors.push(p + ".auxiliary." + k + " 必须是 0–10 的整数");
+            });
+            if (aux.allowRepeat !== undefined && typeof aux.allowRepeat !== "boolean") errors.push(p + ".auxiliary.allowRepeat 必须是 true / false");
+          }
+        }
+        if (n.actionPolicy !== undefined) {
+          if (!isObj(n.actionPolicy)) errors.push(p + ".actionPolicy 必须是对象");
+          else {
+            var ap = n.actionPolicy;
+            if (ap.allow !== undefined && typeof ap.allow !== "boolean") errors.push(p + ".actionPolicy.allow 必须是 true / false");
+            if (ap.characters !== undefined) {
+              if (!Array.isArray(ap.characters)) errors.push(p + ".actionPolicy.characters 必须是数组");
+              else ap.characters.forEach(function (aid, ai) {
+                if (typeof aid !== "string" || !aid.trim()) errors.push(p + ".actionPolicy.characters[" + ai + "] 必须是非空角色 ID");
+                else if (aid.trim() === "player" || isNarratorSpeaker(aid)) errors.push(p + ".actionPolicy.characters[" + ai + "] 必须是普通角色 ID");
+                else if (!/^[A-Za-z0-9_.-]{1,64}$/.test(aid.trim())) errors.push(p + ".actionPolicy.characters[" + ai + "] 角色 ID 格式不合法：" + aid);
+              });
+            }
+            ["categories", "forbiddenActionIds"].forEach(function (k) {
+              if (ap[k] !== undefined && (!Array.isArray(ap[k]) || ap[k].some(function (x) { return typeof x !== "string"; }))) errors.push(p + ".actionPolicy." + k + " 必须是字符串数组");
+            });
+            if (ap.preferredActionRate !== undefined) {
+              var rate = Number(ap.preferredActionRate);
+              if (!isFinite(rate) || rate < 0 || rate > 0.45) errors.push(p + ".actionPolicy.preferredActionRate 必须是 0–0.45 的数字");
+            }
+            if (ap.maxActionsPerTurn !== undefined && (!Number.isInteger(ap.maxActionsPerTurn) || ap.maxActionsPerTurn < 0 || ap.maxActionsPerTurn > 3)) {
+              errors.push(p + ".actionPolicy.maxActionsPerTurn 必须是 0–3 的整数");
+            }
+          }
+        }
+        if (n.media !== undefined) {
+          if (!Array.isArray(n.media)) errors.push(p + ".media 必须是数组");
+          else if (n.media.length > 20) errors.push(p + ".media 最多 20 项");
+          else n.media.forEach(function (m, mi) {
+            var mp = p + ".media[" + mi + "]";
+            if (!isObj(m)) { errors.push(mp + " 必须是对象"); return; }
+            var mid = typeof m.assetId === "string" ? m.assetId.trim() : "";
+            if (!mid) errors.push(mp + " 缺少 assetId");
+            else if (!/^[A-Za-z0-9_.-]{1,80}$/.test(mid)) errors.push(mp + ".assetId 不合法：" + mid);
+            if (MEDIA_TYPES.indexOf(m.type) < 0) errors.push(mp + ".type 只能是 image / gif / video");
+            if (mid && /^[A-Za-z0-9_.-]{1,80}$/.test(mid)) {
+              assetRefs.push({ nodeId: id, assetId: mid, mediaType: m.type });
+              if (typeof opts.assetExists === "function" && !opts.assetExists(mid)) {
+                errors.push(mp + " 引用的媒体资源不存在：" + mid);
+              } else if (typeof opts.assetKind === "function" && MEDIA_TYPES.indexOf(m.type) >= 0) {
+                var actual = opts.assetKind(mid);
+                if (actual && actual !== m.type) errors.push(mp + " 媒体类型不匹配：节点声明 " + m.type + "，资源 " + mid + " 实际是 " + actual);
+              }
+            }
+          });
+        }
+        if (n.narratorStyle !== undefined) {
+          if (!isObj(n.narratorStyle)) errors.push(p + ".narratorStyle 必须是对象");
+          else {
+            Object.keys(n.narratorStyle).forEach(function (k) {
+              if (NARRATOR_STYLE_KEYS.indexOf(k) < 0) errors.push(p + ".narratorStyle 不允许字段：" + k + "（只允许 profileId / tone / focus）");
+            });
+            if (n.narratorStyle.profileId !== undefined && typeof n.narratorStyle.profileId !== "string") errors.push(p + ".narratorStyle.profileId 必须是字符串");
+            if (n.narratorStyle.tone !== undefined && (typeof n.narratorStyle.tone !== "string" || n.narratorStyle.tone.length > 200)) errors.push(p + ".narratorStyle.tone 必须是不超过 200 字的字符串");
+            if (n.narratorStyle.focus !== undefined) {
+              if (!Array.isArray(n.narratorStyle.focus) || n.narratorStyle.focus.some(function (x) { return typeof x !== "string"; })) errors.push(p + ".narratorStyle.focus 必须是字符串数组");
+            }
+          }
+        }
+        if (n.maxMessages !== undefined && (!Number.isInteger(n.maxMessages) || n.maxMessages < 1 || n.maxMessages > 12)) errors.push(p + ".maxMessages 必须是 1–12 的整数");
+        if (n.maxTextChars !== undefined && (!Number.isInteger(n.maxTextChars) || n.maxTextChars < 100 || n.maxTextChars > 4000)) errors.push(p + ".maxTextChars 必须是 100–4000 的整数");
+        validateNextTargets(n, p, errors, nodeIdSet, false);
       } else if (n.type === "end") {
         if (n.title !== undefined && (typeof n.title !== "string" || n.title.length > 80)) errors.push(p + ".title 必须是不超过 80 字的字符串");
         if (n.body !== undefined && (typeof n.body !== "string" || n.body.length > MAX_TEXT_LENGTH)) errors.push(p + ".body 必须是不超过 " + MAX_TEXT_LENGTH + " 字的字符串");
@@ -426,6 +714,13 @@ Game.StoryEngine = (function () {
         if (cur.type === "choice" && Array.isArray(cur.options)) cur.options.forEach(function (o, oi) {
           if (!isObj(o)) return;
           targets.push(typeof o.nextNodeId === "string" && o.nextNodeId ? o.nextNodeId : cur.nextNodeId);
+        });
+        if (cur.type === "performance" && Array.isArray(cur.interactions)) cur.interactions.forEach(function (inter) {
+          if (!isObj(inter)) return;
+          if (typeof inter.nextNodeId === "string" && inter.nextNodeId) targets.push(inter.nextNodeId);
+          if (inter.type === "choice" && Array.isArray(inter.options)) inter.options.forEach(function (o) {
+            if (isObj(o) && typeof o.nextNodeId === "string" && o.nextNodeId) targets.push(o.nextNodeId);
+          });
         });
         targets.forEach(function (t) {
           if (t && nodeIdSet[t] && !reachable[t]) { reachable[t] = true; queue.push(t); }
@@ -572,6 +867,101 @@ Game.StoryEngine = (function () {
         out.confirmLabel = trimStr(n.confirmLabel) || "继续";
         out.nextNodeId = trimStr(n.nextNodeId);
         out.branches = canonBranches(n.branches);
+      } else if (n.type === "performance") {
+        var sc = isObj(n.scene) ? n.scene : {};
+        out.scene = {};
+        if (sc.location !== undefined) out.scene.location = trimStr(sc.location);
+        if (sc.time !== undefined) out.scene.time = sc.time;
+        if (sc.description !== undefined) out.scene.description = String(sc.description);
+        if (Array.isArray(sc.participants)) out.scene.participants = uniq(sc.participants.map(canonSpeaker));
+        var pdir = isObj(n.direction) ? n.direction : {};
+        out.direction = {
+          situation: typeof pdir.situation === "string" ? pdir.situation.trim() : "",
+          dramaticGoal: typeof pdir.dramaticGoal === "string" ? pdir.dramaticGoal.trim() : "",
+          requiredFacts: Array.isArray(pdir.requiredFacts) ? pdir.requiredFacts.slice() : [],
+          allowedDevelopments: Array.isArray(pdir.allowedDevelopments) ? pdir.allowedDevelopments.slice() : [],
+          forbiddenDevelopments: Array.isArray(pdir.forbiddenDevelopments) ? pdir.forbiddenDevelopments.slice() : []
+        };
+        var pcomp = isObj(n.completion) ? n.completion : {};
+        out.completion = {
+          mode: PERFORMANCE_MODES.indexOf(pcomp.mode) >= 0 ? pcomp.mode : "model_signal",
+          minTurns: pcomp.minTurns !== undefined ? pcomp.minTurns : 1,
+          maxTurns: pcomp.maxTurns !== undefined ? pcomp.maxTurns : 3,
+          requiredSpeakers: uniq((Array.isArray(pcomp.requiredSpeakers) ? pcomp.requiredSpeakers : []).map(canonSpeaker)),
+          onMaxTurns: pcomp.onMaxTurns === "advance" ? "advance" : "wait",
+          critical: pcomp.critical === true
+        };
+        out.interactions = (Array.isArray(n.interactions) ? n.interactions : []).map(function (inter) {
+          var io = { id: trimStr(inter.id), type: inter.type };
+          io.prompt = trimStr(inter.prompt) || (inter.type === "input" ? "请填写" : "请选择");
+          io.nextNodeId = trimStr(inter.nextNodeId);
+          if (inter.type === "choice") {
+            io.options = (Array.isArray(inter.options) ? inter.options : []).map(function (o) {
+              var oo = {
+                id: trimStr(o.id),
+                title: trimStr(o.title) || trimStr(o.label),
+                description: typeof o.description === "string" ? o.description : "",
+                nextNodeId: trimStr(o.nextNodeId) || trimStr(inter.nextNodeId)
+              };
+              var osv = canonSetVars(o.setVariables);
+              if (osv) oo.setVariables = osv;
+              if (o.when !== undefined) oo.when = canonCondition(o.when);
+              if (o.effects !== undefined) oo.effects = clone(o.effects);
+              return oo;
+            });
+          } else {
+            var ifields = Array.isArray(inter.fields) ? inter.fields : (isObj(inter.field) ? [inter.field] : []);
+            io.fields = ifields.map(function (f) {
+              var fid = trimStr(f.id);
+              return {
+                id: fid,
+                label: trimStr(f.label) || "输入内容",
+                placeholder: typeof f.placeholder === "string" ? f.placeholder : "",
+                defaultValue: f.defaultValue !== undefined ? String(f.defaultValue) : "",
+                required: f.required !== false,
+                maxLength: f.maxLength !== undefined ? f.maxLength : 100,
+                minLength: f.minLength !== undefined ? f.minLength : 0,
+                trim: f.trim !== false,
+                writeTo: f.writeTo !== undefined && trimStr(f.writeTo) ? trimStr(f.writeTo) : "variables." + fid
+              };
+            });
+          }
+          return io;
+        });
+        if (isObj(n.auxiliary)) {
+          out.auxiliary = {
+            allow: n.auxiliary.allow === true,
+            eventIds: Array.isArray(n.auxiliary.eventIds) ? n.auxiliary.eventIds.slice() : [],
+            categories: Array.isArray(n.auxiliary.categories) ? n.auxiliary.categories.slice() : [],
+            maxPerNode: n.auxiliary.maxPerNode !== undefined ? n.auxiliary.maxPerNode : 1,
+            maxPerTurn: n.auxiliary.maxPerTurn !== undefined ? n.auxiliary.maxPerTurn : 1,
+            allowRepeat: n.auxiliary.allowRepeat === true
+          };
+        }
+        if (isObj(n.actionPolicy)) {
+          out.actionPolicy = {
+            allow: n.actionPolicy.allow === true,
+            characters: Array.isArray(n.actionPolicy.characters) ? n.actionPolicy.characters.map(trimStr) : [],
+            categories: Array.isArray(n.actionPolicy.categories) ? n.actionPolicy.categories.slice() : [],
+            forbiddenActionIds: Array.isArray(n.actionPolicy.forbiddenActionIds) ? n.actionPolicy.forbiddenActionIds.slice() : [],
+            preferredActionRate: n.actionPolicy.preferredActionRate !== undefined ? Number(n.actionPolicy.preferredActionRate) : 0.2,
+            maxActionsPerTurn: n.actionPolicy.maxActionsPerTurn !== undefined ? n.actionPolicy.maxActionsPerTurn : 1
+          };
+        }
+        if (Array.isArray(n.media)) {
+          out.media = n.media.map(function (m) { return { assetId: trimStr(m.assetId), type: m.type }; });
+        }
+        if (isObj(n.narratorStyle)) {
+          out.narratorStyle = {};
+          NARRATOR_STYLE_KEYS.forEach(function (k) {
+            if (n.narratorStyle[k] !== undefined) out.narratorStyle[k] = clone(n.narratorStyle[k]);
+          });
+        }
+        out.maxMessages = n.maxMessages !== undefined ? n.maxMessages : 8;
+        out.maxTextChars = n.maxTextChars !== undefined ? n.maxTextChars : 1200;
+        out.nextNodeId = trimStr(n.nextNodeId);
+        out.branches = canonBranches(n.branches);
+        if (Array.isArray(n.forbiddenSpeakers)) out.forbiddenSpeakers = uniq(n.forbiddenSpeakers.map(canonSpeaker));
       } else if (n.type === "end") {
         out.title = trimStr(n.title) || "剧情结束";
         out.body = typeof n.body === "string" ? n.body : "";
@@ -899,38 +1289,255 @@ Game.StoryEngine = (function () {
     return v.filter(function (x) { return typeof x === "string"; });
   }
 
+  function pushWarn(warnings, code, message, extra) {
+    if (!Array.isArray(warnings)) return;
+    var w = { code: code, message: message };
+    if (extra && typeof extra === "object") Object.keys(extra).forEach(function (k) { w[k] = extra[k]; });
+    warnings.push(w);
+  }
+
+  function normalizePerformanceState(run, warnings) {
+    if (!isObj(run)) return run;
+    var runNode = null;
+    try { runNode = nodeById(run.packSnapshot, run.nodeId); } catch (e) {}
+    if (runNode && runNode.type !== "performance") {
+      if (Object.prototype.hasOwnProperty.call(run, "performance")) delete run.performance;
+      return run;
+    }
+    var hasPerfProp = Object.prototype.hasOwnProperty.call(run, "performance");
+    if (!runNode && !hasPerfProp) return run;
+    if (!isObj(run.performance) || Array.isArray(run.performance)) {
+      if (runNode && runNode.type === "performance") {
+        run.performance = freshPerformance(run, runNode);
+        pushWarn(warnings, "PERFORMANCE_RESET", "performance 状态缺失或损坏，已按当前节点初始化为 ready", { nodeId: run.nodeId });
+      } else if (hasPerfProp) {
+        delete run.performance;
+      }
+      return run;
+    }
+    var p = run.performance;
+    if (runNode && runNode.type === "performance") {
+      var perfNodeMismatch = (p.nodeId !== undefined && p.nodeId !== null && p.nodeId !== run.nodeId) ||
+        (p.visitSeq !== undefined && p.visitSeq !== null && Number(p.visitSeq) !== Number(run.visitSeq));
+      if (perfNodeMismatch) {
+        run.performance = freshPerformance(run, runNode);
+        pushWarn(warnings, "PERFORMANCE_RESET", "performance 状态与当前节点/访问序号不一致，已重置为初始状态", { nodeId: run.nodeId });
+        p = run.performance;
+      }
+    }
+    p.nodeId = run.nodeId;
+    p.visitSeq = Number(run.visitSeq) || 0;
+    if (!Number.isInteger(p.turnCount) || p.turnCount < 0) {
+      if (p.turnCount !== undefined) pushWarn(warnings, "PERFORMANCE_INVALID", "performance.turnCount 非法，已修复为 0");
+      p.turnCount = 0;
+    }
+    if (PERFORMANCE_STATUSES.indexOf(p.status) < 0) {
+      if (p.status !== undefined) pushWarn(warnings, "PERFORMANCE_INVALID", "performance.status 非法，已修复为 ready");
+      p.status = "ready";
+    }
+    if (typeof p.closing !== "boolean") p.closing = false;
+    if (p.closingReason !== null && typeof p.closingReason !== "string") p.closingReason = null;
+    if (p.lastBatchId !== null && typeof p.lastBatchId !== "string") p.lastBatchId = null;
+    if (!Array.isArray(p.spokenIds)) p.spokenIds = [];
+    p.spokenIds = uniq(p.spokenIds.filter(function (x) { return typeof x === "string" && x; }).map(canonSpeaker));
+    if (p.lastActionTurn !== null && (!Number.isInteger(p.lastActionTurn) || p.lastActionTurn < 1)) p.lastActionTurn = null;
+
+    if (Array.isArray(p.pending) || (p.pending !== null && p.pending !== undefined && !isObj(p.pending))) {
+      p.pending = null;
+      pushWarn(warnings, "PERFORMANCE_INVALID", "performance.pending 结构非法，已清空");
+    }
+    if (p.pending === undefined) p.pending = null;
+    if (isObj(p.pending) && p.pending.status === "requesting" && typeof p.pending.batchId === "string" && p.pending.batchId) {
+      p.pending.status = "failed";
+      if (!isObj(p.pending.error)) p.pending.error = { code: "INTERRUPTED_BY_RELOAD", message: "请求中刷新，批次已中断，可重试" };
+      p.status = "failed";
+      pushWarn(warnings, "INTERRUPTED_BY_RELOAD", "performance 请求停在 requesting 状态，已标记 failed，刷新后不会自动重发");
+    }
+    if (p.status === "requesting") {
+      p.status = "failed";
+      if (isObj(p.pending) && p.pending.status === "requesting") p.pending.status = "failed";
+      if (isObj(p.pending) && !isObj(p.pending.error)) p.pending.error = { code: "INTERRUPTED_BY_RELOAD", message: "请求中刷新，批次已中断，可重试" };
+      pushWarn(warnings, "INTERRUPTED_BY_RELOAD", "performance 请求停在 requesting 状态，已标记 failed，刷新后不会自动重发");
+    }
+
+    if (Array.isArray(p.pendingInteraction)) {
+      p.pendingInteraction = null;
+      pushWarn(warnings, "INVALID_PENDING_INTERACTION", "pendingInteraction 不能是数组（首版单对象），已清空为 null");
+    } else if (p.pendingInteraction !== null && p.pendingInteraction !== undefined && !isObj(p.pendingInteraction)) {
+      p.pendingInteraction = null;
+      pushWarn(warnings, "INVALID_PENDING_INTERACTION", "pendingInteraction 结构非法，已清空为 null");
+    }
+    if (p.pendingInteraction === undefined) p.pendingInteraction = null;
+    if (isObj(p.pendingInteraction)) {
+      var pi = p.pendingInteraction;
+      var piid = typeof pi.interactionId === "string" ? pi.interactionId.trim() : "";
+      if (!piid) {
+        p.pendingInteraction = null;
+        pushWarn(warnings, "INVALID_PENDING_INTERACTION", "pendingInteraction 缺少 interactionId，已清空为 null");
+      } else {
+        p.pendingInteraction = {
+          interactionId: piid,
+          batchId: typeof pi.batchId === "string" ? pi.batchId : "",
+          resolved: pi.resolved === true
+        };
+      }
+    }
+    if (p.status === "awaiting_interaction" && !isObj(p.pendingInteraction)) {
+      p.status = "awaiting_player";
+      pushWarn(warnings, "PERFORMANCE_INVALID", "awaiting_interaction 缺少 pendingInteraction，已退回 awaiting_player");
+    }
+    if (p.auxiliary !== null && p.auxiliary !== undefined && !isObj(p.auxiliary)) p.auxiliary = null;
+    if (p.auxiliary === undefined) p.auxiliary = null;
+
+    if (run.lastPerformanceBatchId !== undefined && typeof run.lastPerformanceBatchId !== "string") delete run.lastPerformanceBatchId;
+    return run;
+  }
+
+  function normalizeSuspension(state, warnings) {
+    var st = state && state.story;
+    if (!isObj(st)) return;
+    if (!Object.prototype.hasOwnProperty.call(st, "suspension") || st.suspension === null || st.suspension === undefined) return;
+    var sus = st.suspension;
+    if (!isObj(sus) || Array.isArray(sus)) {
+      st.suspension = {
+        kind: "fixed_event",
+        status: "waiting_resume",
+        ownerRunId: "",
+        createdAt: 0,
+        position: null,
+        runtime: null,
+        reason: "invalid_snapshot",
+        invalid: true,
+        errorCode: "SUSPENSION_INVALID"
+      };
+      pushWarn(warnings, "SUSPENSION_INVALID", "固定事件挂起快照不是对象，已保留损坏标记，不会静默丢弃");
+      return;
+    }
+    var reasons = [];
+    if (typeof sus.kind !== "string" || !sus.kind) { sus.kind = "fixed_event"; reasons.push("kind"); }
+    if (sus.status !== "paused" && sus.status !== "waiting_resume") { sus.status = "waiting_resume"; reasons.push("status"); }
+    if (typeof sus.ownerRunId !== "string") { sus.ownerRunId = ""; reasons.push("ownerRunId"); }
+    if (typeof sus.createdAt !== "number" || !isFinite(sus.createdAt)) { sus.createdAt = 0; reasons.push("createdAt"); }
+    if (sus.reason === undefined) sus.reason = "";
+    else if (typeof sus.reason !== "string") { sus.reason = String(sus.reason); reasons.push("reason"); }
+    if (!isObj(sus.position) || Array.isArray(sus.position)) {
+      sus.position = null;
+      reasons.push("position");
+    } else {
+      var posBad = false;
+      if (!Number.isInteger(sus.position.day) || sus.position.day < 1) posBad = true;
+      if (!Number.isInteger(sus.position.slotIndex) || sus.position.slotIndex < 0 || sus.position.slotIndex > 2) posBad = true;
+      if (typeof sus.position.place !== "string" || !sus.position.place) posBad = true;
+      if (posBad) { sus.position = null; reasons.push("position.fields"); }
+    }
+    if (!isObj(sus.runtime) || Array.isArray(sus.runtime)) {
+      sus.runtime = null;
+      reasons.push("runtime");
+    } else {
+      var rt = sus.runtime;
+      if (!("active" in rt)) { rt.active = []; reasons.push("runtime.active.missing"); }
+      else if (!Array.isArray(rt.active)) { rt.active = []; reasons.push("runtime.active"); }
+      if (!("queue" in rt)) { rt.queue = []; reasons.push("runtime.queue.missing"); }
+      else if (!Array.isArray(rt.queue)) { rt.queue = []; reasons.push("runtime.queue"); }
+      if (!("queueTrace" in rt)) { rt.queueTrace = null; reasons.push("runtime.queueTrace.missing"); }
+      if (!("scene" in rt)) { rt.scene = null; reasons.push("runtime.scene.missing"); }
+      else if (rt.scene !== null && !isObj(rt.scene)) { rt.scene = null; reasons.push("runtime.scene"); }
+      if (!("actionUsed" in rt)) { rt.actionUsed = false; reasons.push("runtime.actionUsed.missing"); }
+      else if (typeof rt.actionUsed !== "boolean") { rt.actionUsed = false; reasons.push("runtime.actionUsed"); }
+      if (!("lastSettle" in rt)) { rt.lastSettle = null; reasons.push("runtime.lastSettle.missing"); }
+    }
+    if (reasons.length) {
+      sus.invalid = true;
+      sus.errorCode = "SUSPENSION_INVALID";
+      pushWarn(warnings, "SUSPENSION_INVALID", "固定事件挂起快照字段异常，已修复并保留待恢复：" + reasons.join("、"), { fields: reasons });
+    } else if (sus.invalid === true) {
+      pushWarn(warnings, "SUSPENSION_INVALID", "固定事件挂起快照仍标记为损坏，未自动恢复", { fields: [] });
+    }
+  }
+
+  function normalizeStoryLogFields(p, warnings) {
+    if (!isObj(p)) return p;
+    if (!Array.isArray(p.log)) {
+      if (p.log !== undefined && p.log !== null) pushWarn(warnings, "INVALID_STORY_LOG_FIELDS", "state.log 不是数组，已回退为空数组");
+      p.log = [];
+      return p;
+    }
+    var bad = [];
+    p.log.forEach(function (r) {
+      if (!isObj(r)) return;
+      if (Object.prototype.hasOwnProperty.call(r, "segments")) {
+        var segs = r.segments;
+        var segOk = Array.isArray(segs) && segs.length > 0 && segs.every(function (seg) {
+          return isObj(seg) && typeof seg.type === "string" && seg.type.trim().length > 0;
+        });
+        if (!segOk) {
+          delete r.segments;
+          bad.push({ seq: r.seq, messageId: r.messageId || null, field: "segments" });
+        }
+      }
+      ["messageId", "batchId"].forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(r, k) && (typeof r[k] !== "string" || !r[k])) {
+          delete r[k];
+          bad.push({ seq: r.seq, messageId: null, field: k });
+        }
+      });
+      ["origin", "cardRef"].forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(r, k) && (!isObj(r[k]) || Array.isArray(r[k]))) {
+          delete r[k];
+          bad.push({ seq: r.seq, messageId: r.messageId || null, field: k });
+        }
+      });
+    });
+    if (bad.length) {
+      pushWarn(warnings, "INVALID_STORY_LOG_FIELDS", "日志记录含有非法结构化字段，已丢弃非法字段并保留旧 text/kind/speaker 供旧渲染回退", {
+        count: bad.length,
+        sample: bad.slice(0, 20)
+      });
+    }
+    return p;
+  }
+
   function normalizeState(p) {
     if (!isObj(p.story)) p.story = emptyState();
     var st = p.story;
+    var warnings = [];
     st.version = STORY_STATE_VERSION;
     if (!Array.isArray(st.history)) st.history = [];
     st.history = st.history.filter(isObj).slice(-MAX_HISTORY);
-    if (!isObj(st.active)) { st.active = null; return p.story; }
-    var r = st.active;
-    if (!isObj(r.packSnapshot) || !Array.isArray(r.packSnapshot.nodes) || !r.packId) {
+    if (!isObj(st.active)) {
       st.active = null;
-      return p.story;
+    } else {
+      var r = st.active;
+      if (!isObj(r.packSnapshot) || !Array.isArray(r.packSnapshot.nodes) || !r.packId) {
+        st.active = null;
+      } else {
+        r.runId = typeof r.runId === "string" && r.runId ? r.runId : genRunId();
+        r.packId = String(r.packId);
+        r.packName = typeof r.packName === "string" ? r.packName : (r.packSnapshot.packName || r.packId);
+        r.packVersion = typeof r.packVersion === "string" ? r.packVersion : (r.packSnapshot.packVersion || "");
+        r.nodeId = typeof r.nodeId === "string" && r.nodeId ? r.nodeId : (r.packSnapshot.entryNodeId || "");
+        r.status = r.status === "ended" ? "ended" : "running";
+        r.visitSeq = Number.isFinite(Number(r.visitSeq)) ? Number(r.visitSeq) : 0;
+        r.completedNodes = stringArray(r.completedNodes);
+        r.enteredNodes = stringArray(r.enteredNodes);
+        r.inputs = isObj(r.inputs) ? r.inputs : {};
+        r.choices = isObj(r.choices) ? r.choices : {};
+        r.variables = isObj(r.variables) ? r.variables : {};
+        r.startedAt = Number(r.startedAt) || 0;
+        r.updatedAt = Number(r.updatedAt) || 0;
+        if (r.endedAt != null) r.endedAt = Number(r.endedAt) || 0;
+        if (typeof r.error !== "string") r.error = "";
+        if (!nodeById(r.packSnapshot, r.nodeId)) {
+          r.error = "找不到剧情节点：" + r.nodeId;
+          r.status = "ended";
+        }
+        normalizePerformanceState(r, warnings);
+      }
     }
-    r.runId = typeof r.runId === "string" && r.runId ? r.runId : genRunId();
-    r.packId = String(r.packId);
-    r.packName = typeof r.packName === "string" ? r.packName : (r.packSnapshot.packName || r.packId);
-    r.packVersion = typeof r.packVersion === "string" ? r.packVersion : (r.packSnapshot.packVersion || "");
-    r.nodeId = typeof r.nodeId === "string" && r.nodeId ? r.nodeId : (r.packSnapshot.entryNodeId || "");
-    r.status = r.status === "ended" ? "ended" : "running";
-    r.visitSeq = Number.isFinite(Number(r.visitSeq)) ? Number(r.visitSeq) : 0;
-    r.completedNodes = stringArray(r.completedNodes);
-    r.enteredNodes = stringArray(r.enteredNodes);
-    r.inputs = isObj(r.inputs) ? r.inputs : {};
-    r.choices = isObj(r.choices) ? r.choices : {};
-    r.variables = isObj(r.variables) ? r.variables : {};
-    r.startedAt = Number(r.startedAt) || 0;
-    r.updatedAt = Number(r.updatedAt) || 0;
-    if (r.endedAt != null) r.endedAt = Number(r.endedAt) || 0;
-    if (typeof r.error !== "string") r.error = "";
-    if (!nodeById(r.packSnapshot, r.nodeId)) {
-      r.error = "找不到剧情节点：" + r.nodeId;
-      r.status = "ended";
-    }
+    normalizeSuspension(p, warnings);
+    normalizeStoryLogFields(p, warnings);
+    if (warnings.length) st.warnings = warnings.slice(-50);
+    else if (Object.prototype.hasOwnProperty.call(st, "warnings")) delete st.warnings;
     return p.story;
   }
 
@@ -977,6 +1584,62 @@ Game.StoryEngine = (function () {
     return applySetVariables(run, node.setVariables);
   }
 
+  function freshPerformance(run, node) {
+    return {
+      nodeId: node.id,
+      visitSeq: run.visitSeq,
+      turnCount: 0,
+      status: "ready",
+      closing: false,
+      closingReason: null,
+      lastBatchId: null,
+      spokenIds: [],
+      lastActionTurn: null,
+      pending: null,
+      pendingInteraction: null,
+      auxiliary: null
+    };
+  }
+
+  function snapshotState(s) {
+    try { return clone(s); } catch (e) { return null; }
+  }
+  function restoreState(s, snap) {
+    if (!isObj(s) || !isObj(snap)) return;
+    Object.keys(s).forEach(function (k) { delete s[k]; });
+    Object.keys(snap).forEach(function (k) { s[k] = snap[k]; });
+  }
+
+  function validatePerformanceEnter(s, run, node) {
+    if (window.Game && Game.SceneContext && typeof Game.SceneContext.build === "function" && typeof Game.SceneContext.validate === "function") {
+      try {
+        var ctx = Game.SceneContext.build(s, { batchId: "enter:" + node.id });
+        var vr = Game.SceneContext.validate(ctx, s);
+        if (!vr || !vr.ok) {
+          return {
+            ok: false,
+            code: (vr && vr.code) || "SCENE_STATE_MISMATCH",
+            message: (vr && vr.message) || "performance 节点场景断言失败",
+            details: vr && vr.details
+          };
+        }
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, code: "SCENE_STATE_MISMATCH", message: "performance 节点场景断言异常：" + ((e && e.message) || e) };
+      }
+    }
+    // 兜底（正常加载时 SceneContext 一定存在）
+    var scene = isObj(node.scene) ? node.scene : {};
+    if (scene.location && String(scene.location) !== String(s.place)) {
+      return { ok: false, code: "SCENE_STATE_MISMATCH", message: "节点声明地点 " + scene.location + "，但正式世界状态是 " + s.place };
+    }
+    var slotName = (Game.State && Game.State.SLOTS && Game.State.SLOTS[s.slotIndex]) || "";
+    if (scene.time && String(scene.time) !== String(slotName)) {
+      return { ok: false, code: "SCENE_STATE_MISMATCH", message: "节点声明时段 " + scene.time + "，但正式世界状态是 " + slotName };
+    }
+    return { ok: true };
+  }
+
   function enterNode(s, run, targetId, opts, depth) {
     opts = opts || {};
     depth = depth || 0;
@@ -1000,6 +1663,7 @@ Game.StoryEngine = (function () {
         return err("NODE_UNAVAILABLE", "节点条件不满足：" + node.id, { nodeId: node.id });
       }
     }
+    var perfSnap = node.type === "performance" ? snapshotState(s) : null;
     // 节点级世界状态效果：只在本次 run 首次进入该节点时执行；失败时不改 run / 不写变量
     var firstEnter = !Array.isArray(run.enteredNodes) || run.enteredNodes.indexOf(node.id) < 0;
     if (firstEnter && Array.isArray(node.effects) && node.effects.length) {
@@ -1008,6 +1672,7 @@ Game.StoryEngine = (function () {
         reason: "进入剧情节点：" + (node.title || node.id)
       });
       if (!er.ok) {
+        if (perfSnap) restoreState(s, perfSnap);
         return err(er.code || "STATE_EFFECT_FAILED", er.message, {
           nodeId: node.id,
           errors: er.errors || [er.message],
@@ -1019,13 +1684,25 @@ Game.StoryEngine = (function () {
     run.visitSeq = (Number(run.visitSeq) || 0) + 1;
     run.updatedAt = now();
     run.error = "";
-    applyEnterVariables(run, node);
-    if (node.type === "end") {
-      if (run.completedNodes.indexOf(node.id) < 0) run.completedNodes.push(node.id);
-      run.status = "ended";
-      run.endedAt = now();
-    } else {
+    if (node.type === "performance") {
+      var sr = validatePerformanceEnter(s, run, node);
+      if (!sr.ok) {
+        restoreState(s, perfSnap);
+        return err(sr.code || "SCENE_STATE_MISMATCH", sr.message, { nodeId: node.id, details: sr.details });
+      }
+      run.performance = freshPerformance(run, node);
+      applyEnterVariables(run, node);
       run.status = "running";
+    } else {
+      if (run.performance !== undefined) delete run.performance;
+      applyEnterVariables(run, node);
+      if (node.type === "end") {
+        if (run.completedNodes.indexOf(node.id) < 0) run.completedNodes.push(node.id);
+        run.status = "ended";
+        run.endedAt = now();
+      } else {
+        run.status = "running";
+      }
     }
     if (!opts.noSave && Game.State && Game.State.save) Game.State.save();
     return { ok: true, node: node };
@@ -1068,9 +1745,10 @@ Game.StoryEngine = (function () {
     st.active = run;
     var entered = enterNode(s, run, snap.entryNodeId, { noSave: true });
     if (!entered.ok) {
-      st.active = cur || null;
+      s.story.active = cur || null;
       return entered;
     }
+    run = s.story.active;
     if (Game.State && Game.State.save) Game.State.save();
     return {
       ok: true,
@@ -1083,7 +1761,7 @@ Game.StoryEngine = (function () {
   }
 
   function makeGuard(run) {
-    return { runId: run.runId, nodeId: run.nodeId, visitSeq: run.visitSeq };
+    return { runId: run.runId, packId: run.packId, nodeId: run.nodeId, visitSeq: run.visitSeq };
   }
 
   function checkRunning(s, guard) {
@@ -1181,32 +1859,26 @@ Game.StoryEngine = (function () {
     return { ok: errors.length === 0, values: out, errors: errors };
   }
 
-  function submitInput(s, values, guard) {
-    var chk = checkRunning(s, guard);
-    if (!chk.ok) return chk.result;
-    var run = chk.run;
-    var node = nodeById(run.packSnapshot, run.nodeId);
-    if (!node) return err("NODE_NOT_FOUND", "找不到剧情节点：" + run.nodeId);
-    if (node.type !== "input") return err("WRONG_NODE_TYPE", "当前节点不是输入卡片");
-    var valRes = validateInputValues(node, values);
-    if (!valRes.ok) return { ok: false, code: "VALIDATION_FAILED", message: valRes.errors[0], errors: valRes.errors };
-
-    // 先预检所有写操作，避免写了一半失败
+  function prepareInputSubmission(run, fields, values) {
+    var valRes = validateInputValues({ fields: fields }, values);
+    if (!valRes.ok) return { ok: false, result: { ok: false, code: "VALIDATION_FAILED", message: valRes.errors[0], errors: valRes.errors } };
     var writes = [];
-    for (var i = 0; i < node.fields.length; i++) {
-      var f = node.fields[i];
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
       var parsed = parseWriteTo(f.writeTo);
-      if (!parsed) return err("BAD_WRITE_TARGET", "输入框写入目标不合法：" + f.writeTo);
+      if (!parsed) return { ok: false, result: err("BAD_WRITE_TARGET", "输入框写入目标不合法：" + f.writeTo) };
       if (parsed.scope === "player") {
         var def = Game.State.playerDef(parsed.key);
-        if (!def || (def.type || "number") !== "text") return err("BAD_WRITE_TARGET", "玩家资料字段不存在或不是文本类型：" + f.writeTo);
+        if (!def || (def.type || "number") !== "text") return { ok: false, result: err("BAD_WRITE_TARGET", "玩家资料字段不存在或不是文本类型：" + f.writeTo) };
       } else if (!VAR_KEY_RE.test(parsed.key)) {
-        return err("BAD_WRITE_TARGET", "剧情变量名不合法：" + f.writeTo);
+        return { ok: false, result: err("BAD_WRITE_TARGET", "剧情变量名不合法：" + f.writeTo) };
       }
       writes.push({ field: f, target: parsed, value: valRes.values[f.id] });
     }
+    return { ok: true, values: valRes.values, writes: writes };
+  }
 
-    // 玩家资料写入统一作为一次 WorldState 事务（来源 story，失败不改 run / 不写变量）
+  function applyInputPlayerWrites(s, run, writes, reason, nodeId) {
     var playerEffects = [];
     writes.forEach(function (it) {
       if (it.target.scope !== "player") return;
@@ -1217,22 +1889,35 @@ Game.StoryEngine = (function () {
         value: it.value
       });
     });
-    if (playerEffects.length) {
-      if (window.Game && Game.WorldState && Game.WorldState.applyEffects) {
-        var wr = applyStoryEffects(chk.s, run, playerEffects, {
-          nodeId: node.id,
-          reason: "剧情输入：" + run.packName
-        });
-        if (!wr.ok) return err("PLAYER_WRITE_FAILED", wr.message, { errors: wr.errors || [wr.message] });
-      } else {
-        for (var pw = 0; pw < writes.length; pw++) {
-          var pit = writes[pw];
-          if (pit.target.scope !== "player") continue;
-          var pr = Game.State.setPlayerStat(pit.target.key, pit.value, "剧情输入：" + run.packName);
-          if (!pr || !pr.ok) return err("PLAYER_WRITE_FAILED", (pr && pr.reason) || ("写入玩家资料失败：" + pit.target.key));
-        }
+    if (!playerEffects.length) return { ok: true, written: [] };
+    if (window.Game && Game.WorldState && Game.WorldState.applyEffects) {
+      var wr = applyStoryEffects(s, run, playerEffects, { nodeId: nodeId, reason: reason });
+      if (!wr.ok) return err("PLAYER_WRITE_FAILED", wr.message, { errors: wr.errors || [wr.message] });
+    } else {
+      for (var pw = 0; pw < writes.length; pw++) {
+        var pit = writes[pw];
+        if (pit.target.scope !== "player") continue;
+        var pr = Game.State.setPlayerStat(pit.target.key, pit.value, reason);
+        if (!pr || !pr.ok) return err("PLAYER_WRITE_FAILED", (pr && pr.reason) || ("写入玩家资料失败：" + pit.target.key));
       }
     }
+    return { ok: true };
+  }
+
+  function submitInput(s, values, guard) {
+    var chk = checkRunning(s, guard);
+    if (!chk.ok) return chk.result;
+    var run = chk.run;
+    var node = nodeById(run.packSnapshot, run.nodeId);
+    if (!node) return err("NODE_NOT_FOUND", "找不到剧情节点：" + run.nodeId);
+    if (node.type !== "input") return err("WRONG_NODE_TYPE", "当前节点不是输入卡片");
+    var prep = prepareInputSubmission(run, node.fields, values);
+    if (!prep.ok) return prep.result;
+    var writes = prep.writes;
+
+    // 玩家资料写入统一作为一次 WorldState 事务（来源 story，失败不改 run / 不写变量）
+    var prw = applyInputPlayerWrites(chk.s, run, writes, "剧情输入：" + run.packName, node.id);
+    if (!prw.ok) return prw;
 
     var written = [];
     for (var w = 0; w < writes.length; w++) {
@@ -1244,7 +1929,7 @@ Game.StoryEngine = (function () {
         written.push("variables." + it.target.key);
       }
     }
-    run.inputs[node.id] = valRes.values;
+    run.inputs[node.id] = prep.values;
     markCompleted(run, node.id);
     run.updatedAt = now();
     var nr = resolveNext(chk.s, node, run, null);
@@ -1302,6 +1987,519 @@ Game.StoryEngine = (function () {
     return finishTransition(chk.s, run, nr.nodeId);
   }
 
+  /* ======================= performance 剧情引擎（阶段 B） ======================= */
+
+  function nodeCompletion(node) {
+    var c = (node && isObj(node.completion)) ? node.completion : {};
+    var minTurns = Number.isInteger(c.minTurns) ? c.minTurns : 1;
+    var maxTurns = Number.isInteger(c.maxTurns) ? c.maxTurns : 3;
+    if (minTurns < 1) minTurns = 1;
+    if (maxTurns < 1) maxTurns = 3;
+    if (minTurns > maxTurns) minTurns = maxTurns;
+    return {
+      mode: PERFORMANCE_MODES.indexOf(c.mode) >= 0 ? c.mode : "model_signal",
+      minTurns: minTurns,
+      maxTurns: maxTurns,
+      requiredSpeakers: uniq((Array.isArray(c.requiredSpeakers) ? c.requiredSpeakers : []).map(canonSpeaker)),
+      onMaxTurns: c.onMaxTurns === "advance" ? "advance" : "wait",
+      critical: c.critical === true
+    };
+  }
+
+  function ensurePerformance(run, node) {
+    var p = run.performance;
+    if (!isObj(p) || p.nodeId !== node.id || Number(p.visitSeq) !== Number(run.visitSeq)) {
+      run.performance = freshPerformance(run, node);
+      return run.performance;
+    }
+    if (!Number.isInteger(p.turnCount) || p.turnCount < 0) p.turnCount = 0;
+    if (PERFORMANCE_STATUSES.indexOf(p.status) < 0) p.status = "ready";
+    if (typeof p.closing !== "boolean") p.closing = false;
+    if (p.closingReason !== null && typeof p.closingReason !== "string") p.closingReason = null;
+    if (p.lastBatchId !== null && typeof p.lastBatchId !== "string") p.lastBatchId = null;
+    if (!Array.isArray(p.spokenIds)) p.spokenIds = [];
+    p.spokenIds = uniq(p.spokenIds.filter(function (x) { return typeof x === "string" && x; }).map(canonSpeaker));
+    if (p.lastActionTurn !== null && (!Number.isInteger(p.lastActionTurn) || p.lastActionTurn < 1)) p.lastActionTurn = null;
+    if (!isObj(p.pending)) p.pending = null;
+    if (!isObj(p.pendingInteraction)) p.pendingInteraction = null;
+    if (!isObj(p.auxiliary)) p.auxiliary = null;
+    return p;
+  }
+
+  function checkPerformanceGuard(s, guard) {
+    s = s || (Game.State && Game.State.get());
+    var run = getActive(s);
+    if (!run) return { ok: false, result: err("NO_ACTIVE", "当前没有进行中的剧情") };
+    if (run.status !== "running") return { ok: false, result: err("ALREADY_ENDED", "当前剧情已经结束") };
+    if (run.error) return { ok: false, result: err("NODE_NOT_FOUND", run.error) };
+    if (!isObj(guard) ||
+        guard.runId !== run.runId ||
+        guard.packId !== run.packId ||
+        guard.nodeId !== run.nodeId ||
+        Number(guard.visitSeq) !== Number(run.visitSeq)) {
+      return { ok: false, result: err("STALE_BATCH", "批次已过期（剧情进度已变化），请重新规划本回合") };
+    }
+    var node = nodeById(run.packSnapshot, run.nodeId);
+    if (!node) return { ok: false, result: err("NODE_NOT_FOUND", "找不到剧情节点：" + run.nodeId) };
+    if (node.type !== "performance") return { ok: false, result: err("WRONG_NODE_TYPE", "当前节点不是 performance 节点：" + node.id) };
+    var perf = ensurePerformance(run, node);
+    return { ok: true, run: run, node: node, s: s, perf: perf };
+  }
+
+  function performanceResult(perf, extra) {
+    var out = {
+      ok: true,
+      turnCount: perf.turnCount,
+      status: perf.status,
+      closing: perf.closing,
+      closingReason: perf.closingReason,
+      spokenIds: perf.spokenIds.slice(),
+      lastActionTurn: perf.lastActionTurn,
+      pendingInteraction: perf.pendingInteraction ? clone(perf.pendingInteraction) : null
+    };
+    if (extra && typeof extra === "object") Object.keys(extra).forEach(function (k) { out[k] = extra[k]; });
+    return out;
+  }
+
+  function performanceBatchInfo(result) {
+    var batch = (isObj(result) && isObj(result.batch)) ? result.batch : result;
+    var messages = (isObj(batch) && Array.isArray(batch.messages)) ? batch.messages : [];
+    var plan = isObj(result) && isObj(result.plan) ? result.plan : null;
+    var batchId = "";
+    if (isObj(result) && typeof result.batchId === "string" && result.batchId) batchId = result.batchId;
+    else if (isObj(batch) && typeof batch.batchId === "string" && batch.batchId) batchId = batch.batchId;
+    else if (plan && typeof plan.batchId === "string" && plan.batchId) batchId = plan.batchId;
+    var segments = [];
+    messages.forEach(function (m, mi) {
+      if (!isObj(m) || !Array.isArray(m.segments)) return;
+      m.segments.forEach(function (seg, si) {
+        if (isObj(seg) && (seg.type === "choice" || seg.type === "input")) {
+          segments.push({ messageIndex: mi, segmentIndex: si, type: seg.type, interactionId: typeof seg.interactionId === "string" ? seg.interactionId : "" });
+        }
+      });
+    });
+    var speakers = [];
+    messages.forEach(function (m) {
+      if (!isObj(m)) return;
+      var sid = canonSpeaker(m.speakerId || m.speaker || "");
+      if (sid && speakers.indexOf(sid) < 0) speakers.push(sid);
+    });
+    var selectedActions = [];
+    if (isObj(result) && Array.isArray(result.selectedActions)) selectedActions = result.selectedActions;
+    else if (isObj(result) && Array.isArray(result.actions)) selectedActions = result.actions;
+    else if (plan && Array.isArray(plan.selectedActions)) selectedActions = plan.selectedActions;
+    var hasAction = selectedActions.length > 0 || (isObj(result) && (result.actionSelected === true || result.hasAction === true));
+    return {
+      batch: batch || {},
+      messages: messages,
+      turnStatus: isObj(batch) ? batch.turnStatus : undefined,
+      batchId: batchId,
+      interactionSegments: segments,
+      speakers: speakers,
+      hasAction: hasAction
+    };
+  }
+
+  function applyPerformanceTurn(s, guard, result) {
+    s = s || (Game.State && Game.State.get());
+    if (!s) return err("NO_STATE", "没有可用的存档");
+    var run0 = getActive(s);
+    var info0 = performanceBatchInfo(result);
+    var batchId0 = info0.batchId;
+    if (!batchId0 && run0 && isObj(run0.performance) && isObj(run0.performance.pending) && typeof run0.performance.pending.batchId === "string") {
+      batchId0 = run0.performance.pending.batchId;
+    }
+    if (run0 && batchId0 && (run0.lastPerformanceBatchId === batchId0 || (isObj(run0.performance) && run0.performance.lastBatchId === batchId0))) {
+      return {
+        ok: true,
+        duplicate: true,
+        code: "DUPLICATE_BATCH",
+        message: "该批次已提交，忽略重复调用",
+        batchId: batchId0,
+        nodeId: run0.nodeId,
+        visitSeq: run0.visitSeq,
+        status: run0.performance ? run0.performance.status : run0.status,
+        turnCount: run0.performance ? run0.performance.turnCount : null,
+        transitioned: false
+      };
+    }
+    var chk = checkPerformanceGuard(s, guard);
+    if (!chk.ok) return chk.result;
+    var run = chk.run;
+    var node = chk.node;
+    var perf = chk.perf;
+    var info = performanceBatchInfo(result);
+    var batchId = info.batchId || batchId0;
+    if (!batchId) return err("BATCH_ID_MISSING", "批次缺少 batchId，无法保证幂等提交");
+    if (!info.messages.length) return err("INVALID_BATCH", "批次没有可提交的 messages");
+    if (info.turnStatus !== "awaiting_player" && info.turnStatus !== "completed") {
+      return err("INVALID_TURN_STATUS", "批次 turnStatus 只能是 awaiting_player 或 completed");
+    }
+    if (perf.pendingInteraction && perf.pendingInteraction.resolved !== true) {
+      return err("BUSY_CURRENT_TURN", "当前仍有未完成的玩家交互，需先提交该交互结果");
+    }
+    var completion = nodeCompletion(node);
+    var interSegs = info.interactionSegments;
+    if (interSegs.length > 1) {
+      return err("MULTIPLE_PENDING_INTERACTIONS", "同一演绎批次最多允许 1 个未完成 choice/input 交互，整批拒绝", {
+        interactionCount: interSegs.length
+      });
+    }
+    var interSeg = interSegs.length === 1 ? interSegs[0] : null;
+    var interDef = null;
+    if (interSeg) {
+      var list = Array.isArray(node.interactions) ? node.interactions : [];
+      for (var ii = 0; ii < list.length; ii++) {
+        if (isObj(list[ii]) && list[ii].id === interSeg.interactionId) { interDef = list[ii]; break; }
+      }
+      if (!interDef) return err("UNAUTHORIZED_INTERACTION", "交互未在节点 interactions 中授权：" + interSeg.interactionId);
+      if (interDef.type !== interSeg.type) return err("UNAUTHORIZED_INTERACTION", "交互类型与节点声明不一致：" + interSeg.interactionId);
+    }
+    if (info.turnStatus === "completed") {
+      if (completion.mode === "player_choice" || completion.mode === "player_input") {
+        return err("PREMATURE_COMPLETION", completion.mode + " 节点必须等待玩家提交交互，模型不能声明 completed");
+      }
+      if (interSeg) return err("PREMATURE_COMPLETION", "本批次包含尚未完成的交互，不能同时声明 completed");
+      if (perf.pendingInteraction && perf.pendingInteraction.resolved !== true) {
+        return err("PREMATURE_COMPLETION", "仍有未完成的 pendingInteraction，不能声明 completed");
+      }
+    }
+    var newTurnCount = (Number(perf.turnCount) || 0) + 1;
+    var newSpoken = uniq((perf.spokenIds || []).concat(info.speakers).map(canonSpeaker));
+    var missingSpeakers = completion.requiredSpeakers.filter(function (id) { return newSpoken.indexOf(canonSpeaker(id)) < 0; });
+
+    function applyPerfCore(targetPerf) {
+      targetPerf.turnCount = newTurnCount;
+      targetPerf.spokenIds = newSpoken;
+      targetPerf.lastBatchId = batchId;
+      if (info.hasAction) targetPerf.lastActionTurn = newTurnCount;
+    }
+    function resultFor(targetPerf, extra) {
+      var base = { batchId: batchId, nodeId: run.nodeId, visitSeq: run.visitSeq };
+      if (extra) Object.keys(extra).forEach(function (k) { base[k] = extra[k]; });
+      return performanceResult(targetPerf, base);
+    }
+    function resolveExit() {
+      var nr = resolveNext(s, node, run, null);
+      if (!nr.ok) return nr;
+      if (!nr.nodeId) return { ok: false, result: err("TRANSITION_NOT_ALLOWED", "节点 " + node.id + " 没有合法脚本出口，无法推进", { nodeId: node.id }) };
+      if (!nodeById(run.packSnapshot, nr.nodeId)) {
+        return { ok: false, result: err("TRANSITION_NOT_ALLOWED", "下一节点不存在：" + nr.nodeId, { nodeId: nr.nodeId }) };
+      }
+      return { ok: true, nodeId: nr.nodeId };
+    }
+    function doAdvance(targetPerf, targetId, extra) {
+      var snap = snapshotState(s);
+      applyPerfCore(targetPerf);
+      targetPerf.status = "completed";
+      markCompleted(run, node.id);
+      run.updatedAt = now();
+      if (extra && extra.debugEvent) run.lastDebugEvent = clone(extra.debugEvent);
+      var entered = enterNode(s, run, targetId, { noSave: true });
+      if (!entered.ok) {
+        restoreState(s, snap);
+        return entered;
+      }
+      var curRun = getActive(s) || run;
+      curRun.lastPerformanceBatchId = batchId;
+      var outExtra = { transitioned: true, completedNodeId: node.id, nodeId: curRun.nodeId, visitSeq: curRun.visitSeq, status: curRun.performance ? curRun.performance.status : curRun.status, ended: curRun.status === "ended" };
+      if (extra) Object.keys(extra).forEach(function (k) { outExtra[k] = extra[k]; });
+      outExtra.performance = curRun.performance ? clone(curRun.performance) : null;
+      outExtra.turnCount = curRun.performance ? curRun.performance.turnCount : newTurnCount;
+      return {
+        ok: true,
+        batchId: batchId,
+        duplicate: false,
+        nodeId: curRun.nodeId,
+        visitSeq: curRun.visitSeq,
+        status: outExtra.status,
+        ended: curRun.status === "ended",
+        transitioned: true,
+        completedNodeId: node.id,
+        closing: curRun.performance ? curRun.performance.closing : false,
+        closingReason: curRun.performance ? curRun.performance.closingReason : null,
+        performance: curRun.performance ? clone(curRun.performance) : null,
+        debugEvent: extra && extra.debugEvent ? clone(extra.debugEvent) : null
+      };
+    }
+
+    /* 1) 模型正常声明 completed */
+    if (info.turnStatus === "completed") {
+      if (newTurnCount < completion.minTurns) {
+        return err("PREMATURE_COMPLETION", "未达到 minTurns（" + newTurnCount + " / " + completion.minTurns + "），不能声明 completed");
+      }
+      if (missingSpeakers.length) {
+        return err("REQUIRED_SPEAKERS_MISSING", "完成条件缺少必说话角色：" + missingSpeakers.join("、"), { missingSpeakers: missingSpeakers });
+      }
+      var exit = resolveExit();
+      if (!exit.ok) return exit.result;
+      return doAdvance(perf, exit.nodeId, null);
+    }
+
+    /* 2) player_choice / player_input：等待玩家 */
+    if (completion.mode === "player_choice" || completion.mode === "player_input") {
+      var snapP = snapshotState(s);
+      applyPerfCore(perf);
+      if (interDef) {
+        perf.status = "awaiting_interaction";
+        perf.pendingInteraction = { interactionId: interDef.id, batchId: batchId, resolved: false };
+      } else {
+        perf.status = "awaiting_player";
+      }
+      if (newTurnCount >= completion.maxTurns) {
+        perf.closing = true;
+        perf.closingReason = "max_turns_wait_player";
+      }
+      run.updatedAt = now();
+      run.lastPerformanceBatchId = batchId;
+      if (!perf) restoreState(s, snapP);
+      return resultFor(perf, { duplicate: false, transitioned: false });
+    }
+
+    /* 3) model_signal + awaiting_player：若带交互则进入等待交互 */
+    var newPending = perf.pendingInteraction;
+    if (interDef) newPending = { interactionId: interDef.id, batchId: batchId, resolved: false };
+    var willStatus = interDef ? "awaiting_interaction" : "awaiting_player";
+
+    /* 3a) maxTurns 收束：未完成交互/等待玩家先保持等待，不绕过 */
+    if (newTurnCount >= completion.maxTurns) {
+      if (willStatus === "awaiting_interaction") {
+        var snapI = snapshotState(s);
+        applyPerfCore(perf);
+        perf.status = "awaiting_interaction";
+        perf.pendingInteraction = newPending;
+        perf.closing = true;
+        perf.closingReason = "max_turns_wait_player";
+        run.updatedAt = now();
+        run.lastPerformanceBatchId = batchId;
+        if (!perf) restoreState(s, snapI);
+        return resultFor(perf, { duplicate: false, transitioned: false });
+      }
+      if (completion.critical || completion.onMaxTurns === "wait") {
+        var snapW = snapshotState(s);
+        applyPerfCore(perf);
+        perf.status = "awaiting_player";
+        perf.pendingInteraction = newPending;
+        perf.closing = true;
+        perf.closingReason = "max_turns";
+        run.updatedAt = now();
+        run.lastPerformanceBatchId = batchId;
+        if (!perf) restoreState(s, snapW);
+        return resultFor(perf, { duplicate: false, transitioned: false });
+      }
+      // onMaxTurns === "advance" && !critical：仅在全条件满足且有合法脚本出口时推进一次
+      var canAdvance = newTurnCount >= completion.minTurns && missingSpeakers.length === 0 && !perf.pendingInteraction && !interDef;
+      if (!canAdvance) {
+        var snapW2 = snapshotState(s);
+        applyPerfCore(perf);
+        perf.status = "awaiting_player";
+        perf.pendingInteraction = newPending;
+        perf.closing = true;
+        perf.closingReason = "max_turns";
+        run.updatedAt = now();
+        run.lastPerformanceBatchId = batchId;
+        if (!perf) restoreState(s, snapW2);
+        return resultFor(perf, { duplicate: false, transitioned: false });
+      }
+      var exitM = resolveExit();
+      if (!exitM.ok) return exitM.result;
+      var dbg = { code: "MAX_TURNS_SCRIPT_ADVANCE", at: now(), nodeId: node.id, visitSeq: run.visitSeq, turnCount: newTurnCount };
+      return doAdvance(perf, exitM.nodeId, { debugEvent: dbg });
+    }
+
+    /* 3b) 未到 maxTurns：普通 awaiting 状态 */
+    var snapN = snapshotState(s);
+    applyPerfCore(perf);
+    perf.status = willStatus;
+    perf.pendingInteraction = newPending;
+    run.updatedAt = now();
+    run.lastPerformanceBatchId = batchId;
+    if (!perf) restoreState(s, snapN);
+    return resultFor(perf, { duplicate: false, transitioned: false });
+  }
+
+  function getPerformanceSpec(s) {
+    s = s || (Game.State && Game.State.get());
+    var run = getActive(s);
+    if (!run) return err("NO_ACTIVE", "当前没有进行中的剧情");
+    var node = nodeById(run.packSnapshot, run.nodeId);
+    if (!node) return err("NODE_NOT_FOUND", "找不到剧情节点：" + run.nodeId);
+    if (node.type !== "performance") return err("WRONG_NODE_TYPE", "当前节点不是 performance 节点：" + node.id);
+    var perf = ensurePerformance(run, node);
+    return {
+      ok: true,
+      runId: run.runId,
+      packId: run.packId,
+      nodeId: node.id,
+      visitSeq: run.visitSeq,
+      guard: makeGuard(run),
+      node: clone(node),
+      performance: clone(perf),
+      completion: nodeCompletion(node),
+      interactions: clone(Array.isArray(node.interactions) ? node.interactions : []),
+      actionPolicy: isObj(node.actionPolicy) ? clone(node.actionPolicy) : { allow: false, preferredActionRate: 0.2, maxActionsPerTurn: 1 },
+      auxiliary: isObj(node.auxiliary) ? clone(node.auxiliary) : { allow: false, maxPerNode: 0, maxPerTurn: 0 },
+      maxMessages: node.maxMessages !== undefined ? node.maxMessages : 8,
+      maxTextChars: node.maxTextChars !== undefined ? node.maxTextChars : 1200
+    };
+  }
+
+  function submitPerformanceInteraction(s, payload, guard) {
+    s = s || (Game.State && Game.State.get());
+    if (!s) return err("NO_STATE", "没有可用的存档");
+    var chk = checkPerformanceGuard(s, guard);
+    if (!chk.ok) return chk.result;
+    var run = chk.run;
+    var node = chk.node;
+    var perf = chk.perf;
+    var pending = perf.pendingInteraction;
+    if (!isObj(pending)) return err("STALE_BATCH", "当前没有待处理的交互，交互卡片已过期");
+    if (payload && typeof payload === "object") {
+      if (payload.interactionId !== undefined && payload.interactionId !== pending.interactionId) {
+        return err("STALE_BATCH", "交互卡片已过期（当前等待的是 " + pending.interactionId + "）");
+      }
+      if (payload.batchId !== undefined && payload.batchId !== pending.batchId) {
+        return err("STALE_BATCH", "交互卡片已过期（批次不匹配）");
+      }
+    }
+    if (pending.resolved === true) return err("ALREADY_RESOLVED", "这个交互已经提交过了");
+    var list = Array.isArray(node.interactions) ? node.interactions : [];
+    var interDef = null;
+    for (var i = 0; i < list.length; i++) {
+      if (isObj(list[i]) && list[i].id === pending.interactionId) { interDef = list[i]; break; }
+    }
+    if (!interDef) return err("STALE_BATCH", "找不到待处理交互的定义：" + pending.interactionId);
+    payload = isObj(payload) ? payload : {};
+    var stateSnap = snapshotState(s);
+    var snapRef = stateSnap;
+    var written = [];
+    var resultPayload = null;
+
+    if (interDef.type === "choice") {
+      var opt = null;
+      var opts = Array.isArray(interDef.options) ? interDef.options : [];
+      for (var oi = 0; oi < opts.length; oi++) {
+        if (opts[oi] && opts[oi].id === String(payload.optionId)) { opt = opts[oi]; break; }
+      }
+      if (!opt) return err("OPTION_NOT_FOUND", "没有这个选项：" + payload.optionId);
+      if (opt.when !== undefined) {
+        var owr = evalStoryCondition(opt.when, s, run.variables || {});
+        if (!owr.ok) {
+          var omsg = (owr.error && owr.error.message) || "选项条件求值失败";
+          return err("CONDITION_ERROR", "交互选项「" + (opt.title || opt.id) + "」条件求值失败：" + omsg, { errors: [omsg] });
+        }
+        if (!owr.value) return err("OPTION_UNAVAILABLE", "这个选项当前不可选：" + (opt.title || opt.id));
+      }
+      // 目标解析：选项 nextNodeId -> 交互 nextNodeId -> 当前节点默认分支/nextNodeId
+      var targetId = "";
+      if (typeof opt.nextNodeId === "string" && opt.nextNodeId) targetId = opt.nextNodeId;
+      else if (typeof interDef.nextNodeId === "string" && interDef.nextNodeId) targetId = interDef.nextNodeId;
+      else {
+        var nrOpt = resolveNext(s, node, run, null);
+        if (!nrOpt.ok) return nrOpt.result;
+        targetId = nrOpt.nodeId || "";
+      }
+      if (targetId && !nodeById(run.packSnapshot, targetId)) {
+        return err("TRANSITION_NOT_ALLOWED", "交互跳转节点不存在：" + targetId, { nodeId: targetId });
+      }
+      if (Array.isArray(opt.effects) && opt.effects.length) {
+        var erOpt = applyStoryEffects(s, run, opt.effects, {
+          nodeId: node.id, choiceId: opt.id, reason: "剧情交互：" + (opt.title || opt.id)
+        });
+        if (!erOpt.ok) {
+          restoreState(s, snapRef);
+          return err(erOpt.code || "STATE_EFFECT_FAILED", erOpt.message, {
+            nodeId: node.id, choiceId: opt.id, errors: erOpt.errors || [erOpt.message], effectError: erOpt.effectError || null
+          });
+        }
+      }
+      if (opt.setVariables) applySetVariables(run, opt.setVariables);
+      run.choices[interDef.id] = opt.id;
+      resultPayload = { optionId: opt.id };
+      written.push("choices." + interDef.id);
+      var choiceTarget = targetId || "";
+      if (choiceTarget) {
+        pending.resolved = true;
+        markCompleted(run, node.id);
+        run.updatedAt = now();
+        var enteredOpt = enterNode(s, run, choiceTarget, { noSave: true });
+        if (!enteredOpt.ok) {
+          restoreState(s, snapRef);
+          return err(enteredOpt.code === "NODE_NOT_FOUND" ? "TRANSITION_NOT_ALLOWED" : (enteredOpt.code || "TRANSITION_NOT_ALLOWED"), enteredOpt.message, { errors: enteredOpt.errors || [enteredOpt.message] });
+        }
+      } else {
+        pending.resolved = true;
+        perf.status = "awaiting_player";
+        run.updatedAt = now();
+      }
+    } else if (interDef.type === "input") {
+      var ifields = Array.isArray(interDef.fields) ? interDef.fields : (isObj(interDef.field) ? [interDef.field] : []);
+      var prep = prepareInputSubmission(run, ifields, payload.values !== undefined ? payload.values : payload.input);
+      if (!prep.ok) return prep.result;
+      var prw = applyInputPlayerWrites(s, run, prep.writes, "剧情交互：" + (interDef.prompt || interDef.id), node.id);
+      if (!prw.ok) {
+        restoreState(s, snapRef);
+        return prw;
+      }
+      var targetIn = "";
+      if (typeof interDef.nextNodeId === "string" && interDef.nextNodeId) targetIn = interDef.nextNodeId;
+      else {
+        var nrIn = resolveNext(s, node, run, null);
+        if (!nrIn.ok) { restoreState(s, snapRef); return nrIn.result; }
+        targetIn = nrIn.nodeId || "";
+      }
+      if (targetIn && !nodeById(run.packSnapshot, targetIn)) {
+        restoreState(s, snapRef);
+        return err("TRANSITION_NOT_ALLOWED", "交互跳转节点不存在：" + targetIn, { nodeId: targetIn });
+      }
+      for (var wi = 0; wi < prep.writes.length; wi++) {
+        var wit = prep.writes[wi];
+        if (wit.target.scope === "player") written.push("player." + wit.target.key);
+        else { run.variables[wit.target.key] = wit.value; written.push("variables." + wit.target.key); }
+      }
+      run.inputs[interDef.id] = prep.values;
+      resultPayload = { values: clone(prep.values) };
+      written.push("inputs." + interDef.id);
+      if (targetIn) {
+        pending.resolved = true;
+        markCompleted(run, node.id);
+        run.updatedAt = now();
+        var enteredIn = enterNode(s, run, targetIn, { noSave: true });
+        if (!enteredIn.ok) {
+          restoreState(s, snapRef);
+          return err(enteredIn.code === "NODE_NOT_FOUND" ? "TRANSITION_NOT_ALLOWED" : (enteredIn.code || "TRANSITION_NOT_ALLOWED"), enteredIn.message, { errors: enteredIn.errors || [enteredIn.message] });
+        }
+      } else {
+        pending.resolved = true;
+        perf.status = "awaiting_player";
+        run.updatedAt = now();
+      }
+    } else {
+      return err("STALE_BATCH", "未知交互类型：" + interDef.type);
+    }
+
+    if (!guard || !isObj(guard)) { restoreState(s, snapRef); return err("STALE_BATCH", "交互提交缺少有效 guard"); }
+    var curRun = getActive(s) || run;
+    if (Game.State && Game.State.save) Game.State.save();
+    var transitioned = curRun.nodeId !== node.id || Number(curRun.visitSeq) !== Number(guard.visitSeq);
+    var curPerf = curRun.performance || null;
+    return {
+      ok: true,
+      batchId: pending.batchId,
+      interactionId: interDef.id,
+      resolved: true,
+      transitioned: transitioned,
+      nodeId: curRun.nodeId,
+      visitSeq: curRun.visitSeq,
+      status: curPerf ? curPerf.status : curRun.status,
+      ended: curRun.status === "ended",
+      pendingInteraction: curPerf && curPerf.pendingInteraction ? clone(curPerf.pendingInteraction) : null,
+      written: written,
+      payload: resultPayload,
+      card: getCard(s).card || null
+    };
+  }
+
   /* 产出当前节点的结构化卡片描述。卡片系统只消费这个结构，不需要了解剧情规则。 */
   function getCard(s) {
     s = s || (Game.State && Game.State.get());
@@ -1318,7 +2516,15 @@ Game.StoryEngine = (function () {
       : { variant: cardType === "media" ? "story-" + node.mediaType : "story-" + node.type, themeId: "default", backgroundId: "scene" };
 
     var content;
-    if (node.type === "text") {
+    if (node.type === "performance") {
+      content = {
+        nodeId: node.id,
+        visitSeq: run.visitSeq,
+        status: run.status,
+        performance: clone(isObj(run.performance) ? run.performance : freshPerformance(run, node)),
+        direction: clone(isObj(node.direction) ? node.direction : {})
+      };
+    } else if (node.type === "text") {
       content = {
         title: node.title || "",
         body: node.body || "",
@@ -1446,6 +2652,8 @@ Game.StoryEngine = (function () {
     NODE_TYPES: NODE_TYPES.slice(),
     TEXT_TYPES: TEXT_TYPES.slice(),
     MEDIA_TYPES: MEDIA_TYPES.slice(),
+    PERFORMANCE_MODES: PERFORMANCE_MODES.slice(),
+    PERFORMANCE_STATUSES: PERFORMANCE_STATUSES.slice(),
     validatePack: validatePack,
     load: load,
     ensureLoaded: ensureLoaded,
@@ -1463,6 +2671,9 @@ Game.StoryEngine = (function () {
     allReferencedAssets: allReferencedAssets,
     emptyState: emptyState,
     normalizeState: normalizeState,
+    normalizePerformanceState: normalizePerformanceState,
+    normalizeSuspension: normalizeSuspension,
+    normalizeStoryLogFields: normalizeStoryLogFields,
     getActive: getActive,
     isActive: isActive,
     start: start,
@@ -1470,6 +2681,9 @@ Game.StoryEngine = (function () {
     submitInput: submitInput,
     selectOption: selectOption,
     getCard: getCard,
+    applyPerformanceTurn: applyPerformanceTurn,
+    submitPerformanceInteraction: submitPerformanceInteraction,
+    getPerformanceSpec: getPerformanceSpec,
     evalCondition: evalCondition,
     modelContext: modelContext,
     progress: progress

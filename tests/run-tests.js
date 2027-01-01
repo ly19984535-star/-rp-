@@ -259,6 +259,89 @@ function installPerformanceStory(G, s, patch) {
   return { node: node, plan: plan };
 }
 
+  /* 阶段 B 测试辅助：可被 validatePack 接受的 performance 剧情包 */
+  function makePerfTestPack(patch) {
+    const pack = {
+      schemaVersion: 1,
+      packType: "story",
+      packId: "pack.perf.b",
+      packName: "阶段B测试剧情",
+      packVersion: "1.0.0",
+      variables: { seen: false },
+      entryNodeId: "node.perf",
+      nodes: [
+        {
+          id: "node.perf",
+          type: "performance",
+          scene: {
+            location: "cafe",
+            time: "evening",
+            description: "咖啡店暖黄灯光。",
+            participants: ["narrator.system", "colleague", "shopkeeper"]
+          },
+          direction: {
+            situation: "打烊前，两位客人同时留了下来。",
+            dramaticGoal: "让玩家察觉两人之间的紧张，但不揭穿原因。",
+            requiredFacts: ["咖啡机已经关了"],
+            allowedDevelopments: ["有人先开口"],
+            forbiddenDevelopments: ["直接说出秘密"]
+          },
+          completion: {
+            mode: "model_signal",
+            minTurns: 1,
+            maxTurns: 2,
+            requiredSpeakers: ["colleague"],
+            onMaxTurns: "wait",
+            critical: false
+          },
+          interactions: [
+            {
+              id: "choose_tea", type: "choice", prompt: "你点哪一种茶？",
+              options: [
+                { id: "black", title: "红茶", nextNodeId: "after", effects: [{ path: "world.weather", operation: "set", value: "rainy" }], setVariables: { seen: true } },
+                { id: "white", title: "白茶", nextNodeId: "after" },
+                { id: "brown", title: "乌龙", nextNodeId: "perf.home", effects: [{ path: "world.weather", operation: "set", value: "snowy" }], setVariables: { seen: true } }
+              ]
+            },
+            {
+              id: "ask_why", type: "input", prompt: "你想问什么？",
+              fields: [{ id: "question", label: "问题", required: true, writeTo: "variables.seen" }],
+              nextNodeId: "after"
+            }
+          ],
+          actionPolicy: { allow: true, preferredActionRate: 0.3, characters: ["colleague"], categories: ["care"], forbiddenActionIds: [], maxActionsPerTurn: 1 },
+          maxMessages: 8,
+          maxTextChars: 1200,
+          nextNodeId: "after"
+        },
+        {
+          id: "perf.home",
+          type: "performance",
+          scene: { location: "home", time: "evening", participants: ["narrator.system", "colleague"] },
+          direction: { situation: "回到家。", dramaticGoal: "测试场景断言回滚。" },
+          completion: { mode: "model_signal", minTurns: 1, maxTurns: 1, requiredSpeakers: [], onMaxTurns: "wait", critical: false },
+          interactions: [],
+          nextNodeId: "after"
+        },
+        { id: "after", type: "text", title: "后日谈", body: "场景结束后的文字。", nextNodeId: "end" },
+        { id: "end", type: "end", title: "终", body: "完。" }
+      ]
+    };
+    if (patch) Object.keys(patch).forEach((k) => { pack[k] = patch[k]; });
+    return pack;
+  }
+
+function makePerfBatch(batchId, messages, turnStatus, extra) {
+  const out = Object.assign({
+    batchId: batchId,
+    batch: { schemaVersion: 1, messages: messages, turnStatus: turnStatus || "awaiting_player", warnings: [] }
+  }, extra || {});
+  return out;
+}
+function perfMsg(speakerId, messageType, segments) {
+  return { speakerId: speakerId, messageType: messageType || (speakerId === "narrator.system" || speakerId === "narrator" ? "narration" : "dialogue"), segments: segments || [{ type: "text", content: "测试台词" }] };
+}
+
 /* ---------- 简单测试跑器 ---------- */
 
 const results = [];
@@ -7055,6 +7138,651 @@ async function main() {
     const r3 = await M.call(req, s);
     assert.strictEqual(r3.ok, true, "Model.call 保持旧语义：finish_reason=length 仍返回 ok（由上层识别截断）");
     assert.strictEqual(s.calls[0].response.finish_reason, "length");
+  });
+
+  /* ---------- T65 performance 节点 Schema 校验与进入断言 ---------- */
+  await test("T65 performance 节点：Schema 校验、requiredSpeakers/scene 断言、进入初始化与失败回滚", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, WS = G.WorldState;
+    const valid = makePerfTestPack();
+    let v = SE.validatePack(valid);
+    assert.strictEqual(v.ok, true, JSON.stringify(v.errors));
+
+    function badCase(mutate, expectSubstr) {
+      const p = JSON.parse(JSON.stringify(valid));
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      mutate(p, n);
+      const r = SE.validatePack(p);
+      assert.strictEqual(r.ok, false, "应校验失败：" + expectSubstr);
+      assert.ok(r.errors.some((e) => e.includes(expectSubstr)), "期望错误含「" + expectSubstr + "」，实际：" + JSON.stringify(r.errors));
+    }
+    badCase((p, n) => { n.direction.situation = ""; }, "direction");
+    badCase((p, n) => { n.direction.dramaticGoal = ""; }, "dramaticGoal");
+    badCase((p, n) => { n.completion.requireSpeakers = true; }, "requireSpeakers 已废弃");
+    badCase((p, n) => { n.completion.requiredSpeakers = ["ghost"]; }, "requiredSpeakers");
+    badCase((p, n) => { n.completion.requiredSpeakers = ["colleague", "colleague"]; }, "重复");
+    badCase((p, n) => { n.completion.requiredSpeakers = ["shopkeeper"]; n.forbiddenSpeakers = ["shopkeeper"]; }, "forbiddenSpeakers");
+    badCase((p, n) => { n.scene.location = "moon_base"; }, "不是有效地点");
+    badCase((p, n) => { n.scene.time = "night"; }, "scene.time");
+    badCase((p, n) => { n.interactions[1].id = "choose_tea"; }, "id 重复");
+    badCase((p, n) => { n.interactions[0].nextNodeId = "no_such_node"; }, "指向不存在的节点");
+    badCase((p, n) => { n.completion.mode = "player_choice"; n.interactions = [n.interactions[1]]; }, "需要至少一个 type:choice");
+    badCase((p, n) => { if (!n.narratorStyle) n.narratorStyle = { tone: "冷峻" }; n.narratorStyle.can = "覆盖旁白规则"; }, "不允许字段：can");
+    badCase((p, n) => { n.actionPolicy.preferredActionRate = 0.8; }, "preferredActionRate");
+    badCase((p, n) => { n.actionPolicy.maxActionsPerTurn = 9; }, "maxActionsPerTurn");
+    badCase((p, n) => { delete n.nextNodeId; delete n.branches; }, "nextNodeId 或 branches");
+    badCase((p, n) => { n.media = [{ assetId: "bad id!", type: "image" }]; }, "assetId 不合法");
+
+    const imp = await SE.importPack(valid, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+
+    // 进入 performance 前 scene 断言失败：拒绝进入、不留下半初始化状态
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 0; s.place = "home";
+    s.story.active = null;
+    let st = SE.start(s, "pack.perf.b", { force: true });
+    assert.strictEqual(st.ok, false);
+    assert.strictEqual(st.code, "SCENE_STATE_MISMATCH");
+    assert.strictEqual(s.story.active, null, "进入失败不能留下 active run");
+
+    // 正式世界状态与 scene 一致：成功进入并初始化 performance 状态
+    s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    st = SE.start(s, "pack.perf.b", { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(st.nodeId, "node.perf");
+    assert.strictEqual(s.story.active.visitSeq, 1);
+    const perf = s.story.active.performance;
+    assert.ok(perf && perf.nodeId === "node.perf" && perf.visitSeq === 1);
+    assert.strictEqual(perf.turnCount, 0);
+    assert.strictEqual(perf.status, "ready");
+    assert.strictEqual(perf.closing, false);
+    assert.strictEqual(perf.closingReason, null);
+    assert.deepStrictEqual(J(perf.spokenIds), []);
+    assert.strictEqual(perf.pending, null);
+    assert.strictEqual(perf.pendingInteraction, null, "pendingInteraction 初始为 null 单对象结构");
+    assert.strictEqual(perf.auxiliary, null);
+    assert.ok(st.card && st.card.cardType === "performance");
+    assert.ok(st.card.guard && st.card.guard.packId === "pack.perf.b", "guard 带 packId");
+
+    // 进入 effects 已执行但 scene 断言失败：已提交的进入效果回滚
+    const p2 = JSON.parse(JSON.stringify(valid));
+    p2.packId = "pack.perf.effect";
+    const n2 = p2.nodes.find((x) => x.id === "node.perf");
+    n2.scene.location = "home";
+    n2.scene.time = "evening";
+    n2.effects = [{ path: "world.weather", operation: "set", value: "sunny" }];
+    const imp2 = await SE.importPack(p2, { replaceExisting: true });
+    assert.strictEqual(imp2.ok, true, JSON.stringify(imp2.errors));
+    const weatherBefore = WS.get("world.weather", { state: s }).value;
+    s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.story.active = null;
+    const st2 = SE.start(s, "pack.perf.effect", { force: true });
+    assert.strictEqual(st2.ok, false);
+    assert.strictEqual(st2.code, "SCENE_STATE_MISMATCH");
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, weatherBefore, "进入效果必须随 scene 断言失败回滚");
+    assert.strictEqual(s.story.active, null);
+
+    // 旧剧情包与旧节点校验仍通过
+    assert.strictEqual(SE.validatePack(demoStoryRaw()).ok, true, "旧示例剧情包仍应校验通过");
+  });
+
+  /* ---------- T66 applyPerformanceTurn 状态机 ---------- */
+  await test("T66 applyPerformanceTurn：轮数/spokenIds/requiredSpeakers/minTurns/maxTurns/幂等/不写日志", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, WS = G.WorldState;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+
+    async function startPack(pack) {
+      const imp = await SE.importPack(pack, { replaceExisting: true });
+      assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+      s.day = 2; s.slotIndex = 2; s.place = "cafe";
+      const st = SE.start(s, pack.packId, { force: true });
+      assert.strictEqual(st.ok, true, JSON.stringify(st));
+      return { guard: st.card.guard, run: s.story.active };
+    }
+    function packWith(id, mutate) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      if (mutate) mutate(p, n);
+      return p;
+    }
+
+    // 1) 基础：STALE_BATCH、多交互整批拒绝、awaiting 累计、重复批次幂等、不写日志
+    const base = await startPack(packWith("pack.perf.t66a"));
+    const guard = base.guard;
+    const logLen = s.log.length;
+    let r = SE.applyPerformanceTurn(s, Object.assign({}, guard, { visitSeq: 99 }), makePerfBatch("b.stale", [perfMsg("narrator.system", "narration")]));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STALE_BATCH");
+    assert.strictEqual(s.story.active.performance.turnCount, 0);
+
+    const multi = makePerfBatch("b.multi", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "x" }, { type: "choice", interactionId: "choose_tea" }]),
+      perfMsg("colleague", "dialogue", [{ type: "input", interactionId: "ask_why" }])
+    ]);
+    r = SE.applyPerformanceTurn(s, guard, multi);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "MULTIPLE_PENDING_INTERACTIONS");
+    assert.strictEqual(s.story.active.performance.turnCount, 0);
+    assert.strictEqual(s.story.active.performance.pendingInteraction, null);
+
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.1", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "灯光很稳。" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.turnCount, 1);
+    assert.strictEqual(r.status, "awaiting_player");
+    assert.strictEqual(r.closing, false);
+    assert.deepStrictEqual(J(s.story.active.performance.spokenIds), ["narrator.system"]);
+    assert.strictEqual(s.story.active.performance.lastBatchId, "b.1");
+    assert.strictEqual(s.log.length, logLen, "applyPerformanceTurn 不写 state.log");
+
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.1", [perfMsg("colleague", "dialogue")], "awaiting_player"));
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.duplicate, true);
+    assert.strictEqual(r.code, "DUPLICATE_BATCH");
+    assert.strictEqual(s.story.active.performance.turnCount, 1, "重复批次不重复推进");
+
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.2", [perfMsg("narrator.system", "narration")], "completed"));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "REQUIRED_SPEAKERS_MISSING");
+    assert.strictEqual(s.story.active.performance.turnCount, 1);
+
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.3", [perfMsg("colleague", "dialogue")], "completed"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, true);
+    assert.strictEqual(r.nodeId, "after");
+    assert.strictEqual(s.story.active.visitSeq, 2);
+    assert.strictEqual(s.story.active.performance, undefined, "切到非 performance 节点清空 performance");
+    assert.ok(s.story.active.completedNodes.includes("node.perf"));
+    assert.strictEqual(s.log.length, logLen, "整个流程仍不直接写日志");
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.3", [perfMsg("colleague", "dialogue")], "completed"));
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.duplicate, true);
+    assert.strictEqual(r.code, "DUPLICATE_BATCH", "跨节点重复提交同 batchId 也幂等");
+
+    // 2) minTurns 前 completed 被拒
+    await startPack(packWith("pack.perf.t66b", (p, n) => { n.completion.minTurns = 2; }));
+    const guardMin = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, guardMin, makePerfBatch("b.min", [perfMsg("colleague", "dialogue")], "completed"));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "PREMATURE_COMPLETION");
+    assert.strictEqual(s.story.active.performance.turnCount, 0);
+
+    // 3) maxTurns + onMaxTurns wait：收束等待，不自动推进
+    await startPack(packWith("pack.perf.t66c"));
+    let g = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.c1", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.closing, false);
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.c2", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+    assert.strictEqual(s.story.active.performance.status, "awaiting_player");
+    assert.strictEqual(s.story.active.performance.closing, true);
+    assert.strictEqual(s.story.active.performance.closingReason, "max_turns");
+    assert.strictEqual(s.story.active.performance.turnCount, 2);
+
+    // 4) critical=true + onMaxTurns advance 也不能自动推进
+    await startPack(packWith("pack.perf.t66d", (p, n) => {
+      n.completion = { mode: "model_signal", minTurns: 1, maxTurns: 1, requiredSpeakers: [], onMaxTurns: "advance", critical: true };
+    }));
+    g = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.d1", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, false);
+    assert.strictEqual(r.closing, true);
+    assert.strictEqual(r.closingReason, "max_turns");
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+
+    // 5) onMaxTurns advance 且条件全满足：按脚本出口推进一次并记调试事件
+    await startPack(packWith("pack.perf.t66e", (p, n) => {
+      n.completion = { mode: "model_signal", minTurns: 1, maxTurns: 1, requiredSpeakers: [], onMaxTurns: "advance", critical: false };
+    }));
+    g = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.e1", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, true);
+    assert.strictEqual(r.nodeId, "after");
+    assert.strictEqual(r.debugEvent && r.debugEvent.code, "MAX_TURNS_SCRIPT_ADVANCE");
+    assert.strictEqual(s.story.active.lastDebugEvent.code, "MAX_TURNS_SCRIPT_ADVANCE");
+
+    // 6) advance 但 requiredSpeakers 尚未覆盖：退回 closing 等待
+    await startPack(packWith("pack.perf.t66f", (p, n) => {
+      n.completion = { mode: "model_signal", minTurns: 1, maxTurns: 1, requiredSpeakers: ["colleague"], onMaxTurns: "advance", critical: false };
+    }));
+    g = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.f1", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, false);
+    assert.strictEqual(r.closing, true);
+    assert.strictEqual(r.closingReason, "max_turns");
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+
+    // 7) advance 但无合法脚本出口：报 TRANSITION_NOT_ALLOWED，不静默结束且回滚本次推进
+    await startPack(packWith("pack.perf.t66g", (p, n) => {
+      n.completion = { mode: "model_signal", minTurns: 1, maxTurns: 1, requiredSpeakers: [], onMaxTurns: "advance", critical: false };
+      n.interactions[0].options[2].nextNodeId = "node.perf"; // 保持节点可达性配置有效
+    }));
+    g = SE.getCard(s).card.guard;
+    const activeNode = s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf");
+    activeNode.nextNodeId = ""; activeNode.branches = [];
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.g1", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "TRANSITION_NOT_ALLOWED");
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+    assert.strictEqual(s.story.active.performance.turnCount, 0, "失败的推进不能留下半更新 turnCount");
+    assert.strictEqual(s.story.active.performance.closing, false);
+
+    // 8) player_choice 模式：maxTurns 必须等玩家交互，pendingInteraction 保持单对象；未完成前拒绝下一批
+    await startPack(packWith("pack.perf.t66h", (p, n) => {
+      n.completion = { mode: "player_choice", minTurns: 1, maxTurns: 1, requiredSpeakers: [], onMaxTurns: "advance", critical: false };
+    }));
+    g = SE.getCard(s).card.guard;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.h1", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "要点茶吗？" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.status, "awaiting_interaction");
+    assert.strictEqual(r.transitioned, false);
+    assert.strictEqual(r.closing, true);
+    assert.strictEqual(r.closingReason, "max_turns_wait_player");
+    assert.ok(r.pendingInteraction && !Array.isArray(r.pendingInteraction));
+    assert.strictEqual(r.pendingInteraction.interactionId, "choose_tea");
+    assert.strictEqual(r.pendingInteraction.batchId, "b.h1");
+    assert.strictEqual(r.pendingInteraction.resolved, false);
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+    const turnBefore = s.story.active.performance.turnCount;
+    r = SE.applyPerformanceTurn(s, g, makePerfBatch("b.h2", [perfMsg("narrator.system", "narration")], "awaiting_player"));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "BUSY_CURRENT_TURN");
+    assert.strictEqual(s.story.active.performance.turnCount, turnBefore);
+  });
+
+  /* ---------- T67 submitPerformanceInteraction 与回滚 ---------- */
+  await test("T67 submitPerformanceInteraction：choice/input 复用脚本写入、resolved 单对象、跳转、回滚与旧 guard", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, WS = G.WorldState;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+
+    async function startPerf(id) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      const imp = await SE.importPack(p, { replaceExisting: true });
+      assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+      s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.story.active = null;
+      const st = SE.start(s, id, { force: true });
+      assert.strictEqual(st.ok, true, JSON.stringify(st));
+      return st.card.guard;
+    }
+
+    // A) 模型批次挂起一个 choice → 各种失败/回滚/成功提交
+    let guard = await startPerf("pack.perf.t67a");
+    let r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.choice", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "你点哪一种茶？" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.performance.status, "awaiting_interaction");
+    assert.ok(!Array.isArray(s.story.active.performance.pendingInteraction));
+
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "bad", batchId: "b.choice" }, guard);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "OPTION_NOT_FOUND");
+    assert.strictEqual(s.story.active.performance.pendingInteraction.resolved, false);
+
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "black", batchId: "other.batch" }, guard);
+    assert.strictEqual(r.code, "STALE_BATCH");
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "black", batchId: "b.choice" }, Object.assign({}, guard, { visitSeq: 99 }));
+    assert.strictEqual(r.code, "STALE_BATCH");
+
+    // 选项 effects 已写入后，进入下一 performance 节点 scene 断言失败：整体回滚
+    const weatherBefore = WS.get("world.weather", { state: s }).value;
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "brown", batchId: "b.choice" }, guard);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "SCENE_STATE_MISMATCH");
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, weatherBefore, "交互 effects 失败必须回滚");
+    assert.strictEqual(s.story.active.variables.seen, false, "setVariables 必须随失败回滚");
+    assert.strictEqual(s.story.active.nodeId, "node.perf");
+    assert.strictEqual(s.story.active.visitSeq, 1);
+    assert.strictEqual(s.story.active.performance.pendingInteraction.resolved, false, "失败后交互保持未完成可重试");
+    assert.ok(s.story.active.performance.pendingInteraction && !Array.isArray(s.story.active.performance.pendingInteraction));
+
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "black", batchId: "b.choice" }, guard);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, true);
+    assert.strictEqual(r.nodeId, "after");
+    assert.strictEqual(r.visitSeq, 2);
+    assert.strictEqual(s.story.active.variables.seen, true);
+    assert.strictEqual(WS.get("world.weather", { state: s }).value, "rainy");
+    assert.strictEqual(s.story.active.choices.choose_tea, "black");
+    assert.ok(s.story.active.completedNodes.includes("node.perf"));
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "black", batchId: "b.choice" }, guard);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STALE_BATCH", "已推进后旧 guard 不能再提交");
+
+    // B) 只追问、不跳转：resolved=true 单对象，再次提交 ALREADY_RESOLVED；新批次可覆盖为新单对象
+    guard = await startPerf("pack.perf.t67b");
+    const nodeB = s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf");
+    nodeB.nextNodeId = ""; nodeB.branches = [];
+    const interB = nodeB.interactions.find((x) => x.id === "choose_tea");
+    interB.nextNodeId = "";
+    interB.options.forEach((o) => { o.nextNodeId = ""; });
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.ask1", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "你点哪一种茶？" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "white", batchId: "b.ask1" }, guard);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, false);
+    assert.strictEqual(r.nodeId, "node.perf");
+    assert.strictEqual(s.story.active.performance.status, "awaiting_player");
+    assert.ok(!Array.isArray(s.story.active.performance.pendingInteraction));
+    assert.strictEqual(s.story.active.performance.pendingInteraction.interactionId, "choose_tea");
+    assert.strictEqual(s.story.active.performance.pendingInteraction.resolved, true);
+    r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "white", batchId: "b.ask1" }, guard);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "ALREADY_RESOLVED");
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.ask2", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "再选一次？" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.performance.pendingInteraction.batchId, "b.ask2");
+    assert.strictEqual(s.story.active.performance.pendingInteraction.resolved, false);
+    assert.ok(!Array.isArray(s.story.active.performance.pendingInteraction), "下一批新交互覆盖为新的单对象");
+
+    // C) input 交互：校验失败不改状态；成功后写变量/inputs并跳转
+    guard = await startPerf("pack.perf.t67c");
+    r = SE.applyPerformanceTurn(s, guard, makePerfBatch("b.input", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "你想问什么？" }, { type: "input", interactionId: "ask_why" }])
+    ], "awaiting_player"));
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.story.active.performance.pendingInteraction.interactionId, "ask_why");
+    r = SE.submitPerformanceInteraction(s, { interactionId: "ask_why", values: {}, batchId: "b.input" }, guard);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "VALIDATION_FAILED");
+    assert.strictEqual(s.story.active.performance.pendingInteraction.resolved, false);
+    r = SE.submitPerformanceInteraction(s, { interactionId: "ask_why", values: { question: "为什么关门" }, batchId: "b.input" }, guard);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.transitioned, true);
+    assert.strictEqual(r.nodeId, "after");
+    assert.strictEqual(s.story.active.variables.seen, "为什么关门");
+    assert.strictEqual(s.story.active.inputs.ask_why.question, "为什么关门");
+    assert.ok(s.story.active.completedNodes.includes("node.perf"));
+  });
+
+  /* ---------- T68 Memory.appendBatch 唯一日志写入入口 ---------- */
+  await test("T68 Memory.appendBatch：唯一日志入口、字段映射、witnesses、幂等、旧卡片 kind:card、整批原子", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const M = G.Memory, S = G.State;
+    const s = S.get();
+    s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    const plan = {
+      batchId: "batch.app.1",
+      guard: { runId: "run.1", packId: "pack.1", nodeId: "node.1", visitSeq: 3 },
+      context: { cast: { participantIds: ["narrator.system", "colleague"] } }
+    };
+    const batch = {
+      schemaVersion: 1,
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "雨停后，咖啡机已经关了。" }]),
+        perfMsg("colleague", "dialogue", [
+          { type: "text", content: "你还没走？" },
+          { type: "choice", interactionId: "choose_tea", prompt: "点茶？", options: [{ id: "black", label: "红茶" }] }
+        ])
+      ],
+      turnStatus: "awaiting_player"
+    };
+    let ar = M.appendBatch(s, batch, plan);
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    assert.strictEqual(ar.count, 2);
+    assert.strictEqual(s.log.length, 2);
+    let recs = ar.records;
+    assert.strictEqual(recs[0].kind, "narrator");
+    assert.strictEqual(recs[0].speaker, "narrator.system");
+    assert.strictEqual(recs[0].messageType, "narration");
+    assert.strictEqual(recs[0].messageId, "batch.app.1:0");
+    assert.strictEqual(recs[0].batchId, "batch.app.1");
+    assert.strictEqual(recs[0].text, "雨停后，咖啡机已经关了。");
+    assert.deepStrictEqual(J(recs[0].witnesses), ["colleague"], "witnesses 来自场景非旁白参与者");
+    assert.deepStrictEqual(J(recs[0].segments), [{ type: "text", content: "雨停后，咖啡机已经关了。" }]);
+    assert.deepStrictEqual(J(recs[0].origin), { type: "story", runId: "run.1", packId: "pack.1", nodeId: "node.1", visitSeq: 3 });
+    assert.strictEqual(recs[0].day, 2);
+    assert.strictEqual(recs[0].slot, "evening");
+    assert.strictEqual(recs[0].place, "cafe");
+    assert.strictEqual(recs[1].kind, "say");
+    assert.strictEqual(recs[1].speaker, "colleague");
+    assert.strictEqual(recs[1].messageType, "dialogue");
+    assert.strictEqual(recs[1].text, "你还没走？", "text 只取文本段，不含选项/输入字段");
+    assert.strictEqual(recs[1].segments.length, 2);
+    assert.strictEqual(recs[1].segments[1].type, "choice");
+    assert.strictEqual(s.seq, 2);
+
+    // 幂等：同 batchId 不重复追加，返回已存在记录
+    ar = M.appendBatch(s, batch, plan);
+    assert.strictEqual(ar.ok, true);
+    assert.strictEqual(ar.duplicate, true);
+    assert.strictEqual(ar.count, 2);
+    assert.strictEqual(s.log.length, 2);
+    assert.strictEqual(s.seq, 2);
+
+    // 旧卡片单条批次：kind:card、messageId=story:<runId>:<nodeId>:<visitSeq>、不进入记忆
+    const cardPlan = {
+      batchId: "legacy.batch.1",
+      guard: { runId: "run.1", packId: "pack.1", nodeId: "node.1", visitSeq: 3 },
+      witnesses: ["colleague"]
+    };
+    const cardMsg = {
+      speakerId: "narrator.system",
+      messageType: "card",
+      kind: "card",
+      text: "旧剧情卡片正文",
+      segments: [
+        { type: "text", content: "旧剧情卡片正文" },
+        { type: "choice", interactionId: "legacy_c", prompt: "选一个", options: [{ id: "a", label: "甲" }] }
+      ]
+    };
+    ar = M.appendBatch(s, cardMsg, cardPlan);
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    const cardRec = ar.records[0];
+    assert.strictEqual(cardRec.kind, "card");
+    assert.strictEqual(cardRec.speaker, "narrator.system");
+    assert.strictEqual(cardRec.messageType, "card");
+    assert.strictEqual(cardRec.messageId, "story:run.1:node.1:3");
+    assert.strictEqual(cardRec.batchId, "legacy.batch.1");
+    assert.strictEqual(cardRec.text, "旧剧情卡片正文");
+    assert.deepStrictEqual(J(cardRec.witnesses), ["colleague"]);
+    assert.ok(!M.splitFor(s, "colleague").earlier.concat(M.splitFor(s, "colleague").heard).some((x) => x.kind === "card"), "kind:card 不进入记忆");
+    assert.strictEqual(M.appendBatch(s, cardMsg, cardPlan).duplicate, true, "旧卡片重放同一批次幂等");
+
+    // 整批原子：任何一条非法则不追加、不递增 seq、不部分写入
+    const logLen = s.log.length, seqBefore = s.seq;
+    ar = M.appendBatch(s, {
+      schemaVersion: 1,
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "合法前半" }]),
+        perfMsg("colleague", "dialogue", [{ type: "text", content: 123 }])
+      ],
+      turnStatus: "awaiting_player"
+    }, { batchId: "batch.bad.1", guard: plan.guard });
+    assert.strictEqual(ar.ok, false);
+    assert.strictEqual(ar.code, "INVALID_SEGMENTS");
+    assert.strictEqual(s.log.length, logLen);
+    assert.strictEqual(s.seq, seqBefore);
+    ar = M.appendBatch(s, {
+      schemaVersion: 1,
+      messages: [
+        perfMsg("narrator.system", "narration", [{ type: "text", content: "合法前半" }]),
+        perfMsg("colleague", "dialogue", [{ type: "text", content: "后半" }])
+      ],
+      turnStatus: "awaiting_player"
+    }, { batchId: "batch.app.1", guard: plan.guard });
+    assert.strictEqual(ar.duplicate, true, "同 batchId 整批幂等，不部分追加");
+
+    // 缺 batchId 且无 messageId：明确错误
+    ar = M.appendBatch(s, { messages: [perfMsg("narrator.system", "narration")] }, {});
+    assert.strictEqual(ar.ok, false);
+    assert.strictEqual(ar.code, "BATCH_ID_MISSING");
+  });
+
+  /* ---------- T69 旧 SAVE_VERSION=6 实际 normalize 兼容测试 ---------- */
+  await test("T69 旧 v6 存档 normalize：performance 修复/请求中刷新、suspension 保留、坏日志回退、旧内容可读", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const S = G.State, SE = G.StoryEngine;
+    assert.strictEqual(S.SAVE_VERSION, 6, "SAVE_VERSION 必须保持 6");
+    const fixture = {
+      version: 6,
+      day: 3, slotIndex: 1, place: "cafe", seq: 4,
+      settings: { mock: true, endpoint: "", model: "", apiKey: "", maxTokens: 600, stream: false },
+      log: [
+        { seq: 1, day: 1, slot: "morning", place: "home", chatId: "scene", witnesses: ["colleague"], kind: "say", speaker: "colleague", text: "旧记录一" },
+        { seq: 2, day: 1, slot: "noon", place: "home", chatId: "scene", witnesses: ["colleague"], kind: "narrator", speaker: "narrator", text: "旧旁白记录" },
+        { seq: 3, day: 1, slot: "evening", place: "cafe", chatId: "scene", witnesses: ["colleague"], kind: "say", speaker: "colleague", text: "坏字段旧记录", segments: "broken", messageId: ["bad"], batchId: 123, origin: "bad", cardRef: [] },
+        { seq: 4, day: 1, slot: "evening", place: "cafe", chatId: "scene", witnesses: ["colleague"], kind: "say", speaker: "colleague", text: "合法新记录", segments: [{ type: "text", content: "合法新记录" }], messageId: "b.ok:0", batchId: "b.ok", origin: { type: "story", runId: "old.run", packId: "pack.old", nodeId: "node.old", visitSeq: 3 }, cardRef: { id: "card.old" } }
+      ],
+      story: {
+        version: 1,
+        history: [],
+        active: {
+          runId: "old.run", packId: "pack.old", packName: "旧档剧情", packVersion: "1",
+          nodeId: "node.old", visitSeq: 3, status: "running",
+          completedNodes: [], enteredNodes: [], inputs: {}, choices: {}, variables: { oldFlag: true },
+          startedAt: 1, updatedAt: 2,
+          performance: {
+            status: "requesting",
+            turnCount: 2,
+            spokenIds: ["colleague", "narrator"],
+            closing: "bad",
+            pending: { batchId: "old.batch.42", status: "requesting" },
+            pendingInteraction: [{ interactionId: "a" }, { interactionId: "b" }]
+          },
+          packSnapshot: {
+            packId: "pack.old", packName: "旧档剧情", packVersion: "1",
+            nodes: [
+              {
+                id: "node.old", type: "performance",
+                direction: { situation: "旧场景", dramaticGoal: "旧目标" },
+                completion: { mode: "model_signal", minTurns: 1, maxTurns: 2, requiredSpeakers: [], onMaxTurns: "wait", critical: false },
+                interactions: []
+              },
+              { id: "node.end", type: "end" }
+            ]
+          }
+        },
+        suspension: {
+          kind: "fixed_event",
+          status: "paused",
+          ownerRunId: "old.run",
+          createdAt: 11,
+          reason: "专属剧情",
+          position: { day: 2, slotIndex: 1, place: "cafe" },
+          runtime: {
+            active: [{ id: "evt.1", phase: "action" }],
+            queue: [{ id: "evt.2" }],
+            queueTrace: { fired: 1 },
+            scene: { active: true, id: "evt.1" },
+            actionUsed: true,
+            lastSettle: { turn: 4 }
+          }
+        }
+      }
+    };
+    const s = S.importObject(fixture);
+    assert.strictEqual(s.version, 6);
+    assert.strictEqual(s.settings.performanceMaxTokens, 2000, "旧六版设置缺 performanceMaxTokens 由 State.normalize 继承补全");
+    const run = s.story.active;
+    assert.ok(run && run.performance, "performance 状态保留并规范化");
+    assert.strictEqual(run.nodeId, "node.old");
+    assert.strictEqual(run.visitSeq, 3);
+    assert.strictEqual(run.performance.status, "failed", "requesting 刷新恢复为 failed，不自动重发");
+    assert.strictEqual(run.performance.turnCount, 2);
+    assert.strictEqual(run.performance.pending.status, "failed");
+    assert.strictEqual(run.performance.pending.error.code, "INTERRUPTED_BY_RELOAD");
+    assert.strictEqual(run.performance.pendingInteraction, null, "数组形式 pendingInteraction 清空为 null");
+    assert.strictEqual(run.performance.closing, false);
+    assert.strictEqual(run.performance.closingReason, null);
+    assert.strictEqual(run.performance.lastBatchId, null);
+    assert.strictEqual(run.performance.lastActionTurn, null);
+    assert.deepStrictEqual(J(run.performance.spokenIds), ["colleague", "narrator.system"]);
+    assert.ok(Array.isArray(s.story.warnings));
+    assert.ok(s.story.warnings.some((w) => w.code === "INVALID_PENDING_INTERACTION"), JSON.stringify(s.story.warnings));
+    assert.ok(s.story.warnings.some((w) => w.code === "INTERRUPTED_BY_RELOAD"));
+    assert.ok(s.story.warnings.some((w) => w.code === "INVALID_STORY_LOG_FIELDS"));
+
+    // suspension 有效快照原样保留（不恢复、不静默丢弃）
+    const sus = s.story.suspension;
+    assert.ok(sus && typeof sus === "object");
+    assert.strictEqual(sus.kind, "fixed_event");
+    assert.strictEqual(sus.status, "paused");
+    assert.strictEqual(sus.ownerRunId, "old.run");
+    assert.deepStrictEqual(J(sus.position), { day: 2, slotIndex: 1, place: "cafe" });
+    assert.deepStrictEqual(J(sus.runtime.active), [{ id: "evt.1", phase: "action" }]);
+    assert.deepStrictEqual(J(sus.runtime.queue), [{ id: "evt.2" }]);
+    assert.deepStrictEqual(J(sus.runtime.queueTrace), { fired: 1 });
+    assert.deepStrictEqual(J(sus.runtime.scene), { active: true, id: "evt.1" });
+    assert.strictEqual(sus.runtime.actionUsed, true);
+    assert.deepStrictEqual(J(sus.runtime.lastSettle), { turn: 4 });
+    assert.ok(!s.story.warnings.some((w) => w.code === "SUSPENSION_INVALID"), "合法 suspension 不应误报损坏");
+
+    // 旧日志可读；坏 segments 回退旧 text/kind/speaker；合法新字段原样保留
+    assert.strictEqual(s.log.length, 4);
+    assert.strictEqual(s.log[0].text, "旧记录一");
+    assert.strictEqual(s.log[1].text, "旧旁白记录");
+    assert.strictEqual(s.log[2].text, "坏字段旧记录");
+    assert.strictEqual(s.log[2].kind, "say");
+    assert.strictEqual(s.log[2].speaker, "colleague");
+    assert.ok(!("segments" in s.log[2]) && !("batchId" in s.log[2]) && !("messageId" in s.log[2]) && !("origin" in s.log[2]) && !("cardRef" in s.log[2]));
+    assert.strictEqual(s.log[3].text, "合法新记录");
+    assert.deepStrictEqual(J(s.log[3].segments), [{ type: "text", content: "合法新记录" }]);
+    assert.strictEqual(s.log[3].batchId, "b.ok");
+    assert.strictEqual(s.log[3].messageId, "b.ok:0");
+    assert.deepStrictEqual(J(s.log[3].origin), { type: "story", runId: "old.run", packId: "pack.old", nodeId: "node.old", visitSeq: 3 });
+    assert.deepStrictEqual(J(s.log[3].cardRef), { id: "card.old" });
+
+    // 规范化幂等
+    const again = J(s);
+    SE.normalizeState(again);
+    assert.deepStrictEqual(J(again.story.active.performance), J(s.story.active.performance));
+    assert.deepStrictEqual(J(again.story.suspension), J(s.story.suspension));
+    assert.deepStrictEqual(J(again.log), J(s.log));
+
+    // 旧非 performance 活跃 run 不新增 performance 字段（保持旧形状）
+    const legacy = J(s);
+    legacy.story.active = {
+      runId: "old.legacy", packId: "pack.old", packName: "旧档剧情", packVersion: "1",
+      nodeId: "node.text", visitSeq: 7, status: "running",
+      completedNodes: [], enteredNodes: [], inputs: {}, choices: {}, variables: {}, startedAt: 1, updatedAt: 2,
+      packSnapshot: { packId: "pack.old", packName: "旧档剧情", packVersion: "1", nodes: [{ id: "node.text", type: "text", title: "旧文本", body: "旧内容", nextNodeId: "node.end" }, { id: "node.end", type: "end" }] }
+    };
+    SE.normalizeState(legacy);
+    assert.ok(!Object.prototype.hasOwnProperty.call(legacy.story.active, "performance"), "旧 non-performance run 不改变形状");
+    assert.strictEqual(legacy.story.active.nodeId, "node.text");
+    assert.strictEqual(legacy.story.active.visitSeq, 7);
+
+    // 损坏 suspension：保留可见标记、能修的字段修复，不清空整个 suspension
+    const holder = { story: { suspension: {
+      kind: "fixed_event", status: "paused", ownerRunId: "r", createdAt: 1,
+      position: { day: 1, slotIndex: 9, place: "" },
+      runtime: { active: "bad", queue: [{ id: "q" }], queueTrace: { x: 1 }, scene: { id: "s" }, actionUsed: "yes", lastSettle: { z: 1 } }
+    } } };
+    const warns = [];
+    SE.normalizeSuspension(holder, warns);
+    assert.ok(holder.story.suspension && typeof holder.story.suspension === "object", "损坏快照不能悄悄变成无挂起");
+    assert.strictEqual(holder.story.suspension.invalid, true);
+    assert.strictEqual(holder.story.suspension.errorCode, "SUSPENSION_INVALID");
+    assert.strictEqual(holder.story.suspension.position, null);
+    assert.deepStrictEqual(J(holder.story.suspension.runtime.queue), [{ id: "q" }], "未损坏字段保留");
+    assert.deepStrictEqual(J(holder.story.suspension.runtime.scene), { id: "s" });
+    assert.deepStrictEqual(J(holder.story.suspension.runtime.lastSettle), { z: 1 });
+    assert.deepStrictEqual(J(holder.story.suspension.runtime.active), []);
+    assert.strictEqual(holder.story.suspension.runtime.actionUsed, false);
+    assert.ok(warns.some((w) => w.code === "SUSPENSION_INVALID"));
   });
 
   /* ---------- 汇总 ---------- */
