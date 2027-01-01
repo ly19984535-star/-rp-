@@ -1370,9 +1370,11 @@ Game.StoryEngine = (function () {
     } else if (p.initialStart !== null) {
       var ist = p.initialStart;
       var istBad = !isObj(ist) || Array.isArray(ist) ||
-        typeof ist.runId !== "string" || !ist.runId ||
-        typeof ist.nodeId !== "string" || !ist.nodeId ||
-        !Number.isInteger(ist.visitSeq);
+        typeof ist.runId !== "string" || !ist.runId.trim() ||
+        typeof ist.nodeId !== "string" || !ist.nodeId.trim() ||
+        !Number.isInteger(ist.visitSeq) || ist.visitSeq < 0 ||
+        typeof ist.batchId !== "string" || !ist.batchId.trim() ||
+        typeof ist.attemptedAt !== "number" || !isFinite(ist.attemptedAt) || ist.attemptedAt <= 0;
       if (istBad) {
         p.initialStart = null;
         pushWarn(warnings, "PERFORMANCE_INVALID", "performance.initialStart 结构非法，已清空为 null");
@@ -1383,8 +1385,8 @@ Game.StoryEngine = (function () {
           runId: ist.runId,
           nodeId: ist.nodeId,
           visitSeq: Number(ist.visitSeq),
-          batchId: typeof ist.batchId === "string" ? ist.batchId : "",
-          attemptedAt: (typeof ist.attemptedAt === "number" && isFinite(ist.attemptedAt)) ? ist.attemptedAt : 0
+          batchId: ist.batchId,
+          attemptedAt: ist.attemptedAt
         };
       }
     }

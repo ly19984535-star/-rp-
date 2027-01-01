@@ -10342,6 +10342,89 @@ async function main() {
     }
   });
 
+  await test("T100 E0.1 initialStart 完整结构校验：合法保留可识别，缺字段/空值/非法类型清理并告警，陈旧合法标记静默清理，清理后恢复初始开演", async () => {
+    function goodMarker(run) {
+      return { runId: run.runId, nodeId: run.nodeId, visitSeq: run.visitSeq, batchId: "batch.e0.t100", attemptedAt: 12345 };
+    }
+    function markerWarning(s) {
+      const ws = s.story && Array.isArray(s.story.warnings) ? s.story.warnings : [];
+      return ws.find((w) => w && w.code === "PERFORMANCE_INVALID" && String(w.message || "").indexOf("initialStart") >= 0) || null;
+    }
+    function okReply(text) {
+      return { ok: true, text: e0PerfReply("awaiting_player", text || "T100 初始开演。"), entry: { response: { finish_reason: "stop" } } };
+    }
+
+    // A. 合法标记：规范化后完整保留，匹配当前访问实例，自动开演入口返回 ALREADY_STARTED 且不调模型
+    {
+      const { G, s } = await setupE0Perf("pack.e0.t100.valid");
+      let calls = 0;
+      G.Model.call = async function () { calls += 1; return okReply("合法标记不应调用模型。"); };
+      const run = s.story.active;
+      const marker = goodMarker(run);
+      s.story.active.performance.initialStart = Object.assign({}, marker);
+      G.StoryEngine.normalizeState(s);
+      assert.strictEqual(JSON.stringify(s.story.active.performance.initialStart), JSON.stringify(marker), "合法标记必须完整保留");
+      assert.strictEqual(markerWarning(s), null, "合法标记不应产生 initialStart 非法告警");
+      const skip = await G.PerformanceRunner.ensureInitialTurn(s);
+      assert.strictEqual(skip.ok, true, JSON.stringify(skip));
+      assert.strictEqual(skip.skipped, true);
+      assert.strictEqual(skip.reason, "ALREADY_STARTED", "合法匹配标记必须被识别为已经开演");
+      assert.strictEqual(calls, 0, "ALREADY_STARTED 不得调用模型");
+    }
+
+    // B–E. 缺字段 / null / 空串 / 类型错误 / 0、负数、NaN、Infinity、字符串 / 非法 visitSeq：清空 + PERFORMANCE_INVALID + 不阻止初始开演
+    const invalidCases = [
+      { name: "缺少 batchId", mutate: (m) => { delete m.batchId; } },
+      { name: "batchId 为空字符串", mutate: (m) => { m.batchId = ""; } },
+      { name: "batchId 为空白字符串", mutate: (m) => { m.batchId = "   "; } },
+      { name: "batchId 为 null", mutate: (m) => { m.batchId = null; } },
+      { name: "batchId 为非字符串", mutate: (m) => { m.batchId = 123; } },
+      { name: "缺少 attemptedAt", mutate: (m) => { delete m.attemptedAt; } },
+      { name: "attemptedAt 为 0", mutate: (m) => { m.attemptedAt = 0; } },
+      { name: "attemptedAt 为负数", mutate: (m) => { m.attemptedAt = -5; } },
+      { name: "attemptedAt 为 NaN", mutate: (m) => { m.attemptedAt = NaN; } },
+      { name: "attemptedAt 为 Infinity", mutate: (m) => { m.attemptedAt = Infinity; } },
+      { name: "attemptedAt 为字符串", mutate: (m) => { m.attemptedAt = "123"; } },
+      { name: "visitSeq 非整数", mutate: (m) => { m.visitSeq = 1.5; } }
+    ];
+    for (let i = 0; i < invalidCases.length; i++) {
+      const c = invalidCases[i];
+      const { G, s } = await setupE0Perf("pack.e0.t100.invalid." + i);
+      let calls = 0;
+      G.Model.call = async function () { calls += 1; return okReply("T100 清理非法标记后开演。"); };
+      const run = s.story.active;
+      const marker = goodMarker(run);
+      c.mutate(marker);
+      s.story.active.performance.initialStart = marker;
+      G.StoryEngine.normalizeState(s);
+      assert.strictEqual(s.story.active.performance.initialStart, null, c.name + "：必须清空为 null");
+      assert.ok(markerWarning(s), c.name + "：必须产生 PERFORMANCE_INVALID initialStart 告警");
+      const res = await G.PerformanceRunner.ensureInitialTurn(s);
+      assert.strictEqual(res.ok, true, c.name + "：清理后 ensureInitialTurn 应成功 " + JSON.stringify(res));
+      assert.strictEqual(res.started, true, c.name + "：清理后应真正开始初始开演");
+      assert.strictEqual(calls, 1, c.name + "：清理后的初始开演应调用一次模型");
+      const after = s.story.active.performance.initialStart;
+      assert.ok(after && typeof after.batchId === "string" && after.batchId && after.attemptedAt > 0, c.name + "：新初始开演应写入完整合法标记");
+    }
+
+    // F. 合法但身份不匹配：按陈旧标记静默清理，不误报为结构非法；清理后仍可正常开演
+    {
+      const { G, s } = await setupE0Perf("pack.e0.t100.stale");
+      let calls = 0;
+      G.Model.call = async function () { calls += 1; return okReply("T100 陈旧标记清理后开演。"); };
+      const run = s.story.active;
+      const stale = Object.assign({}, goodMarker(run), { runId: "run.e0.t100.stale" });
+      s.story.active.performance.initialStart = stale;
+      G.StoryEngine.normalizeState(s);
+      assert.strictEqual(s.story.active.performance.initialStart, null, "身份不匹配的合法标记应清空");
+      assert.strictEqual(markerWarning(s), null, "身份不匹配的合法标记不应报告结构非法");
+      const res = await G.PerformanceRunner.ensureInitialTurn(s);
+      assert.strictEqual(res.ok, true, JSON.stringify(res));
+      assert.strictEqual(res.started, true);
+      assert.strictEqual(calls, 1);
+    }
+  });
+
   /* ---------- 汇总 ---------- */
 
 
