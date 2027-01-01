@@ -690,8 +690,75 @@ Game.Scheduler = (function () {
     return null;
   }
 
+  function storySuspensionActive(s) {
+    return !!(s && s.story && s.story.suspension && typeof s.story.suspension === "object");
+  }
+
+  function storyRuns(s) {
+    var run = s && s.story && s.story.active;
+    return !!(run && run.status === "running");
+  }
+
+  /* 阶段 C：开始专属剧情前保存固定事件工作态（不丢 active/queue/queueTrace/scene/actionUsed/lastSettle），清空为新的空场景 */
+  function pauseFixedSceneForStory(s, ownerRunId) {
+    if (!s) return { ok: false, code: "NO_STATE", reason: "没有可用的存档" };
+    if (storySuspensionActive(s)) return { ok: false, code: "SUSPENSION_EXISTS", reason: "已有挂起的固定事件快照" };
+    var hasActive = Array.isArray(s.active) && s.active.length > 0;
+    var hasQueue = Array.isArray(s.queue) && s.queue.length > 0;
+    var hasTrace = s.queueTrace != null;
+    if (!hasActive && !hasQueue && !hasTrace) return { ok: true, paused: false };
+    function cp(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+    var suspension = {
+      kind: "fixed_event",
+      status: "paused",
+      ownerRunId: ownerRunId ? String(ownerRunId) : "",
+      createdAt: Date.now(),
+      reason: "exclusive_story",
+      position: { day: s.day, slotIndex: s.slotIndex, place: s.place },
+      runtime: {
+        active: cp(Array.isArray(s.active) ? s.active : []),
+        queue: cp(Array.isArray(s.queue) ? s.queue : []),
+        queueTrace: s.queueTrace == null ? null : cp(s.queueTrace),
+        scene: s.scene == null ? null : cp(s.scene),
+        actionUsed: !!s.actionUsed,
+        lastSettle: s.lastSettle == null ? null : cp(s.lastSettle)
+      }
+    };
+    s.story = (s.story && typeof s.story === "object") ? s.story : {};
+    s.story.suspension = suspension;
+    s.active = [];
+    s.queue = [];
+    s.queueTrace = null;
+    s.scene = { turns: 0, said: "", startSeq: (typeof s.seq === "number" ? s.seq : 0) };
+    s.actionUsed = false;
+    s.lastSettle = null;
+    return { ok: true, paused: true, ownerRunId: suspension.ownerRunId };
+  }
+
+  /* 仅由 StoryDirector.resumeAfterStory 调用：把挂起快照的工作态写回 state */
+  function restoreFixedSceneForStory(s, suspension) {
+    if (!s || !suspension || !suspension.runtime || typeof suspension.runtime !== "object") return { ok: false, code: "SUSPENSION_INVALID" };
+    var rt = suspension.runtime;
+    function cp(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+    s.active = cp(Array.isArray(rt.active) ? rt.active : []);
+    s.queue = cp(Array.isArray(rt.queue) ? rt.queue : []);
+    s.queueTrace = rt.queueTrace == null ? null : cp(rt.queueTrace);
+    s.scene = rt.scene == null ? { turns: 0, said: "", startSeq: (typeof s.seq === "number" ? s.seq : 0) } : cp(rt.scene);
+    s.actionUsed = !!rt.actionUsed;
+    s.lastSettle = rt.lastSettle == null ? null : cp(rt.lastSettle);
+    return { ok: true };
+  }
+
   // 在当前地点开场：算一次队列，然后开第一场
   function startSceneAtPlace(s) {
+    if (Game.StoryDirector && typeof Game.StoryDirector.inspect === "function") {
+      var insp = Game.StoryDirector.inspect(s);
+      if (insp && insp.storyActive) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，不能切换/重开固定事件场景" };
+      if (insp && insp.fixedSuspended) {
+        var recRes = Game.StoryDirector.recoverSuspension(s);
+        if (recRes && recRes.resumed) return { ok: true, resumed: true };
+      }
+    }
     if (s.activeInteraction && Game.InteractionEvents) Game.InteractionEvents.end(s, "scene_changed");
     s.active = [];
     s.queue = [];
@@ -713,6 +780,11 @@ Game.Scheduler = (function () {
 
   // 新时段开场：先给任务系统结算过期/爽约（tick），再给条件满足的邀约发任务（issueOffers），最后开场
   function startSlot(s) {
+    if (storyRuns(s)) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，时间不会流逝" };
+    if (storySuspensionActive(s) && Game.StoryDirector && typeof Game.StoryDirector.recoverSuspension === "function") {
+      var recSlot = Game.StoryDirector.recoverSuspension(s);
+      if (recSlot && recSlot.resumed) return { ok: true, resumed: true };
+    }
     if (Game.Tasks && Game.Tasks.tick) {
       try { Game.Tasks.tick(s); } catch (e) { console.warn("任务系统 tick 出错：", e); }
     }
@@ -766,6 +838,7 @@ Game.Scheduler = (function () {
 
   // 一个时段收尾：没行动就补"原地停留"的消耗，然后推进；duration 事件一口气走两格
   function advanceSlot(s, skip) {
+    if (storyRuns(s)) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，不能推进时段" };
     if (!s.actionUsed) applyAction(s, "stay");
     s.actionUsed = false;
 
@@ -805,6 +878,7 @@ Game.Scheduler = (function () {
   /* ---------- 玩家动作 ---------- */
 
   function travel(s, placeId) {
+    if (storyRuns(s)) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，不能前往其他地点" };
     if (s.active.length) return { ok: false, reason: "这一场还没结束，先点「结束本场」" };
     if (s.queue.length) return { ok: false, reason: "本时段还排着 " + s.queue.length + " 场，先演完再走" };
     if (s.activeInteraction) return { ok: false, reason: "互动事件还没结束，先聊完或点「结束本场」" };
@@ -826,13 +900,14 @@ Game.Scheduler = (function () {
       s.place = placeId;
     }
     s.actionUsed = true;
-    startSceneAtPlace(s);
+    var started = startSceneAtPlace(s);
     Game.State.save();
-    return { ok: true };
+    return started && started.resumed ? { ok: true, resumed: true } : { ok: true };
   }
 
   /* 结束本场：只结算这一场 → 还有下一场就接上，没有就推进时段 */
   function endScene(s) {
+    if (storyRuns(s)) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，不能结束当前场景" };
     var now = Date.now();
     if (now - (s.lastEndAt || 0) < 400) return { ok: false, reason: "刚结算过，缓一下再点" };
     s.lastEndAt = now;
@@ -920,6 +995,7 @@ Game.Scheduler = (function () {
   }
 
   async function say(s, text, onProgress) {
+    if (storyRuns(s)) return { ok: false, code: "STORY_ACTIVE", reason: "专属剧情进行中，请使用统一剧情输入" };
     text = (text || "").trim();
     if (!text) return { ok: false, reason: "先说点什么" };
 
@@ -1315,6 +1391,8 @@ Game.Scheduler = (function () {
     setChat: setChat,
     previewSpeakers: previewSpeakers,
     settleActive: settleActive,
+    pauseFixedSceneForStory: pauseFixedSceneForStory,
+    restoreFixedSceneForStory: restoreFixedSceneForStory,
     // 任务系统（js/tasks.js）结算邀约时共用这一份效果/快照逻辑
     snap: snap,
     diffStats: diffStats,

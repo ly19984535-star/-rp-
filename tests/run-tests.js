@@ -57,6 +57,8 @@ const LOAD_FILES = [
   "js/memory.js",
   "js/scene-context.js",
   "js/narrative-protocol.js",
+  "js/story-director.js",
+  "js/performance-runner.js",
   "js/pool-engine.js",
   "js/content-rules.js",
   "js/character-context.js",
@@ -5347,8 +5349,11 @@ async function main() {
     let r = WS.applyEffects([{ path: "world.weather", operation: "set", value: "rainy" }], { state: s, source: "model", save: false });
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.error.code, "MODEL_WRITE_FORBIDDEN");
+    // 阶段 C 设计：剧情正式 effects 可以事务性修改核心时间/地点字段（不再仅限 scheduler/system）
     r = WS.set("world.day", 3, { state: s, source: "story", save: false });
-    assert.strictEqual(r.error.code, "FORBIDDEN_ROLE", "剧情不能修改受保护的世界天数");
+    assert.strictEqual(r.ok, true, "剧情正式效果可以修改世界天数");
+    r = WS.set("world.day", 1, { state: s, source: "story", save: false });
+    assert.strictEqual(r.ok, true);
     r = WS.set("world.day", 3, { state: s, source: "event", save: false });
     assert.strictEqual(r.error.code, "FORBIDDEN_ROLE");
     r = WS.set("world.weather", "rainy", { state: s, source: "scheduler", save: false });
@@ -6037,7 +6042,8 @@ async function main() {
       ["无效条件操作符", (p) => { p.nodes[0].when = { path: "world.weather", op: "like", value: "x" }; }, "操作符非法"],
       ["条件缺 value", (p) => { p.nodes[0].when = { path: "world.weather", op: "eq" }; }, "缺少 value"],
       ["只读字段效果", (p) => { p.nodes[0].effects = [{ path: "world.time", operation: "set", value: "09:00" }]; }, "只读"],
-      ["越权字段效果", (p) => { p.nodes[0].effects = [{ path: "world.day", operation: "set", value: 2 }]; }, "无权"],
+      // 阶段 C：world.day 已对 story 正式效果开放（由 WorldState 事务/范围校验）；越界值仍应被拒绝
+      ["越界天数效果", (p) => { p.nodes[0].effects = [{ path: "world.day", operation: "set", value: 0 }]; }, "不能小于"],
       ["非法值效果", (p) => { p.nodes[0].effects = [{ path: "world.weather", operation: "set", value: "hail" }]; }, "不在可选值"],
       ["结构对象效果", (p) => { p.nodes[0].effects = [{ path: "player.outfit", operation: "set", value: {} }]; }, "专用接口"],
       ["选项无效效果路径", (p) => {
@@ -7997,6 +8003,808 @@ async function main() {
     assert.ok(appendFn.indexOf(".log.push(") < 0, "旧 append 自身不得写日志");
     const worldFn = memorySrc.slice(memorySrc.indexOf("function appendWorldReply"), memorySrc.indexOf("function replaceWorldReply"));
     assert.ok(worldFn.indexOf("append(s, {") >= 0 && worldFn.indexOf(".log.push(") < 0, "appendWorldReply 走 append → appendBatch");
+  });
+
+  /* ---------- T76+ 阶段 C：StoryDirector / PerformanceRunner / 剧情内动作与辅助事件 ---------- */
+
+  await test("T76 阶段C 世界状态与场景：story 通过正式脚本效果改写 day/slot/place，SceneContext 进入新节点前校验一致", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    const pack = JSON.parse(JSON.stringify(makePerfTestPack()));
+    pack.packId = "pack.c.timeline";
+    const n = pack.nodes.find((x) => x.id === "node.perf");
+    const opt = n.interactions[0].options.find((o) => o.id === "brown");
+    opt.effects = [
+      { path: "world.weather", operation: "set", value: "snowy" },
+      { path: "world.place", operation: "set", value: "home" },
+      { path: "world.slot", operation: "set", value: "noon" },
+      { path: "world.day", operation: "set", value: 3 }
+    ];
+    opt.nextNodeId = "perf.home";
+    const home = pack.nodes.find((x) => x.id === "perf.home");
+    home.scene.time = "noon";
+    home.scene.description = "午后回到家。";
+    const imp = await SE.importPack(pack, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, pack.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    // 正式世界状态与节点定义一致；仅改模型提示描述无法绕过 SceneContext 校验
+    s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf").scene.location = "home";
+    const badPlan = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(badPlan.ok, false);
+    assert.ok(["SCENE_STATE_MISMATCH", "SCENE_ASSERTION_FAILED"].includes(badPlan.code), JSON.stringify(badPlan));
+    s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf").scene.location = "cafe";
+    const planned = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(planned.ok && planned.kind, "story_performance", JSON.stringify(planned));
+    const plan = planned.plan;
+    const applied = SE.applyPerformanceTurn(s, plan.guard, makePerfBatch("b.c.timeline", [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "你要去哪儿？" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(applied.ok, true, JSON.stringify(applied));
+    const r = SE.submitPerformanceInteraction(s, { interactionId: "choose_tea", optionId: "brown", batchId: "b.c.timeline" }, plan.guard);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.place, "home");
+    assert.strictEqual(s.slotIndex, 1);
+    assert.strictEqual(s.day, 3);
+    assert.strictEqual(s.story.active.nodeId, "perf.home");
+    assert.strictEqual(s.story.active.performance.status, "ready");
+    const plan2 = SD.planTurn(s, { source: "story_enter" });
+    assert.strictEqual(plan2.ok, true, JSON.stringify(plan2));
+    assert.strictEqual(plan2.plan.context.location.id, "home");
+    assert.strictEqual(plan2.plan.context.time.day, 3);
+    assert.strictEqual(plan2.plan.context.time.slot, "noon");
+  });
+
+  await test("T77 阶段C 优先级与挂起恢复：独立互动需确认结束；固定事件快照暂停/恢复；位置改变保留 waiting_resume", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, SC = G.Scheduler, WS = G.WorldState, IE = G.InteractionEvents;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    const pack = JSON.parse(JSON.stringify(makePerfTestPack()));
+    pack.packId = "pack.c.priority";
+    const n = pack.nodes.find((x) => x.id === "node.perf");
+    n.nextNodeId = "end";
+    n.completion.requiredSpeakers = [];
+    n.completion.maxTurns = 2;
+    const imp = await SE.importPack(pack, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+
+    // 独立互动事件进行中：未确认时不能开始专属剧情，且不产生任何副作用
+    s.activeInteraction = { eventId: "evt.inter", title: "雨中搭话", category: "daily", status: "active", startedTurn: 0, turnCount: 1, snapshot: { title: "雨中搭话" } };
+    let st = SE.start(s, pack.packId);
+    assert.strictEqual(st.ok, false);
+    assert.strictEqual(st.code, "INTERACTION_ACTIVE");
+    assert.strictEqual(st.needsConfirm, true);
+    assert.ok(s.activeInteraction && s.story.active === null, "未确认不得结束互动或留下 active run");
+
+    // 固定事件工作态 + 互动事件同场：确认 override 后结束互动并快照挂起固定事件
+    const fixed = {
+      active: [{ id: "fixed.active", title: "固定事件" }],
+      queue: [{ id: "fixed.q1" }],
+      queueTrace: { order: ["fixed.active"], stoppedAt: "fixed.q1" },
+      scene: { turns: 2, said: "旧场景发言", startSeq: 5 },
+      actionUsed: true,
+      lastSettle: { changes: [{ path: "player.stamina", delta: -1 }] }
+    };
+    Object.keys(fixed).forEach((k) => { s[k] = JSON.parse(JSON.stringify(fixed[k])); });
+    const insp0 = SD.inspect(s);
+    assert.strictEqual(insp0.controller, "interaction");
+    assert.strictEqual(insp0.canStartIndependentInteraction, false);
+    assert.strictEqual(SD.canStartIndependentInteraction(s).code, "INTERACTION_ACTIVE");
+
+    st = SE.start(s, pack.packId, { override: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const run1 = s.story.active;
+    assert.strictEqual(run1.status, "running");
+    assert.strictEqual(s.activeInteraction, null, "确认后独立互动事件通过 InteractionEvents.end 结束");
+    assert.ok(IE.ensureState(s).lastEnded && IE.ensureState(s).lastEnded.eventId === "evt.inter");
+    assert.ok(s.log.some((r) => r.kind === "scene" && /独立互动事件/.test(r.text)));
+    const sus = s.story.suspension;
+    assert.ok(sus && sus.status === "paused" && sus.ownerRunId === run1.runId);
+    assert.deepStrictEqual(J(sus.position), { day: 2, slotIndex: 2, place: "cafe" });
+    assert.deepStrictEqual(J(sus.runtime), J(fixed), "固定事件运行态完整保存");
+    assert.deepStrictEqual(J(s.active), []);
+    assert.deepStrictEqual(J(s.queue), []);
+    assert.strictEqual(s.queueTrace, null);
+    assert.strictEqual(s.scene.turns, 0);
+    assert.strictEqual(s.scene.said, "");
+    assert.strictEqual(s.actionUsed, false);
+    assert.strictEqual(s.lastSettle, null);
+    assert.strictEqual(SD.inspect(s).controller, "story");
+    assert.strictEqual(SD.inspect(s).fixedSuspended, true);
+
+    // 专属剧情期间旧流程全部拦截
+    assert.strictEqual((await SC.say(s, "随便走走")).code, "STORY_ACTIVE");
+    assert.strictEqual(SC.travel(s, "home").code, "STORY_ACTIVE");
+    assert.strictEqual(SC.startSlot(s).code, "STORY_ACTIVE");
+    assert.strictEqual(SC.endScene(s).code, "STORY_ACTIVE");
+    assert.strictEqual(IE.drawForScene(s).code, "STORY_ACTIVE");
+    assert.strictEqual(SD.canStartIndependentInteraction(s).code, "STORY_ACTIVE");
+    assert.strictEqual(SD.routePlayerInput(s, { kind: "scene_end" }).code, "STORY_ACTIVE");
+
+    // 剧情自然结束在同一位置：恢复固定事件工作态并删除暂停标记
+    const guard1 = SE.getCard(s).card.guard;
+    let ar = SE.applyPerformanceTurn(s, guard1, makePerfBatch("b.end1", [perfMsg("colleague", "dialogue", [{ type: "text", content: "结束。" }])], "completed"));
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    assert.strictEqual(ar.transitioned, true);
+    assert.strictEqual(s.story.active.nodeId, "end");
+    assert.strictEqual(s.story.active.status, "ended");
+    assert.strictEqual(s.story.suspension, undefined, "同位置恢复后删除 suspension");
+    assert.deepStrictEqual(J(s.active), J(fixed.active));
+    assert.deepStrictEqual(J(s.queue), J(fixed.queue));
+    assert.deepStrictEqual(J(s.queueTrace), J(fixed.queueTrace));
+    assert.deepStrictEqual(J(s.scene), J(fixed.scene));
+    assert.strictEqual(s.actionUsed, true);
+    assert.deepStrictEqual(J(s.lastSettle), J(fixed.lastSettle));
+    assert.ok(s.log.some((r) => r.kind === "scene" && /继续被暂停的固定事件/.test(r.text)));
+
+    // 第二次：剧情通过正式效果改变地点，结束后位置不匹配 → 保留挂起等待恢复
+    st = SE.start(s, pack.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.ok(s.story.suspension && s.story.suspension.status === "paused");
+    const setLoc = WS.set("world.place", "home", { source: "story" });
+    assert.strictEqual(setLoc.ok, true, JSON.stringify(setLoc));
+    const guard2 = SE.getCard(s).card.guard;
+    ar = SE.applyPerformanceTurn(s, guard2, makePerfBatch("b.end2", [perfMsg("colleague", "dialogue", [{ type: "text", content: "换个地方。" }])], "completed"));
+    assert.strictEqual(ar.ok, true, JSON.stringify(ar));
+    assert.strictEqual(s.story.active.status, "ended");
+    assert.ok(s.story.suspension && s.story.suspension.status === "waiting_resume", "位置不匹配进入 waiting_resume");
+    assert.strictEqual(s.story.suspension.reason, "world_scene_changed");
+    assert.deepStrictEqual(J(s.active), [], "等待恢复期间不把旧工作态套在新地点");
+    const mismatch = SD.resumeAfterStory(s, "other.run");
+    assert.strictEqual(mismatch.ok, false);
+    assert.strictEqual(mismatch.code, "OWNER_MISMATCH");
+    let rec = SD.recoverSuspension(s);
+    assert.strictEqual(rec.ok, true);
+    assert.strictEqual(rec.resumed, false);
+    assert.strictEqual(rec.deferred, true);
+    assert.strictEqual(rec.reason, "world_scene_changed");
+    assert.strictEqual(SD.canStartIndependentInteraction(s).code, "FIXED_EVENT_SUSPENDED");
+    // 回到原位置后恢复
+    assert.strictEqual(WS.set("world.place", "cafe", { source: "story" }).ok, true);
+    rec = SD.recoverSuspension(s);
+    assert.strictEqual(rec.ok, true);
+    assert.strictEqual(rec.resumed, true, JSON.stringify(rec));
+    assert.strictEqual(s.story.suspension, undefined);
+    assert.deepStrictEqual(J(s.active), J(fixed.active));
+    assert.deepStrictEqual(J(s.scene), J(fixed.scene));
+  });
+
+  await test("T78 阶段C 剧情动作池：preferredActionRate 概率倾向/继承/夹紧、maxActionsPerTurn 上限、PLAYER_BOUNDARY、只读计划与成功记账", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, ACT = G.Actions;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    function actionPack(id, actionPolicy, defaults) {
+      const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+      p.packId = id;
+      if (defaults) p.actionPolicyDefaults = defaults;
+      const n = p.nodes.find((x) => x.id === "node.perf");
+      n.actionPolicy = actionPolicy;
+      return p;
+    }
+    // 非法动作默认值静态拒绝；未知键也拒绝
+    let bad = actionPack("pack.c.bad", { allow: true });
+    bad.actionPolicyDefaults = { preferredActionRate: 0.9 };
+    let vp = SE.validatePack(bad);
+    assert.strictEqual(vp.ok, false);
+    assert.ok(vp.errors.some((e) => e.includes("0–0.45")), JSON.stringify(vp.errors));
+    bad.actionPolicyDefaults = { maxActionsPerTurn: 2, extraKey: 1 };
+    vp = SE.validatePack(bad);
+    assert.strictEqual(vp.ok, false);
+    assert.ok(vp.errors.some((e) => e.includes("未知字段")), JSON.stringify(vp.errors));
+
+    // 节点缺省 preferredActionRate/maxActionsPerTurn：继承 pack.actionPolicyDefaults
+    const pInherit = actionPack("pack.c.act.inherit", {
+      allow: true, characters: ["colleague", "shopkeeper"], categories: ["daily"], forbiddenActionIds: ["share_memory"]
+    }, { preferredActionRate: 0.25, maxActionsPerTurn: 1 });
+    let imp = await SE.importPack(pInherit, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    let st = SE.start(s, pInherit.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    let insp = SD.inspect(s);
+    assert.strictEqual(insp.actions.allowed, true);
+    assert.strictEqual(insp.actions.preferredActionRate, 0.25, "继承 pack.actionPolicyDefaults.preferredActionRate");
+    assert.strictEqual(insp.actions.maxActionsPerTurn, 1, "继承 pack.actionPolicyDefaults.maxActionsPerTurn");
+    assert.deepStrictEqual(J(insp.actions.categories), ["daily"]);
+    assert.deepStrictEqual(J(insp.actions.forbiddenActionIds), ["share_memory"]);
+
+    // 概率倾向：阈值判定，不是硬性配额；rand 注入仅用于测试
+    let rr = SD.rollActionTrigger(s, "colleague", { rand: 0.1 });
+    assert.strictEqual(rr.ok, true, JSON.stringify(rr));
+    assert.strictEqual(rr.hit, true);
+    rr = SD.rollActionTrigger(s, "colleague", { rand: 0.9 });
+    assert.strictEqual(rr.ok, true);
+    assert.strictEqual(rr.hit, false);
+    assert.strictEqual(rr.reason, "MISS");
+    assert.strictEqual(SD.rollActionTrigger(s, "shopkeeper", { rand: 0 }).ok, true, "同角色独立掷骰");
+
+    // planTurn 纯读取 + 命中后走 Actions.selectForTurn（策略过滤、写临时克隆，不改原状态）
+    const before = JSON.stringify(s);
+    const origRoll = G.PoolEngine.roll;
+    G.PoolEngine.roll = function () { return 0; };
+    let pr;
+    try {
+      pr = SD.planTurn(s, { source: "player" });
+    } finally {
+      G.PoolEngine.roll = origRoll;
+    }
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr));
+    assert.strictEqual(JSON.stringify(s), before, "planTurn/动作抽取/辅助事件抽取均不得修改真实状态");
+    const pl = pr.plan;
+    assert.strictEqual(pl.actionPolicy.allowed, true);
+    assert.strictEqual(pl.context.permissions.allowActionPool, true);
+    assert.strictEqual(pl.context.permissions.allowTravel, false);
+    assert.strictEqual(pl.context.permissions.allowTimeAdvance, false);
+    assert.strictEqual(pl.context.permissions.allowEndScene, false);
+    assert.strictEqual(pl.context.permissions.allowIndependentInteraction, false);
+    assert.strictEqual(pl.actionAttempts.length, 2, "两个允许角色各独立尝试一次");
+    assert.strictEqual(pl.actionAttempts[0].outcome, "selected", JSON.stringify(pl.actionAttempts));
+    assert.strictEqual(pl.actionAttempts[1].outcome, "limit", "maxActionsPerTurn=1 上限后不再抽取");
+    assert.strictEqual(pl.actionAttempts[1].reason, "MAX_ACTIONS_PER_TURN");
+    assert.strictEqual(pl.selectedActions.length, 1);
+    const act = pl.selectedActions[0];
+    assert.strictEqual(act.charId, "colleague");
+    assert.strictEqual(act.source, "story");
+    assert.strictEqual(act.category, "daily");
+    assert.notStrictEqual(act.id, "share_memory", "forbiddenActionIds 由动作池策略过滤");
+    assert.strictEqual((s.actionState.lastSelection || {}).colleague, undefined, "专属剧情动作不写旧 lastSelection");
+    assert.strictEqual(s.actionState.turn, 0, "不推进旧动作回合");
+    assert.strictEqual(s.activeInteraction, null, "不写 activeInteraction");
+
+    // 成功后记账才写入 actionState.recent（source:"story"）
+    assert.strictEqual(typeof ACT.recordStorySelection, "function");
+    ACT.recordStorySelection(s, act, { turn: 0 });
+    const recentAct = s.actionState.recent[s.actionState.recent.length - 1];
+    assert.strictEqual(recentAct.actionId, act.id);
+    assert.strictEqual(recentAct.charId, "colleague");
+    assert.strictEqual(recentAct.source, "story");
+
+    // 玩家拒绝/回避信号：PLAYER_BOUNDARY 优先于概率，不触发动作
+    const as = ACT.getState(s);
+    as.playerSignals.colleague = [{ type: "rejection", strength: 0.9, turn: 0 }];
+    rr = SD.rollActionTrigger(s, "colleague", { rand: 0 });
+    assert.strictEqual(rr.ok, false);
+    assert.strictEqual(rr.code, "PLAYER_BOUNDARY");
+    assert.strictEqual(rr.hit, false);
+    as.playerSignals.colleague = [];
+    assert.strictEqual(SD.rollActionTrigger(s, "colleague", { rand: 0 }).hit, true, "边界解除后恢复概率判定");
+
+    // rate=0 永不触发；非法小数值/超上限快照在 resolve 层夹紧
+    const pZero = actionPack("pack.c.act.zero", { allow: true, preferredActionRate: 0, characters: ["colleague"], categories: ["daily"], maxActionsPerTurn: 1 });
+    imp = await SE.importPack(pZero, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    st = SE.start(s, pZero.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    rr = SD.rollActionTrigger(s, "colleague", { rand: 0 });
+    assert.strictEqual(rr.ok, true);
+    assert.strictEqual(rr.hit, false);
+    assert.strictEqual(rr.reason, "RATE_ZERO");
+    assert.deepStrictEqual(J(SD.planTurn(s, { source: "player" }).plan.selectedActions), []);
+    // 未配置 allow：不允许动作，canRunAction 返回 POLICY_DISABLED
+    const pDis = actionPack("pack.c.act.disabled", { allow: false, characters: ["colleague"] });
+    imp = await SE.importPack(pDis, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    st = SE.start(s, pDis.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    assert.strictEqual(SD.canRunAction(s, "colleague").code, "POLICY_DISABLED");
+    // 节点快照被外部改成 1.5 / 9：resolve 夹紧到 0.45 / 3，不报错崩坏
+    s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf").actionPolicy = { allow: true, preferredActionRate: 1.5, maxActionsPerTurn: 9, characters: ["colleague"], categories: ["daily"] };
+    const pol = SD.resolveActionPolicy(s, s.story.active.packSnapshot.nodes.find((x) => x.id === "node.perf"), s.story.active);
+    assert.strictEqual(pol.preferredActionRate, 0.45);
+    assert.strictEqual(pol.maxActionsPerTurn, 3);
+  });
+
+  await test("T79 阶段C 辅助事件：节点白名单/类别/次数限制、只读抽取、提示词注入、未提交不记账", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, IE = G.InteractionEvents, NP = G.NarrativeProtocol;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.aux";
+    const n = p.nodes.find((x) => x.id === "node.perf");
+    n.actionPolicy = { allow: false };
+    n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 1, maxPerTurn: 1, allowRepeat: false };
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    const run = s.story.active;
+    const histBefore = JSON.stringify(IE.ensureState(s).recent);
+
+    // 直接接口错误码与只读
+    const auth = n.auxiliary;
+    const anchor = { runId: run.runId, packId: run.packId, nodeId: "node.perf", visitSeq: run.visitSeq, turnCount: 0 };
+    assert.strictEqual(IE.drawAuxiliaryForStory(s, { allow: false }, anchor).code, "NOT_AUTHORIZED");
+    assert.strictEqual(IE.drawAuxiliaryForStory(s, auth, Object.assign({}, anchor, { runId: "other" })).code, "ANCHOR_MISMATCH");
+    assert.strictEqual(IE.drawAuxiliaryForStory(s, { allow: true, eventIds: ["ghost.event"] }, anchor).ok, false);
+    assert.strictEqual(IE.drawAuxiliaryForStory(s, Object.assign({}, auth, { categories: ["emotion"] }), anchor).ok, false);
+    const snap = JSON.stringify(s);
+    const direct = IE.drawAuxiliaryForStory(s, auth, anchor);
+    assert.strictEqual(direct.ok, true, JSON.stringify(direct));
+    assert.strictEqual(direct.eventId, "cafe_rainy_talk");
+    assert.strictEqual(JSON.stringify(s), snap, "辅助事件抽取必须纯读取");
+    assert.strictEqual(JSON.stringify(IE.ensureState(s).recent), histBefore);
+
+    // planTurn 生成计划携带辅助事件（不写历史，不改 activeInteraction）
+    const beforePlan = JSON.stringify(s);
+    const pr = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(pr.ok, true, JSON.stringify(pr));
+    assert.strictEqual(JSON.stringify(s), beforePlan, "planTurn 全只读");
+    const plan = pr.plan;
+    assert.strictEqual(plan.auxiliary.eventId, "cafe_rainy_talk");
+    assert.strictEqual(plan.auxiliary.nodeId, "node.perf");
+    assert.strictEqual(plan.auxiliary.visitSeq, run.visitSeq);
+    assert.strictEqual(plan.auxiliary.turnCount, 1);
+    assert.ok(plan.auxiliary.snapshot && plan.auxiliary.snapshot.title === "雨天共处");
+    assert.strictEqual(plan.auxiliaryDraw.ok, true);
+    assert.strictEqual(plan.context.permissions.allowAuxiliaryEvent, true);
+    assert.strictEqual(plan.context.auxiliary.eventId, "cafe_rainy_talk");
+    assert.strictEqual(s.activeInteraction, null);
+    assert.strictEqual(JSON.stringify(IE.ensureState(s).recent), histBefore, "计划阶段不写 recent");
+
+    // NarrativeProtocol 请求注入辅助事件背景，但不作为硬性主线
+    const req = G.Model.buildPerformanceRequest(plan, plan.context, s);
+    const user = req.messages[1].content;
+    assert.ok(user.includes("【本回合辅助事件") && user.includes("雨天共处") && user.includes("外面下起了雨"), "辅助事件注入演绎提示词");
+    assert.ok(user.includes("次要背景") && user.includes("不得喧宾夺主"));
+
+    // 已达 maxPerNode：后续计划拒绝再次抽取（仍不报错，只是 auxiliaryDraw.ok=false）
+    IE.ensureState(s).recent.push({
+      eventId: "cafe_rainy_talk", category: "daily", place: "cafe", slot: 2, day: 2,
+      status: "ended", endReason: "story_auxiliary", source: "story_auxiliary",
+      packId: p.packId, nodeId: "node.perf", visitSeq: run.visitSeq, turnCount: 1
+    });
+    const pr2 = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(pr2.ok, true, JSON.stringify(pr2));
+    assert.strictEqual(pr2.plan.auxiliary, null);
+    assert.strictEqual(pr2.plan.auxiliaryDraw.ok, false);
+    assert.strictEqual(pr2.plan.auxiliaryDraw.code, "LIMIT_REACHED");
+    // maxPerTurn：同一回合计数达到 maxPerTurn=1 同样拒绝
+    const temp = JSON.parse(JSON.stringify(s));
+    const tempRun = temp.story.active;
+    IE.ensureState(temp).recent = [];
+    const nextAnchor = { runId: tempRun.runId, packId: tempRun.packId, nodeId: "node.perf", visitSeq: tempRun.visitSeq, turnCount: 1 };
+    const a2 = Object.assign({}, auth, { maxPerNode: 3, maxPerTurn: 1 });
+    IE.ensureState(temp).recent.push({ eventId: "cafe_rainy_talk", source: "story_auxiliary", packId: p.packId, nodeId: "node.perf", visitSeq: tempRun.visitSeq, turnCount: 2, status: "ended", endReason: "story_auxiliary" });
+    const turnLimited = IE.drawAuxiliaryForStory(temp, a2, nextAnchor);
+    assert.strictEqual(turnLimited.ok, false);
+    assert.strictEqual(turnLimited.code, "LIMIT_REACHED");
+  });
+
+  await test("T80 阶段C PerformanceRunner 成功链路：一次 Model.call 生成旁白+多 NPC，按 appendBatch→applyPerformanceTurn 提交，清 pending，记录辅助事件/动作，重复提交幂等", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, PR = G.PerformanceRunner, ACT = G.Actions, IE = G.InteractionEvents;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.run.ok";
+    const n = p.nodes.find((x) => x.id === "node.perf");
+    n.actionPolicy = { allow: true, preferredActionRate: 0.45, characters: ["colleague"], categories: ["daily"], forbiddenActionIds: ["share_memory"], maxActionsPerTurn: 1 };
+    n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 2, maxPerTurn: 1, allowRepeat: false };
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+
+    const origRoll = G.PoolEngine.roll;
+    G.PoolEngine.roll = function () { return 0; };
+    let planned;
+    try { planned = SD.planTurn(s, { source: "story_enter" }); }
+    finally { G.PoolEngine.roll = origRoll; }
+    assert.strictEqual(planned.ok, true, JSON.stringify(planned));
+    const plan = planned.plan;
+    assert.strictEqual(plan.selectedActions.length, 1, "命中动作倾向并抽到动作");
+    assert.strictEqual(plan.auxiliary.eventId, "cafe_rainy_talk");
+
+    let fetchCalls = 0;
+    const reply = JSON.stringify({
+      schemaVersion: 1,
+      messages: [
+        { speakerId: "narrator", messageType: "narration", segments: [{ type: "text", content: "雨声落在窗边，灯光安静。" }] },
+        { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸：今天先别急着走。" }] },
+        { speakerId: "shopkeeper", messageType: "dialogue", segments: [{ type: "text", content: "周：我把门再留一会儿。" }] }
+      ],
+      turnStatus: "awaiting_player"
+    });
+    env.sandbox.fetch = async function () {
+      fetchCalls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: reply }, finish_reason: "stop" }] }) };
+    };
+    const order = [];
+    const origAppend = G.Memory.appendBatch;
+    const origApply = SE.applyPerformanceTurn;
+    G.Memory.appendBatch = function () { order.push("appendBatch"); return origAppend.apply(this, arguments); };
+    SE.applyPerformanceTurn = function () { order.push("applyPerformanceTurn"); return origApply.apply(this, arguments); };
+    let res;
+    try {
+      res = await PR.run(plan);
+    } finally {
+      G.Memory.appendBatch = origAppend;
+      SE.applyPerformanceTurn = origApply;
+    }
+    assert.strictEqual(res.ok, true, JSON.stringify(res));
+    assert.strictEqual(res.committed, true);
+    assert.strictEqual(res.saved, true);
+    assert.strictEqual(res.count, 3);
+    assert.strictEqual(fetchCalls, 1, "一次演绎只调用一次模型");
+    assert.strictEqual(s.calls.length, 1);
+    assert.strictEqual(s.calls[0].kind, "performance");
+    assert.strictEqual(s.calls[0].batchId, plan.batchId);
+    assert.deepStrictEqual(order, ["appendBatch", "applyPerformanceTurn"], "事务顺序：先唯一日志入口，再剧情状态提交");
+    assert.strictEqual(s.log.length, 3, "一次写入旁白+两个 NPC 消息");
+    assert.deepStrictEqual(J(s.log.map((r) => r.speaker)), ["narrator.system", "colleague", "shopkeeper"]);
+    assert.deepStrictEqual(J(s.log.map((r) => r.kind)), ["narrator", "say", "say"]);
+    s.log.forEach((r) => {
+      assert.strictEqual(r.batchId, plan.batchId);
+      assert.strictEqual(r.chatId, "scene");
+      assert.strictEqual(r.origin.type, "story");
+      assert.strictEqual(r.origin.runId, s.story.active.runId);
+      assert.strictEqual(r.origin.nodeId, "node.perf");
+      assert.strictEqual(r.origin.visitSeq, 1);
+      assert.deepStrictEqual(J(r.witnesses), J(plan.witnesses));
+    });
+    const perfAfter = s.story.active.performance;
+    assert.strictEqual(perfAfter.pending, null, "成功后清理 pending");
+    assert.strictEqual(perfAfter.turnCount, 1);
+    assert.strictEqual(perfAfter.status, "awaiting_player");
+    assert.ok(perfAfter.spokenIds.includes("narrator.system") && perfAfter.spokenIds.includes("colleague") && perfAfter.spokenIds.includes("shopkeeper"));
+    assert.strictEqual(s.story.active.lastPerformanceBatchId, plan.batchId);
+    assert.ok(perfAfter.auxiliary && perfAfter.auxiliary.eventId === "cafe_rainy_talk");
+    const auxRecent = IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary");
+    assert.strictEqual(auxRecent.length, 1);
+    assert.strictEqual(auxRecent[0].packId, "builtin.interaction-events", "记录辅助事件来源包");
+    assert.strictEqual(auxRecent[0].nodeId, "node.perf");
+    assert.strictEqual(auxRecent[0].visitSeq, 1);
+    assert.strictEqual(auxRecent[0].turnCount, 1);
+    assert.strictEqual(auxRecent[0].status, "ended");
+    assert.strictEqual(auxRecent[0].endReason, "story_auxiliary");
+    const actRecent = ACT.getState(s).recent.filter((e) => e.source === "story");
+    assert.strictEqual(actRecent.length, 1, "成功后才把已选动作记入 actionState.recent");
+    assert.strictEqual(actRecent[0].actionId, plan.selectedActions[0].id);
+    assert.strictEqual(actRecent[0].charId, "colleague");
+
+    // 同一 batchId 重复提交：直接幂等返回，不再请求模型/写日志/推进状态
+    const logSnap = J(s.log), turnSnap = s.story.active.performance.turnCount;
+    const dup = await PR.run(plan);
+    assert.strictEqual(dup.ok, true, JSON.stringify(dup));
+    assert.strictEqual(dup.duplicate, true);
+    assert.strictEqual(dup.code, "DUPLICATE_BATCH");
+    assert.strictEqual(fetchCalls, 1, "重复提交不得再次请求模型");
+    assert.strictEqual(s.calls.length, 1);
+    assert.deepStrictEqual(J(s.log), logSnap);
+    assert.strictEqual(s.story.active.performance.turnCount, turnSnap);
+  });
+
+  await test("T81 阶段C PerformanceRunner 失败与手动重试：超时/截断/HTTP/空输出/坏 JSON 均 pending failed 同 batchId；重试不重掷动作与辅助；取消只清 failed pending", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, PR = G.PerformanceRunner, IE = G.InteractionEvents;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.run.fail";
+    const n = p.nodes.find((x) => x.id === "node.perf");
+    n.actionPolicy = { allow: true, preferredActionRate: 0.45, characters: ["colleague"], categories: ["daily"], forbiddenActionIds: ["share_memory"], maxActionsPerTurn: 1 };
+    n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 2, maxPerTurn: 1, allowRepeat: false };
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+
+    const origRoll = G.PoolEngine.roll;
+    G.PoolEngine.roll = function () { return 0; };
+    let planned;
+    try { planned = SD.planTurn(s, { source: "story_enter" }); }
+    finally { G.PoolEngine.roll = origRoll; }
+    assert.strictEqual(planned.ok, true, JSON.stringify(planned));
+    const plan = planned.plan;
+    const bid = plan.batchId;
+    const selId = plan.selectedActions[0].id;
+    const auxId = plan.auxiliary.eventId;
+    const auxPickKey = plan.auxiliaryDraw.pickKey;
+
+    // 超时：Model.call 返回 MODEL_TIMEOUT（用替换 call 模拟，避免真实等待 45s）
+    const origCall = G.Model.call;
+    G.Model.call = async function () { return { ok: false, code: "MODEL_TIMEOUT", error: "请求超时了", entry: null }; };
+    let r;
+    try { r = await PR.run(plan); }
+    finally { G.Model.call = origCall; }
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "MODEL_TIMEOUT");
+    assert.strictEqual(s.log.length, 0, "失败不写日志");
+    assert.strictEqual(s.story.active.performance.turnCount, 0, "失败不推进轮数");
+    let pend = s.story.active.performance.pending;
+    assert.ok(pend && pend.status === "failed" && pend.batchId === bid);
+    assert.strictEqual(pend.error.code, "MODEL_TIMEOUT");
+    assert.strictEqual(pend.attempt, 1);
+    assert.strictEqual(s.story.active.performance.status, "failed");
+    // 未经 retry 的新计划被拒绝
+    assert.strictEqual(SD.planTurn(s, { source: "player" }).code, "PENDING_FAILED");
+
+    // 截断（finish_reason=length 即使有文本也映射 OUTPUT_TRUNCATED）
+    let nextFetch = null, fetchCount = 0;
+    env.sandbox.fetch = async function () {
+      fetchCount += 1;
+      const x = nextFetch;
+      if (x.httpError) return { ok: false, status: x.httpError, text: async () => JSON.stringify({ error: { message: "boom" } }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: x.content }, finish_reason: x.finish || "stop" }] }) };
+    };
+    nextFetch = { content: "{\"schemaVersion\":1", finish: "length" };
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "OUTPUT_TRUNCATED");
+    pend = s.story.active.performance.pending;
+    assert.strictEqual(pend.status, "failed");
+    assert.strictEqual(pend.batchId, bid, "重试沿用同一 batchId");
+    assert.strictEqual(pend.attempt, 2);
+    assert.strictEqual(pend.error.code, "OUTPUT_TRUNCATED");
+    assert.strictEqual(pend.selectedActions[0].id, selId, "重试不重掷动作");
+    assert.strictEqual(pend.auxiliary.eventId, auxId, "重试不重掷辅助事件");
+    assert.strictEqual(pend.auxiliaryDraw.pickKey, auxPickKey);
+    assert.strictEqual(s.log.length, 0);
+
+    // HTTP 错误 → MODEL_HTTP_ERROR
+    nextFetch = { httpError: 500 };
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "MODEL_HTTP_ERROR");
+    pend = s.story.active.performance.pending;
+    assert.strictEqual(pend.error.code, "MODEL_HTTP_ERROR");
+    assert.strictEqual(pend.attempt, 3);
+
+    // 空正文 → Model 返回 NO_CONTENT，Runner 映射 EMPTY_OUTPUT
+    nextFetch = { content: "", finish: "stop" };
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "EMPTY_OUTPUT");
+    pend = s.story.active.performance.pending;
+    assert.strictEqual(pend.error.code, "EMPTY_OUTPUT");
+    assert.strictEqual(pend.attempt, 4);
+
+    // 坏 JSON → NARRATIVE_PARSE_FAILED
+    nextFetch = { content: "这不是 JSON", finish: "stop" };
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "NARRATIVE_PARSE_FAILED");
+    pend = s.story.active.performance.pending;
+    assert.strictEqual(pend.error.code, "NARRATIVE_PARSE_FAILED");
+    assert.strictEqual(pend.attempt, 5);
+    assert.strictEqual(s.log.length, 0);
+    assert.strictEqual(s.story.active.performance.turnCount, 0);
+
+    // 手动重试成功：同一 batchId、同一动作/辅助事件，一次模型调用提交
+    nextFetch = { content: JSON.stringify({ schemaVersion: 1, messages: [
+      { speakerId: "narrator.system", messageType: "narration", segments: [{ type: "text", content: "雨还在下。" }] },
+      { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "林岸点点头。" }] }
+    ], turnStatus: "awaiting_player" }), finish: "stop" };
+    const callsBefore = fetchCount;
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(fetchCount, callsBefore + 1);
+    assert.strictEqual(s.log.length, 2);
+    assert.ok(s.log.every((x) => x.batchId === bid), "提交使用原 batchId");
+    assert.strictEqual(s.story.active.performance.pending, null);
+    assert.strictEqual(s.story.active.performance.turnCount, 1);
+    assert.strictEqual(s.story.active.performance.auxiliary.eventId, auxId);
+    assert.strictEqual(IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary").length, 1);
+    assert.strictEqual(s.calls.length > 0, true);
+    const callBids = s.calls.filter((c) => c.kind === "performance").map((c) => c.batchId);
+    assert.ok(callBids.every((x) => x === bid), "同一批次所有调用记录保持同 batchId：" + JSON.stringify(callBids));
+
+    // 下一回合失败后取消：只清 failed pending，日志/轮数不变，不自动继续
+    const planned2 = SD.planTurn(s, { source: "player", text: "我看向窗外" });
+    assert.strictEqual(planned2.ok, true, JSON.stringify(planned2));
+    const bid2 = planned2.plan.batchId;
+    nextFetch = { content: "{bad", finish: "stop" };
+    r = await PR.run(planned2.plan);
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(s.story.active.performance.pending.status, "failed");
+    const logLen = s.log.length;
+    const cancelRes = await PR.cancel(s);
+    assert.strictEqual(cancelRes.ok, true, JSON.stringify(cancelRes));
+    assert.strictEqual(cancelRes.cancelled, true);
+    assert.strictEqual(s.story.active.performance.pending, null);
+    assert.strictEqual(s.story.active.performance.turnCount, 1);
+    assert.strictEqual(s.log.length, logLen);
+    const planned3 = SD.planTurn(s, { source: "player", text: "重新开始" });
+    assert.strictEqual(planned3.ok, true, JSON.stringify(planned3));
+    assert.strictEqual(planned3.plan.reusePending, false, "取消后重新规划不复用失败 pending");
+    assert.strictEqual(s.story.active.performance.pending, null);
+  });
+
+  await test("T82 阶段C Runner 事务回滚/保存失败/刷新恢复：apply 失败整批回滚可重试；发前保存失败不调模型；提交后保存失败不重调；requesting 刷新转 failed 不自动重发", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector, PR = G.PerformanceRunner, IE = G.InteractionEvents, ACT = G.Actions;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe"; s.log = []; s.seq = 0;
+    realSettings(G, s);
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.run.rb";
+    const n = p.nodes.find((x) => x.id === "node.perf");
+    n.actionPolicy = { allow: false };
+    n.auxiliary = { allow: true, eventIds: ["cafe_rainy_talk"], categories: ["daily"], maxPerNode: 3, maxPerTurn: 1, allowRepeat: true };
+    const imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    const st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+
+    let fetchCount = 0;
+    function setReply(content) {
+      env.sandbox.fetch = async function () {
+        fetchCount += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }) };
+      };
+    }
+    const validReply = (a) => JSON.stringify({ schemaVersion: 1, messages: [
+      { speakerId: "narrator.system", messageType: "narration", segments: [{ type: "text", content: a || "旁白。" }] },
+      { speakerId: "colleague", messageType: "dialogue", segments: [{ type: "text", content: "台词。" }] }
+    ], turnStatus: "awaiting_player" });
+
+    // 1) applyPerformanceTurn 失败：整个事务回滚到提交前（日志、seq、pending 状态一致），保留失败批次可重试
+    setReply(validReply("回滚前"));
+    const plan1 = SD.planTurn(s, { source: "story_enter" }).plan;
+    const bid1 = plan1.batchId;
+    const origApply = SE.applyPerformanceTurn;
+    SE.applyPerformanceTurn = function () { return { ok: false, code: "STORY_TURN_FAILED", message: "模拟剧情状态提交失败" }; };
+    let r;
+    try { r = await PR.run(plan1); }
+    finally { SE.applyPerformanceTurn = origApply; }
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "STORY_TURN_FAILED");
+    assert.strictEqual(s.log.length, 0, "appendBatch 已写入的日志必须随事务失败回滚");
+    assert.strictEqual(s.seq, 0, "seq 一并回滚");
+    assert.strictEqual(s.story.active.performance.turnCount, 0);
+    assert.strictEqual(s.story.active.performance.status, "failed");
+    assert.strictEqual(s.story.active.lastPerformanceBatchId, undefined);
+    assert.strictEqual(s.story.active.performance.pending.status, "failed");
+    assert.strictEqual(s.story.active.performance.pending.error.code, "STORY_TURN_FAILED");
+    assert.strictEqual(IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary").length, 0, "回滚后辅助事件不入历史");
+    assert.strictEqual(ACT.getState(s).recent.length, 0);
+    // 手动重试同一批次成功，日志只写一次
+    r = await PR.retry(s);
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(s.log.length, 2);
+    assert.strictEqual(s.log[0].batchId, bid1);
+    assert.strictEqual(s.story.active.performance.turnCount, 1);
+    assert.strictEqual(s.story.active.performance.pending, null);
+    assert.strictEqual(IE.ensureState(s).recent.filter((e) => e.source === "story_auxiliary").length, 1);
+
+    // 2) 发送前保存 requesting 失败：绝不请求模型
+    const plan2 = SD.planTurn(s, { source: "player", text: "继续" }).plan;
+    const origFlush = S.flush, origSaveError = S.saveError;
+    S.flush = async function () { return false; };
+    S.saveError = function () { return "模拟磁盘写入失败"; };
+    const fcBefore = fetchCount;
+    try { r = await PR.run(plan2); }
+    finally { S.flush = origFlush; S.saveError = origSaveError; }
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, "SAVE_FAILED");
+    assert.strictEqual(fetchCount, fcBefore, "发送前保存失败不得调用模型");
+    assert.strictEqual(s.log.length, 2);
+    assert.strictEqual(s.story.active.performance.turnCount, 1);
+    assert.strictEqual(s.story.active.performance.pending.status, "failed");
+    assert.strictEqual(s.story.active.performance.pending.error.code, "SAVE_FAILED");
+    let cancelRes = await PR.cancel(s);
+    assert.strictEqual(cancelRes.ok, true, JSON.stringify(cancelRes));
+
+    // 3) 提交成功后保存失败：内存已完整提交，不重调模型/不重复写日志，返回 saved:false 供 retrySave
+    const plan3 = SD.planTurn(s, { source: "player", text: "再继续" }).plan;
+    setReply(validReply("提交后保存失败"));
+    let flushCalls = 0;
+    S.flush = async function () { flushCalls += 1; return flushCalls !== 2; };
+    S.saveError = function () { return "模拟提交后写入失败"; };
+    const fcBefore3 = fetchCount;
+    try { r = await PR.run(plan3); }
+    finally { S.flush = origFlush; S.saveError = origSaveError; }
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.committed, true);
+    assert.strictEqual(r.saved, false);
+    assert.strictEqual(r.saveFailed, true);
+    assert.strictEqual(r.code, "SAVE_FAILED_AFTER_COMMIT");
+    assert.strictEqual(fetchCount, fcBefore3 + 1, "只调用一次模型");
+    assert.strictEqual(s.log.length, 4, "提交已落入内存日志");
+    assert.strictEqual(s.story.active.performance.turnCount, 2);
+    assert.strictEqual(s.story.active.performance.pending, null, "已提交成功，pending 清理");
+    const rs = await PR.retrySave(s);
+    assert.strictEqual(rs.ok, true, JSON.stringify(rs));
+    assert.strictEqual(fetchCount, fcBefore3 + 1, "retrySave 不重调模型");
+    assert.strictEqual(s.log.length, 4, "retrySave 不重复写日志");
+
+    // 4) 刷新恢复：requesting pending 归一化为 failed INTERRUPTED_BY_RELOAD，不自动重发
+    const perf = s.story.active.performance;
+    perf.status = "requesting";
+    perf.pending = {
+      batchId: "batch.reload.demo", status: "requesting", attempt: 1, runId: s.story.active.runId,
+      packId: s.story.active.packId, nodeId: s.story.active.nodeId, visitSeq: s.story.active.visitSeq,
+      turnCount: 3, source: "player", guard: { runId: s.story.active.runId, packId: s.story.active.packId, nodeId: s.story.active.nodeId, visitSeq: s.story.active.visitSeq },
+      playerInput: { kind: "text", text: "继续", interactionId: null, optionId: null, values: null },
+      actionAttempts: [], selectedActions: [], closing: false, auxiliary: null, auxiliaryDraw: null
+    };
+    const fcReload = fetchCount, logReload = s.log.length;
+    const rec = PR.recover(s);
+    assert.strictEqual(rec.ok, true, JSON.stringify(rec));
+    assert.strictEqual(rec.autoRetried, false);
+    assert.strictEqual(rec.needsRetry, true);
+    assert.strictEqual(rec.pending.status, "failed");
+    assert.strictEqual(rec.pending.error.code, "INTERRUPTED_BY_RELOAD");
+    assert.strictEqual(s.story.active.performance.status, "failed");
+    assert.strictEqual(fetchCount, fcReload, "刷新恢复不得自动重发模型请求");
+    assert.strictEqual(s.log.length, logReload);
+  });
+
+  await test("T83 阶段C 输入路由与计划类型：无剧情走旧路由；旧节点返回 story_card；pendingInteraction 优先提交交互/等待；failed pending 路由 retry", async () => {
+    const env = await newStoryEnv();
+    const { G } = env;
+    const SE = G.StoryEngine, S = G.State, SD = G.StoryDirector;
+    const s = S.get();
+    s.bootstrapped = true; s.day = 2; s.slotIndex = 2; s.place = "cafe";
+    // 无剧情：旧流程路由不变
+    assert.strictEqual(SD.routePlayerInput(s, "你好").kind, "legacy_world");
+    assert.strictEqual(SD.routePlayerInput(s, { kind: "travel", placeId: "home" }).kind, "legacy_travel");
+    assert.strictEqual(SD.routePlayerInput(s, { kind: "scene_end" }).kind, "legacy_scene_end");
+    assert.strictEqual(SD.planTurn(s).kind, "legacy_turn");
+
+    // 旧 text 节点：直接返回 story_card，不生成演绎计划
+    const textPack = {
+      schemaVersion: 1, packType: "story", packId: "pack.c.route.text", packName: "文本节点测试", packVersion: "1.0.0",
+      entryNodeId: "t", nodes: [{ id: "t", type: "text", title: "文本", body: "一段文本。", nextNodeId: "end" }, { id: "end", type: "end", title: "终", body: "完。" }]
+    };
+    let imp = await SE.importPack(textPack, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    let st = SE.start(s, textPack.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    let pr = SD.planTurn(s, { source: "player" });
+    assert.strictEqual(pr.ok && pr.kind, "story_card");
+    let rt = SD.routePlayerInput(s, { kind: "text", text: "继续" });
+    assert.strictEqual(rt.kind, "story_card");
+
+    // performanc 节点：普通文本 → planTurn + PerformanceRunner.run；待交互时只能提交交互
+    const p = JSON.parse(JSON.stringify(makePerfTestPack()));
+    p.packId = "pack.c.route.perf";
+    p.nodes.find((x) => x.id === "node.perf").actionPolicy = { allow: false };
+    imp = await SE.importPack(p, { replaceExisting: true });
+    assert.strictEqual(imp.ok, true, JSON.stringify(imp.errors));
+    st = SE.start(s, p.packId, { force: true });
+    assert.strictEqual(st.ok, true, JSON.stringify(st));
+    rt = SD.routePlayerInput(s, { kind: "text", text: "我坐下来" });
+    assert.strictEqual(rt.kind, "story_performance", JSON.stringify(rt));
+    assert.strictEqual(rt.route, "PerformanceRunner.run");
+    assert.strictEqual(rt.plan.playerInput.text, "我坐下来");
+    assert.strictEqual(rt.plan.context.pendingPlayer.text, "我坐下来");
+    const guard = SE.getCard(s).card.guard;
+    const ap = SE.applyPerformanceTurn(s, guard, makePerfBatch(rt.plan.batchId, [
+      perfMsg("narrator.system", "narration", [{ type: "text", content: "请选择。" }, { type: "choice", interactionId: "choose_tea" }])
+    ], "awaiting_player"));
+    assert.strictEqual(ap.ok, true, JSON.stringify(ap));
+    assert.strictEqual(SD.inspect(s).canAcceptStoryInput, false);
+    assert.strictEqual(SD.routePlayerInput(s, { kind: "text", text: "强行说话" }).code, "WAITING_INTERACTION");
+    rt = SD.routePlayerInput(s, { kind: "choice", interactionId: "choose_tea", optionId: "black", batchId: rt.plan.batchId });
+    assert.strictEqual(rt.kind, "submit_interaction", JSON.stringify(rt));
+    assert.strictEqual(rt.route, "StoryEngine.submitPerformanceInteraction");
+    assert.strictEqual(rt.interactionId, "choose_tea");
+    assert.strictEqual(SD.planTurn(s, { source: "player" }).code, "BUSY_CURRENT_TURN");
+
+    // 失败 pending：路由 retry 并提示可重试/取消
+    const perf = s.story.active.performance;
+    perf.pendingInteraction = null;
+    perf.pending = { batchId: "b.c.route.failed", status: "failed", attempt: 1, error: { code: "MODEL_TIMEOUT" } };
+    perf.status = "failed";
+    rt = SD.routePlayerInput(s, { kind: "text", text: "再试" });
+    assert.strictEqual(rt.kind, "retry", JSON.stringify(rt));
+    assert.strictEqual(rt.route, "PerformanceRunner.retry");
+    perf.pending.status = "requesting";
+    assert.strictEqual(SD.routePlayerInput(s, { kind: "text", text: "等等" }).code, "BUSY_CURRENT_TURN");
   });
 
   /* ---------- 汇总 ---------- */

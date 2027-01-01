@@ -374,6 +374,22 @@ Game.StoryEngine = (function () {
     if (raw.description !== undefined && typeof raw.description !== "string") errors.push("description 必须是字符串");
     else if (typeof raw.description === "string" && raw.description.length > 500) errors.push("description 太长（最多 500 字）");
     if (raw.presentation !== undefined && !isObj(raw.presentation)) errors.push("presentation 必须是对象（表现层配置）");
+    if (raw.actionPolicyDefaults !== undefined) {
+      if (!isObj(raw.actionPolicyDefaults)) errors.push("actionPolicyDefaults 必须是对象");
+      else {
+        var apdRaw = raw.actionPolicyDefaults;
+        Object.keys(apdRaw).forEach(function (k) {
+          if (k !== "preferredActionRate" && k !== "maxActionsPerTurn") errors.push("actionPolicyDefaults 含未知字段：" + k);
+        });
+        if (apdRaw.preferredActionRate !== undefined) {
+          var apdRate = Number(apdRaw.preferredActionRate);
+          if (!isFinite(apdRate) || apdRate < 0 || apdRate > 0.45) errors.push("actionPolicyDefaults.preferredActionRate 必须是 0–0.45 的数字");
+        }
+        if (apdRaw.maxActionsPerTurn !== undefined && (!Number.isInteger(apdRaw.maxActionsPerTurn) || apdRaw.maxActionsPerTurn < 0 || apdRaw.maxActionsPerTurn > 3)) {
+          errors.push("actionPolicyDefaults.maxActionsPerTurn 必须是 0–3 的整数");
+        }
+      }
+    }
 
     // 初始变量
     var vars = raw.variables;
@@ -794,6 +810,11 @@ Game.StoryEngine = (function () {
       nodes: []
     };
     if (isObj(raw.presentation)) pack.presentation = clone(raw.presentation);
+    if (isObj(raw.actionPolicyDefaults)) {
+      pack.actionPolicyDefaults = {};
+      if (raw.actionPolicyDefaults.preferredActionRate !== undefined) pack.actionPolicyDefaults.preferredActionRate = Number(raw.actionPolicyDefaults.preferredActionRate);
+      if (raw.actionPolicyDefaults.maxActionsPerTurn !== undefined) pack.actionPolicyDefaults.maxActionsPerTurn = raw.actionPolicyDefaults.maxActionsPerTurn;
+    }
 
     pack.nodes = raw.nodes.map(function (n) {
       var out = { id: trimStr(n.id), type: n.type };
@@ -944,9 +965,10 @@ Game.StoryEngine = (function () {
             characters: Array.isArray(n.actionPolicy.characters) ? n.actionPolicy.characters.map(trimStr) : [],
             categories: Array.isArray(n.actionPolicy.categories) ? n.actionPolicy.categories.slice() : [],
             forbiddenActionIds: Array.isArray(n.actionPolicy.forbiddenActionIds) ? n.actionPolicy.forbiddenActionIds.slice() : [],
-            preferredActionRate: n.actionPolicy.preferredActionRate !== undefined ? Number(n.actionPolicy.preferredActionRate) : 0.2,
             maxActionsPerTurn: n.actionPolicy.maxActionsPerTurn !== undefined ? n.actionPolicy.maxActionsPerTurn : 1
           };
+          // 只有节点显式声明时才写入；缺省留给 StoryDirector 按 pack.actionPolicyDefaults → 0.2 继承
+          if (n.actionPolicy.preferredActionRate !== undefined) out.actionPolicy.preferredActionRate = Number(n.actionPolicy.preferredActionRate);
         }
         if (Array.isArray(n.media)) {
           out.media = n.media.map(function (m) { return { assetId: trimStr(m.assetId), type: m.type }; });
@@ -1700,6 +1722,10 @@ Game.StoryEngine = (function () {
         if (run.completedNodes.indexOf(node.id) < 0) run.completedNodes.push(node.id);
         run.status = "ended";
         run.endedAt = now();
+        // 专属剧情结束：交给 StoryDirector 唯一恢复入口；位置不匹配则挂起等待，不静默丢弃固定事件
+        if (window.Game && Game.StoryDirector && typeof Game.StoryDirector.resumeAfterStory === "function") {
+          try { Game.StoryDirector.resumeAfterStory(s, run.runId); } catch (e) { /* 恢复失败不影响剧情节点进入 end；保留 suspension 供 recoverSuspension */ }
+        }
       } else {
         run.status = "running";
       }
@@ -1717,15 +1743,26 @@ Game.StoryEngine = (function () {
     if (!rec) return err("NOT_FOUND", "未找到剧情包：" + pid);
     if (!rec.enabled) return err("DISABLED", "剧情包已停用：" + rec.pack.packName + "；请先在剧情库启用");
     normalizeState(s);
+    var startSnap = snapshotState(s);
     var st = s.story;
     var cur = st.active;
     if (cur && cur.status === "running" && !opts.force) {
       return err("ACTIVE_EXISTS", "当前有未完成的剧情《" + cur.packName + "》，请先继续它，或确认覆盖后再开始新剧情");
     }
+    var newRunId = genRunId();
+    if (window.Game && Game.StoryDirector && typeof Game.StoryDirector.prepareStoryStart === "function") {
+      var canStart = Game.StoryDirector.canStartStory(s);
+      if (!canStart.ok && !(opts.force && cur && cur.status === "running" && canStart.code === "ACTIVE_EXISTS") &&
+          !(opts.override && canStart.code === "INTERACTION_ACTIVE")) {
+        return canStart;
+      }
+      var prepStart = Game.StoryDirector.prepareStoryStart(s, { override: !!opts.override, force: !!opts.force, runId: newRunId });
+      if (!prepStart.ok) return prepStart;
+    }
     if (cur) archiveActive(st, cur, cur.status === "ended" ? "ended" : "abandoned");
     var snap = clone(rec.pack);
     var run = {
-      runId: genRunId(),
+      runId: newRunId,
       packId: snap.packId,
       packName: snap.packName,
       packVersion: snap.packVersion,
@@ -1745,7 +1782,8 @@ Game.StoryEngine = (function () {
     st.active = run;
     var entered = enterNode(s, run, snap.entryNodeId, { noSave: true });
     if (!entered.ok) {
-      s.story.active = cur || null;
+      // 暂停/结束互动等准备副作用与旧 active 一起完整回滚到 start 前
+      restoreState(s, startSnap);
       return entered;
     }
     run = s.story.active;

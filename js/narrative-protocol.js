@@ -260,6 +260,17 @@ Game.NarrativeProtocol = (function () {
       "forbiddenDevelopments：" + (d.forbiddenDevelopments.length ? d.forbiddenDevelopments.join("；") : "（无）")
     ].join("\n"));
 
+    var auxSource = (context.auxiliary && context.auxiliary.allowed && context.auxiliary.snapshot) ? context.auxiliary.snapshot
+      : ((plan.auxiliary && plan.auxiliary.snapshot) ? plan.auxiliary.snapshot : null);
+    if (auxSource) {
+      user.push("【本回合辅助事件（次要背景，不得喧宾夺主）】\n" + JSON.stringify({
+        eventId: auxSource.eventId || (context.auxiliary && context.auxiliary.eventId) || (plan.auxiliary && plan.auxiliary.eventId) || "",
+        title: auxSource.title || "",
+        background: auxSource.background || "",
+        narrativeIntent: auxSource.narrativeIntent || "",
+        narrativeGuidance: auxSource.narrativeGuidance || ""
+      }, null, 2));
+    }
     user.push("【可用交互】\n" + formatInteractions(spec) + "\n（只可引用上述 interactionId；模型不得自带选项、分支、effects 或 nextNodeId）");
     user.push("【可用媒体白名单】\n" + formatMediaList(spec));
 

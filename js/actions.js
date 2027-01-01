@@ -806,18 +806,29 @@ Game.Actions = (function () {
     });
   }
 
-  function hardFilter(s, charId, def, presentIds, turn, mode, interaction, st) {
+  function hardFilter(s, charId, def, presentIds, turn, mode, interaction, st, policy) {
     var reasons = [];
     var stats = statsFor(s, charId);
+    var isStoryPolicy = !!(policy && policy.source === "story");
     if (!Game.State || !Game.State.charById(charId)) reasons.push("角色不存在");
     if (presentIds.indexOf(charId) < 0) reasons.push("角色不在场");
     if (!def.enabled) reasons.push("动作已停用");
     if (mode === "phone" || (s && s.chat && s.chat.channel === "phone")) reasons.push("手机私聊不接入动作");
     if (mode === "response") reasons.push("当前是接话轮，不抽取动作");
     if (!interaction || !interaction.eventId) reasons.push("当前不在互动事件中");
-    else if (Array.isArray(interaction.actionCategories)) {
+    else if (Array.isArray(interaction.actionCategories) && !isStoryPolicy && !interaction.storyPolicy) {
       if (!interaction.actionCategories.length) reasons.push("当前互动事件未开放动作类别");
       else if (interaction.actionCategories.indexOf(def.category) < 0) reasons.push("当前互动事件不允许该动作类别");
+    }
+    if (policy) {
+      if (policy.allowed === false) reasons.push("剧情动作策略未开放");
+      if (Array.isArray(policy.allowedCharacters) && policy.allowedCharacters.length && policy.allowedCharacters.indexOf(charId) < 0) reasons.push("不在剧情动作策略允许的角色内");
+      if (Array.isArray(policy.allowedCategories) && policy.allowedCategories.length && policy.allowedCategories.indexOf(def.category) < 0) reasons.push("剧情动作策略不允许该动作类别");
+      if (Array.isArray(policy.forbiddenActionIds) && policy.forbiddenActionIds.indexOf(def.id) >= 0) reasons.push("该动作被剧情动作策略禁止");
+      if (isStoryPolicy && policy.forbidIfPlayerRefuses !== false) {
+        var storyRej = recentRejection(s, charId, turn);
+        if (storyRej) reasons.push("玩家最近明确拒绝/回避/暂停（" + storyRej.type + "）");
+      }
     }
     var req = def.requirements || {};
     if (req.minAffection != null && stats.affection < req.minAffection) reasons.push("好感未达到 " + req.minAffection);
@@ -876,7 +887,7 @@ Game.Actions = (function () {
     var trace = [], eligible = [];
 
     lib.forEach(function (def) {
-      var hf = hardFilter(s || {}, charId, def, presentIds, turn, mode, interaction, st);
+      var hf = hardFilter(s || {}, charId, def, presentIds, turn, mode, interaction, st, opts.policy || null);
       var reasons = hf.reasons.slice();
       var affRes = null;
       if (charCtx && def.characterAffinity && Object.keys(def.characterAffinity).length && Game.CharacterContext && Game.CharacterContext.affinityScore) {
@@ -1024,7 +1035,7 @@ Game.Actions = (function () {
       candidates: candidatesCompact,
       trace: traceCompact
     };
-    st.lastSelection[charId] = selection;
+    if (!(opts.policy && opts.policy.source === "story")) st.lastSelection[charId] = selection;
     var action = {
       id: def.id,
       name: def.name,
@@ -1250,7 +1261,7 @@ Game.Actions = (function () {
       actionIntent: str(actionInfo.intent || def.intent || def.description).slice(0, CONFIG.actionIntentMaxLen),
       resolvedTurn: null,
       resolvedBy: null,
-      source: "pool"
+      source: opts.source || "pool"
     };
     if (decisionKey) entry.decisionKey = decisionKey;
     if (actionInfo.eventId) entry.eventId = actionInfo.eventId;
@@ -1337,6 +1348,13 @@ Game.Actions = (function () {
     });
   }
 
+  /* 专属剧情动作成功提交后记录已选动作（仅用于动作池近期去重/重复惩罚；不推进互动回合、不改 activeInteraction） */
+  function recordStorySelection(s, actionInfo, opts) {
+    if (!actionInfo || !actionInfo.id || !actionInfo.charId) return null;
+    opts = opts || {};
+    return recordSelected(s, actionInfo.charId, actionInfo, Object.assign({}, opts, { source: "story" }));
+  }
+
   return {
     DIMS: DIMS,
     SIGNAL_TYPES: SIGNAL_TYPES,
@@ -1355,6 +1373,7 @@ Game.Actions = (function () {
     addRuleSignals: addRuleSignals,
     evaluate: evaluate,
     selectForTurn: selectForTurn,
+    recordStorySelection: recordStorySelection,
     validateMeta: validateMeta,
     applyMeta: applyMeta,
     recentActions: recentActions,

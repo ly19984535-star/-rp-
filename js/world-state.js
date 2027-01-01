@@ -251,6 +251,12 @@ Game.WorldState = (function () {
       if (raw.allowStoryModify === true) writeRoles.push("story");
     }
     if (raw.allowStoryModify === true && writeRoles.indexOf("story") < 0) writeRoles.push("story");
+    // 阶段 C：专属剧情节点/选项/交互的正式 effects 必须能事务性修改地点/时段/天数；
+    // 仅开放这三个核心存储字段给 story 来源，且仍走统一的 validateEffect / applyEffects 事务与回滚。
+    var coreStorageType = (isPlainObj(raw.storage) && raw.storage.type) ? raw.storage.type : "";
+    if ((coreStorageType === "coreDay" || coreStorageType === "coreSlot" || coreStorageType === "corePlace") && writeRoles.indexOf("story") < 0) {
+      writeRoles.push("story");
+    }
     if (writeRoles.indexOf("system") < 0) writeRoles.unshift("system");
 
     var visibility = raw.modelVisibleTo !== undefined ? raw.modelVisibleTo : "*";

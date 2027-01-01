@@ -51,6 +51,7 @@ Game.InteractionEvents = (function () {
   function intNum(v, fb) { return PE ? PE.intNum(v, fb) : Math.floor(finiteNum(v, fb)); }
   function str(v) { return v == null ? "" : String(v); }
   function arr(v) { return Array.isArray(v) ? v : []; }
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function uniqStr(list) {
     var seen = {}, out = [];
     arr(list).forEach(function (x) {
@@ -393,7 +394,7 @@ Game.InteractionEvents = (function () {
     if (!eid) return null;
     // 事件包被卸载/停用后仍保留历史（冷却/统计不会因为卸载而丢），类别优先取当前库，否则取历史里保存的
     var cat = (lib[eid] && lib[eid].category) || (VALID_ACTION_CATEGORIES.indexOf(e.category) >= 0 ? e.category : "daily");
-    return {
+    var out = {
       eventId: eid,
       category: cat,
       place: str(e.place),
@@ -405,6 +406,15 @@ Game.InteractionEvents = (function () {
       status: e.status === "active" ? "active" : "ended",
       endReason: e.endReason ? str(e.endReason).slice(0, 40) : null
     };
+    // 阶段 C：专属剧情辅助事件的来源/锚点字段只对 story_auxiliary 记录保留，旧记录形状不变
+    if (e.source === "story_auxiliary") {
+      out.source = "story_auxiliary";
+      out.packId = e.packId ? str(e.packId).slice(0, 80) : "";
+      out.nodeId = e.nodeId ? str(e.nodeId).slice(0, 80) : "";
+      out.visitSeq = Math.max(0, intNum(e.visitSeq, 0));
+      out.turnCount = Math.max(0, intNum(e.turnCount, 0));
+    }
+    return out;
   }
 
   /* 旧档补默认值 + 坏字段裁剪；不依赖 state 已加载 */
@@ -715,9 +725,23 @@ Game.InteractionEvents = (function () {
       arr(def.eligible.requiredFlags).forEach(function (f) { if (!s.flags || !s.flags[f]) reasons.push("缺少标记：" + f); });
       arr(def.eligible.forbiddenFlags).forEach(function (f) { if (s.flags && s.flags[f]) reasons.push("存在禁止标记：" + f); });
       addStateConditionReasons(s, def, focus, reasons);
-      if (s.activeInteraction && s.activeInteraction.status === "active" && !opts.ignoreActive) reasons.push("当前已有互动事件，暂不抽取");
-      if (s.active && s.active.length) reasons.push("当前有固定剧情事件，暂不抽取互动事件");
-      if (s.queue && s.queue.length) reasons.push("本时段还排着固定剧情事件，暂不抽取互动事件");
+      if (!opts.auxiliaryStory) {
+        if (s.activeInteraction && s.activeInteraction.status === "active" && !opts.ignoreActive) reasons.push("当前已有互动事件，暂不抽取");
+        if (s.active && s.active.length) reasons.push("当前有固定剧情事件，暂不抽取互动事件");
+        if (s.queue && s.queue.length) reasons.push("本时段还排着固定剧情事件，暂不抽取互动事件");
+      } else {
+        var auxAuth = isObj(opts.storyAuth) ? opts.storyAuth : {};
+        if (Array.isArray(auxAuth.eventIds) && auxAuth.eventIds.length && auxAuth.eventIds.indexOf(def.id) < 0) reasons.push("不在剧情辅助事件白名单内");
+        if (Array.isArray(auxAuth.categories) && auxAuth.categories.length && auxAuth.categories.indexOf(def.category) < 0) reasons.push("不在剧情辅助事件允许的类别内");
+        if (auxAuth.allowRepeat === false) {
+          var auxAnchor = isObj(opts.storyAnchor) ? opts.storyAnchor : {};
+          var repeatedAux = arr(st.recent).some(function (e) {
+            return e && e.source === "story_auxiliary" && e.eventId === def.id &&
+              e.nodeId === auxAnchor.nodeId && Number(e.visitSeq) === Number(auxAnchor.visitSeq);
+          });
+          if (repeatedAux) reasons.push("本节点已抽中过该辅助事件（allowRepeat=false）");
+        }
+      }
       var age = sameEventAge(st, def.id, turn);
       if (age != null && age < def.cooldown.sameEventTurns) reasons.push("近期刚出现过（冷却 " + def.cooldown.sameEventTurns + " 轮）");
 
@@ -848,6 +872,15 @@ Game.InteractionEvents = (function () {
   function drawForScene(s, opts) {
     opts = opts || {};
     s = s || (Game.State && Game.State.get ? Game.State.get() : {});
+    if (Game.StoryDirector && typeof Game.StoryDirector.inspect === "function") {
+      var storyInsp = Game.StoryDirector.inspect(s);
+      if (storyInsp && storyInsp.storyActive) {
+        return { ok: false, event: null, reason: "story_active", code: "STORY_ACTIVE", evaluation: null };
+      }
+      if (storyInsp && storyInsp.fixedSuspended) {
+        return { ok: false, event: null, reason: "fixed_event_suspended", code: "FIXED_EVENT_SUSPENDED", evaluation: null };
+      }
+    }
     var st = ensureState(s);
     var turn = Math.max(0, intNum(opts.turn != null ? opts.turn : ((s.actionState && s.actionState.turn) || 0), 0));
     if (s.activeInteraction && s.activeInteraction.status === "active") {
@@ -940,6 +973,77 @@ Game.InteractionEvents = (function () {
     };
     st.lastDraw = snapshot;
     return { ok: true, event: def, active: active, draw: snapshot, evaluation: ev };
+  }
+
+  /* ---------- 阶段 C：专属剧情节点授权的辅助事件（只读抽取，不改 state / recent / activeInteraction） ----------
+   * 仅从节点 auxiliary 授权的 eventIds / categories 中按现有 evaluate 硬性准入、评分、重复惩罚、候选窗口、
+   * 加权随机抽一个；返回不可变快照。真正提交（写 run.performance.auxiliary / interactionState.recent）
+   * 只发生在 PerformanceRunner 批次成功之后。 */
+  function drawAuxiliaryForStory(s, auth, anchor, opts) {
+    opts = opts || {};
+    s = s || (Game.State && Game.State.get ? Game.State.get() : {});
+    var run = s && s.story && isObj(s.story.active) ? s.story.active : null;
+    if (!run || run.status !== "running") return { ok: false, code: "STORY_INACTIVE", reason: "当前没有进行中的专属剧情" };
+    if (!isObj(auth) || auth.allow !== true) return { ok: false, code: "NOT_AUTHORIZED", reason: "当前剧情节点未授权辅助事件" };
+    anchor = isObj(anchor) ? anchor : {};
+    if (!anchor.nodeId) anchor.nodeId = run.nodeId;
+    if (anchor.visitSeq == null) anchor.visitSeq = run.visitSeq;
+    if ((anchor.runId && anchor.runId !== run.runId) ||
+        anchor.nodeId !== run.nodeId || Number(anchor.visitSeq) !== Number(run.visitSeq)) {
+      return { ok: false, code: "ANCHOR_MISMATCH", reason: "辅助事件锚点与当前剧情节点不一致" };
+    }
+    var perf = isObj(run.performance) ? run.performance : {};
+    var curTurnCount = anchor.turnCount != null ? Math.max(0, intNum(anchor.turnCount, 0)) : Math.max(0, intNum(perf.turnCount, 0));
+    var nextTurnCount = curTurnCount + 1;
+    var recent = (s.interactionState && Array.isArray(s.interactionState.recent)) ? s.interactionState.recent : [];
+    var maxPerNode = auth.maxPerNode == null ? 1 : Math.max(0, intNum(auth.maxPerNode, 1));
+    var maxPerTurn = auth.maxPerTurn == null ? 1 : Math.max(0, intNum(auth.maxPerTurn, 1));
+    var nodeUsed = 0, turnUsed = 0;
+    recent.forEach(function (e) {
+      if (!e || e.source !== "story_auxiliary") return;
+      if (e.nodeId !== run.nodeId || Number(e.visitSeq) !== Number(run.visitSeq)) return;
+      nodeUsed += 1;
+      if (Number(e.turnCount) === nextTurnCount) turnUsed += 1;
+    });
+    if (nodeUsed >= maxPerNode) return { ok: false, code: "LIMIT_REACHED", reason: "本节点辅助事件次数已达上限", used: nodeUsed, max: maxPerNode };
+    if (turnUsed >= maxPerTurn) return { ok: false, code: "LIMIT_REACHED", reason: "本回合辅助事件次数已达上限", used: turnUsed, max: maxPerTurn };
+
+    // 在克隆状态上评估，确保抽取过程绝不修改真实 state（含 ensureState 补默认值）
+    var temp;
+    try { temp = JSON.parse(JSON.stringify(s)); } catch (e) { temp = s; }
+    var ev = evaluate(temp, {
+      turn: Math.max(0, intNum((temp.actionState && temp.actionState.turn) || 0, 0)),
+      auxiliaryStory: true,
+      storyAuth: auth,
+      storyAnchor: { runId: run.runId, packId: run.packId, nodeId: run.nodeId, visitSeq: run.visitSeq, turnCount: curTurnCount }
+    });
+    if (!ev.candidates.length) {
+      return { ok: false, code: "NO_CANDIDATE", reason: "没有满足硬性准入的辅助事件候选", evaluation: ev };
+    }
+    var pickKey = ["story-auxiliary-pick", s.seed == null ? "" : s.seed, run.runId, run.nodeId, run.visitSeq, nextTurnCount].join("|");
+    var pickRand = PE.seededRand(pickKey);
+    if (opts.pickRoll != null) pickRand = function () { return clamp01(opts.pickRoll, 0); };
+    else if (typeof opts.rand === "function") pickRand = opts.rand;
+    var pick = PE.pickWeighted(ev.candidates, pickRand);
+    if (!pick || !pick.item) return { ok: false, code: "NO_CANDIDATE", reason: "没有满足硬性准入的辅助事件候选", evaluation: ev };
+    var row = pick.item;
+    var def = byId(row.id);
+    if (!def) return { ok: false, code: "NO_CANDIDATE", reason: "没有满足硬性准入的辅助事件候选", evaluation: ev };
+    ev.candidates.forEach(function (r) { r.selected = (r.id === def.id); });
+    ev.trace.forEach(function (r) { if (r.id === def.id) r.selected = true; });
+    return {
+      ok: true,
+      eventId: def.id,
+      packId: def.packId || null,
+      category: def.category,
+      snapshot: snapshotFromDef(def),
+      anchor: { runId: run.runId, packId: run.packId, nodeId: run.nodeId, visitSeq: run.visitSeq, turnCount: curTurnCount, performanceTurnCount: nextTurnCount },
+      pickRoll: pick.roll,
+      totalWeight: pick.totalWeight,
+      pickKey: pickKey,
+      candidates: compactTraceRows(ev.candidates),
+      evaluation: ev
+    };
   }
 
   function signalStrength(agg, types) {
@@ -1131,6 +1235,7 @@ Game.InteractionEvents = (function () {
     end: end,
     evaluate: evaluate,
     drawForScene: drawForScene,
+    drawAuxiliaryForStory: drawAuxiliaryForStory,
     beginTurn: beginTurn,
     afterTurn: afterTurn,
     promptInfo: promptInfo,
